@@ -52,7 +52,7 @@ constexpr size_t HMAC_DIGEST_LEN = 32;  // SHA-256 output = 32 bytes
 // TLS Exported Keying Material label (RFC 5705)
 // Both sides derive the same key from the TLS master secret
 static const char* const EKM_LABEL = "SEAHORSE_SIEM_HMAC_V1";
-constexpr size_t EKM_LABEL_LEN = 22;  // strlen("SEAHORSE_SIEM_HMAC_V1")
+constexpr size_t EKM_LABEL_LEN = 22;  // 21-character label plus trailing NUL
 
 // =============================================================================
 // PROTOCOL V2 -- Message Types

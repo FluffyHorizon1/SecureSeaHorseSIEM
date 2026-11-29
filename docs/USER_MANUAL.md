@@ -1,4 +1,4 @@
-# SecureSeaHorse SIEM v5.1.1 -- User Manual
+# SecureSeaHorse SIEM v5.1.2 -- User Manual
 
 ---
 
@@ -208,35 +208,33 @@ sc create SeaHorseClient binPath= "C:\SeaHorse\client\seahorse-client.exe --conf
 
 ### 3.4 TLS Certificate Setup
 
-SecureSeaHorse uses mutual TLS (mTLS). Both server and client must present certificates signed by the same CA.
+SecureSeaHorse uses mutual TLS (mTLS). The server and each agent present a certificate signed by the same CA.
 
-**Generate certificates with OpenSSL:**
+On Linux, `installer/install_linux.sh certs` keeps a CA database (`ca/serial`, `ca/index.txt`, `ca/openssl.cnf`) so a certificate can be revoked and a CRL written. Re-running `certs` reuses `ca.crt` and `ca.key` when they already exist, and it does not replace existing leaf files. A new CA is created only when those two files are missing, or when you explicitly replace them.
 
 ```bash
-# 1. Create CA
-openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
-  -keyout ca.key -out ca.crt \
-  -subj "/CN=SeaHorse-CA/O=YourOrg"
+# Create a CA if needed, then any missing server leaf, client leaf, and initial CRL.
+sudo ./installer/install_linux.sh certs
 
-# 2. Create server certificate
-openssl req -newkey rsa:2048 -nodes \
-  -keyout server.key -out server.csr \
-  -subj "/CN=seahorse-server"
-openssl x509 -req -in server.csr \
-  -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -days 365 -out server.crt
+# Add DNS names and IPs, then issue a new server leaf from the same CA.
+sudo SEAHORSE_SERVER_SANS="DNS:siem.example.com,IP:10.0.0.5" \
+  ./installer/install_linux.sh certs reissue-server
 
-# 3. Create client certificate
-openssl req -newkey rsa:2048 -nodes \
-  -keyout client.key -out client.csr \
-  -subj "/CN=seahorse-client"
-openssl x509 -req -in client.csr \
-  -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -days 365 -out client.crt
+# One client certificate per agent. The common name is the name you pass.
+sudo ./installer/install_linux.sh certs issue-client agent-7001
 
-# 4. Clean up CSRs
-rm -f *.csr *.srl
+# Revoke a certificate and rewrite crl.pem.
+sudo ./installer/install_linux.sh certs revoke /opt/seahorse/certs/clients/agent-7001.crt
+
+# Replace the CA. Previous files are moved aside. Agents need the new ca.crt.
+sudo SEAHORSE_CERT_CONFIRM=replace-ca ./installer/install_linux.sh certs init-ca
 ```
+
+The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and key usage `keyCertSign, cRLSign`. Leaf certificates are valid for 365 days, with `basicConstraints=CA:FALSE`. The server leaf has key usage `digitalSignature, keyEncipherment`, extended key usage `serverAuth`, and subjectAltName entries for the host name, `localhost`, `seahorse-server`, `127.0.0.1`, and any `SEAHORSE_SERVER_SANS` values. Each client leaf has key usage `digitalSignature`, extended key usage `clientAuth`, and its own common name. The default client certificate uses this machine's host name.
+
+The agent checks the server certificate against `server_ip` (an IP address). That IP has to be in the server subjectAltName. Clients that match a DNS name and do not use the common name need that DNS name in the same extension. Re-issue the server leaf from the existing CA after the names change. If `cert_pin_sha256` is set, update the pin after re-issuing the server certificate.
+
+`certs` writes `crl.pem` with no revoked certificates when that file is missing. CRL checking stays off while `crl_path` is empty. Set `crl_path` to the PEM file on the server and on each agent to turn checking on. If `crl_path` is set and the file is missing or is not a PEM CRL, the process exits.
 
 **Place certificates:**
 
@@ -247,8 +245,19 @@ rm -f *.csr *.srl
 | `server.key` | `certs/server.key` | -- |
 | `client.crt` | -- | `certs/client.crt` |
 | `client.key` | -- | `certs/client.key` |
+| `crl.pem` | `crl_path` (optional) | `crl_path` (optional) |
 
-Or use the automated installer: `sudo ./installer/install_linux.sh certs`
+Keep `ca.key` on the CA host only. Do not delete `ca/serial` or `ca/index.txt`.
+
+**OpenSSL 3 (including Windows), equivalent layout:** create `ca/newcerts`, an empty `ca/index.txt`, `ca/index.txt.attr` containing `unique_subject = no`, `ca/serial` containing `1000`, and `ca/crlnumber` containing `1000`. Put the CA key and certificate next to that directory. If `ca.key` and `ca.crt` already exist, do not generate a new root. Sign leaves with `openssl ca -batch -config ca/openssl.cnf` and these extensions:
+
+| Certificate | basicConstraints | keyUsage | extendedKeyUsage | subjectAltName |
+|---|---|---|---|---|
+| CA | critical, CA:TRUE | critical, keyCertSign, cRLSign | -- | -- |
+| Server | critical, CA:FALSE | critical, digitalSignature, keyEncipherment | serverAuth | DNS and IP names agents use |
+| Client | critical, CA:FALSE | critical, digitalSignature | clientAuth | DNS name matching the client CN |
+
+`openssl ca -gencrl -out crl.pem -config ca/openssl.cnf` writes the CRL. `openssl ca -revoke <cert> -config ca/openssl.cnf` revokes one. The Linux installer runs these steps and records a certificate that is not yet in `index.txt` before revoking it.
 
 ---
 
@@ -266,6 +275,7 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
+| `crl_path` | *(empty)* | PEM CRL. Empty skips checking. If set, startup fails when the file cannot be loaded. |
 
 #### Thread Pool
 
@@ -373,6 +383,7 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 | `client_crt` | `certs/client.crt` | Client TLS certificate |
 | `client_key` | `certs/client.key` | Client TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for server verification |
+| `crl_path` | *(empty)* | PEM CRL. Empty skips checking. If set, the agent exits when the file cannot be loaded. |
 
 #### Telemetry
 
@@ -486,7 +497,7 @@ rest_api_token = your-secret-token-here
 You should see startup output:
 
 ```
-=== SecureSeaHorse Server v5.1.1 starting ===
+=== SecureSeaHorse Server v5.1.2 starting ===
 [INFO] Traffic Classifier: ENABLED | 6 categories loaded
 [INFO] Threat Intel: ENABLED | 0 IoCs loaded
 [INFO] FIM Monitor: ENABLED
@@ -545,7 +556,7 @@ Monitored Endpoints                     SIEM Server
                                        +---------------------------+
 ```
 
-**Wire Protocol:** Binary V2 protocol with HMAC-SHA256 integrity verification on every packet. Message types: telemetry report (0x01), heartbeat (0x02), FIM report (0x03), process report (0x04), connection report (0x05), session report (0x06), software report (0x07).
+**Wire Protocol:** Binary V2 protocol with HMAC-SHA256 integrity verification on every packet. The HMAC key is TLS exported keying material. The label passed to `SSL_export_keying_material` is 22 bytes: `SEAHORSE_SIEM_HMAC_V1` followed by a trailing NUL (`strlen` of the text is 21). Message types: telemetry report (0x01), heartbeat (0x02), FIM report (0x03), process report (0x04), connection report (0x05), session report (0x06), software report (0x07).
 
 **Data Flow:** Client sends telemetry at configurable intervals. Server processes each report through a pipeline of analyzers (traffic classifier, threat intel, network inspector). Detections feed into the correlation engine and incident response automation. All data is persisted to PostgreSQL (if configured) and available via the REST API.
 
@@ -908,4 +919,4 @@ For large deployments (100+ agents):
 
 ---
 
-*SecureSeaHorse SIEM v5.1.1 -- Built with C++17, OpenSSL, PostgreSQL libpq, and CMake.*
+*SecureSeaHorse SIEM v5.1.2 -- Built with C++17, OpenSSL, PostgreSQL libpq, and CMake.*

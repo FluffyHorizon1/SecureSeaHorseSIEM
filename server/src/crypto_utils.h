@@ -45,10 +45,14 @@
 constexpr size_t HMAC_KEY_LEN    = 32;  // 256-bit key
 constexpr size_t HMAC_DIGEST_LEN = 32;  // SHA-256 output = 32 bytes
 
-// TLS Exported Keying Material label (RFC 5705)
-// Both sides derive the same key from the TLS master secret
+// TLS Exported Keying Material label (RFC 5705).
+// Both sides derive the same HMAC key from the TLS master secret.
+// The length on the wire is 22 bytes: the 21-character label plus the
+// trailing NUL counted by sizeof. strlen("SEAHORSE_SIEM_HMAC_V1") is 21
+// and is not the value passed to SSL_export_keying_material.
 static const char* const EKM_LABEL = "SEAHORSE_SIEM_HMAC_V1";
-constexpr size_t EKM_LABEL_LEN = 22;  // strlen("SEAHORSE_SIEM_HMAC_V1")
+constexpr size_t EKM_LABEL_LEN = sizeof("SEAHORSE_SIEM_HMAC_V1");
+static_assert(EKM_LABEL_LEN == 22, "EKM label length includes the trailing NUL");
 
 // =============================================================================
 // PROTOCOL V2 -- Message Types

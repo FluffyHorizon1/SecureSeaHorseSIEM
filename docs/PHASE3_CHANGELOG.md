@@ -15,7 +15,7 @@ Phase 3 hardens the on-wire protocol and adds connection lifecycle management. T
 **Solution:** HMAC-SHA256 signing using a key derived from the TLS session via `SSL_export_keying_material()` (RFC 5705).
 
 **How it works:**
-- After TLS handshake, both client and server call `SSL_export_keying_material()` with the label `SEAHORSE_SIEM_HMAC_V1` to derive an identical 256-bit HMAC key.
+- After TLS handshake, both client and server call `SSL_export_keying_material()` with the label `SEAHORSE_SIEM_HMAC_V1` to derive an identical 256-bit HMAC key. The length argument is 22 bytes: those 21 characters followed by a trailing NUL. `strlen` of the label is 21 and is not the length passed to OpenSSL. Peers must use 22 so both sides derive the same key.
 - No key is ever transmitted — it's derived from the TLS master secret.
 - The client signs every payload with `HMAC(key, payload)` and places the 32-byte digest in the v2 header.
 - The server verifies using `CRYPTO_memcmp()` (constant-time) to prevent timing side-channels.

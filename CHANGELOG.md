@@ -9,6 +9,17 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ---
 
+## [5.1.2] — 2026-11-29 — Certificate issuance and CRL loading
+
+### Changed
+- Linux `certs` keeps an existing CA. It creates `ca.crt` / `ca.key` only when they are missing, and stores `serial`, `index.txt`, and `openssl.cnf` so a certificate can be revoked and a CRL written. `certs init-ca` replaces a CA only when `SEAHORSE_CERT_CONFIRM=replace-ca`.
+- Leaf certificates are issued with `basicConstraints=CA:FALSE`, key usage, and extended key usage (`serverAuth` for the server, `clientAuth` for a client). The server certificate includes subjectAltName DNS and IP entries (hostname, `localhost`, `seahorse-server`, `127.0.0.1`, plus `SEAHORSE_SERVER_SANS`). Each client certificate has its own common name (`certs issue-client <name>`, or the host name for the default leaf).
+- Re-running `certs` does not replace an existing CA or existing leaves. `certs reissue-server` issues a new server leaf from the current CA. The installer writes an initial CRL with no revoked certificates. `crl_path` stays empty unless an operator sets it.
+- When `crl_path` is set and the CRL cannot be opened or parsed, the server exits and the agent exits instead of continuing. An empty `crl_path` still skips CRL checking.
+
+### Fixed
+- Documented the TLS exporter label length as 22 bytes (the label `SEAHORSE_SIEM_HMAC_V1` plus its trailing NUL) and pinned that length with `static_assert`. The value passed to `SSL_export_keying_material` is unchanged.
+
 ## [5.1.1] — 2026-11-25 — Windows CI Fix & Docs Truth-Up
 
 **Status:** merged to `main` (#25, 27 Nov 2026). No release tag has been

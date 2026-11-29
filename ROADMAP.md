@@ -1,9 +1,9 @@
 # SecureSeaHorse SIEM — Roadmap
 
-_Last updated: 2026-11-25, anchored to v5.1.1._
+_Last updated: 2026-11-29, anchored to v5.1.2._
 
-This roadmap is forward-looking from the v5.1.1 release. For the history
-of everything up to and including v5.1.1, see `CHANGELOG.md` and `docs/ROADMAP_v5.1.md`.
+This roadmap is forward-looking from the v5.1.2 release. For the history
+of everything up to and including v5.1.2, see `CHANGELOG.md` and `docs/ROADMAP_v5.1.md`.
 
 Every line has a one-line rationale. We treat the roadmap as a
 promissory hint, not a contract — timing slips on every serious SIEM
@@ -13,7 +13,7 @@ version), `P1` (committed), `P2` (planned), `P3` (exploratory).
 
 ---
 
-## Done @ v5.1.1 (current)
+## Done @ v5.1.2 (current)
 
 Phases 1–15 plus the hardened v5.1 modules (Phases 26–31, 33–34) are live
 in the buildable codebase. Unwired Phase 16–19, 21–22, 25 stubs remain
@@ -52,6 +52,12 @@ and in the DB. Ordered by priority for design-partner and hosted-service readine
 - **Version & docs truth-up.** Unified `VERSION` across server + client
   binaries, corrected port (`65432`) and config keys across `docs/USER_MANUAL.md`
   and installers, and separated wired vs planned features.
+
+### v5.1.2 — Certificate issuance and CRL loading (shipped)
+
+- **CA material is kept.** `install_linux.sh certs` creates a CA only when `ca.crt` and `ca.key` are missing, and leaves an existing root in place. Replacing it is `certs init-ca` with `SEAHORSE_CERT_CONFIRM=replace-ca`.
+- **Leaf extensions and per-client names.** New leaves set `CA:FALSE`, key usage, and extended key usage. The server leaf carries subjectAltName DNS and IP entries. `certs issue-client` issues an extra client certificate with its own common name.
+- **CRL.** `certs revoke` and `certs crl` write a PEM CRL. `crl_path` still defaults to empty. When it is set, a CRL that cannot be loaded stops the server and the agent.
 
 ### v5.2 — Hosted multi-tenant readiness & core engines (in priority order)
 

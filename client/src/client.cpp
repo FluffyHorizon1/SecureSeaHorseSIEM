@@ -21,7 +21,7 @@
 
 // --- Phase 1 + 3 + 6 Headers ---
 #ifndef SEAHORSE_VERSION
-#define SEAHORSE_VERSION "5.1.1"
+#define SEAHORSE_VERSION "5.1.2"
 #endif
 
 #include "client_protocol.h" 
@@ -199,13 +199,17 @@ SSL_CTX* create_client_context(const AppConfig& conf) {
     // =========================================================================
     // PHASE 3 [CRL]: Load Certificate Revocation List
     // =========================================================================
+    // CRL checking is off when crl_path is empty. A configured path must load.
     std::string crl_path = conf.get("crl_path", "");
     if (!crl_path.empty()) {
-        if (load_crl(ctx, crl_path)) {
-            logger->log(AsyncLogger::INFO, "CRL loaded: " + crl_path);
-        } else {
-            logger->log(AsyncLogger::WARN, "CRL load failed: " + crl_path + " -- continuing without CRL.");
+        if (!load_crl(ctx, crl_path)) {
+            std::cerr << "[CRL] Refusing to connect: crl_path is set but the CRL could not be loaded: "
+                      << crl_path << "\n";
+            logger->log(AsyncLogger::ERROR_LOG,
+                "CRL load failed: " + crl_path + ". crl_path is set; refusing to connect.");
+            exit(EXIT_FAILURE);
         }
+        logger->log(AsyncLogger::INFO, "CRL loaded: " + crl_path);
     }
 
     // =========================================================================

@@ -54,6 +54,16 @@ if(TARGET test_sigma)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
+# Certificate issuance, CRL, and mTLS startup checks. OpenSSL CLI and bash.
+if(UNIX AND TARGET SeaHorseServer AND TARGET SeaHorseClient
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_pki.sh")
+    add_test(NAME test_pki
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_pki.sh"
+                "$<TARGET_FILE:SeaHorseServer>"
+                "$<TARGET_FILE:SeaHorseClient>")
+    set_tests_properties(test_pki PROPERTIES TIMEOUT 180)
+endif()
+
 # Optional: full unread-key audit (lists every shipped key the code never
 # conf.get-s). Skipped if Python is not on PATH or the script is absent.
 find_package(Python3 COMPONENTS Interpreter QUIET)

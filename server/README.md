@@ -1,4 +1,4 @@
-# SeaHorseServer v5.1.1
+# SeaHorseServer v5.1.2
 
 Central SIEM analysis server. Standalone program — builds independently of
 the client.

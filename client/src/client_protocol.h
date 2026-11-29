@@ -179,7 +179,7 @@ inline void print_client_usage(const char* prog) {
               << "  hmac_enabled           Use HMAC-SHA256 instead of CRC32 (default: true)\n"
               << "  heartbeat_interval_s   Heartbeat ping interval (default: 15)\n"
               << "  heartbeat_timeout_s    Max time without pong before reconnect (default: 45)\n"
-              << "  crl_path               Path to CRL file (optional)\n"
+              << "  crl_path               PEM CRL. Empty skips checks; a set path must load\n"
               << "  ocsp_stapling          Request OCSP stapled response (default: true)\n"
               << "  cert_pin_sha256        Expected server cert SHA-256 pin (optional)\n";
 }
