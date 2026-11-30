@@ -233,6 +233,8 @@ openssl x509 -req -in server.csr \
 #      URI SAN  urn:seahorse:device:<id>
 #      CN       device-<id>   or   <id>
 #    A DNS or URI identity wins over CN. CN=seahorse-client is not a device id.
+#    Names are read as the raw certificate bytes (ASCII / UTF-8). A BMPString
+#    (UTF-16) CN does not match, so that certificate is treated as unbound.
 cat > client-san.cnf <<'EOF'
 [req]
 distinguished_name = dn
@@ -287,7 +289,7 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
-| `mtls_device_bind` | `enforce` if the key is absent. The shipped `server.conf` sets `warn` for the cert-reissue window and will move to `enforce`. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` accepts them and logs every unbound claim (certificate CN, peer address, and the device id enforce would reject). `off` trusts the payload. |
+| `mtls_device_bind` | `enforce` if the key is absent or unrecognised. The shipped `server.conf` sets `warn` for the cert-reissue window and will move to `enforce`. Only `enforce`, `warn` and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. |
 
 #### Thread Pool
 

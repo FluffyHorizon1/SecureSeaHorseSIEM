@@ -93,8 +93,11 @@ struct ClaimDecision {
     std::string reason;   // match | mismatch | unbound | ambiguous | invalid | disabled
 };
 
-// Parse mtls_device_bind. Unknown or empty values fail closed to Enforce
-// and set *recognized to false when the pointer is non-null.
+// Parse mtls_device_bind. Only the three spellings enforce, warn and off
+// are recognised. Anything else, including true/false/0/1, fails closed to
+// Enforce and sets *recognized to false. "false" must not mean off: an
+// operator who writes false to mean "do not relax" would otherwise disable
+// binding.
 inline MtlsBindMode parse_mtls_bind_mode(const std::string& raw, bool* recognized = nullptr) {
     std::string v;
     v.reserve(raw.size());
@@ -106,16 +109,18 @@ inline MtlsBindMode parse_mtls_bind_mode(const std::string& raw, bool* recognize
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         v.push_back(c);
     }
-    auto ok = [&](MtlsBindMode m) {
+    if (v == "enforce") {
         if (recognized) *recognized = true;
-        return m;
-    };
-    if (v == "enforce" || v == "enforcing" || v == "on" || v == "true" || v == "yes" || v == "1")
-        return ok(MtlsBindMode::Enforce);
-    if (v == "warn" || v == "warning" || v == "flag")
-        return ok(MtlsBindMode::Warn);
-    if (v == "off" || v == "disable" || v == "disabled" || v == "false" || v == "no" || v == "0")
-        return ok(MtlsBindMode::Off);
+        return MtlsBindMode::Enforce;
+    }
+    if (v == "warn") {
+        if (recognized) *recognized = true;
+        return MtlsBindMode::Warn;
+    }
+    if (v == "off") {
+        if (recognized) *recognized = true;
+        return MtlsBindMode::Off;
+    }
     if (recognized) *recognized = false;
     return MtlsBindMode::Enforce;
 }
@@ -127,6 +132,20 @@ inline const char* mtls_bind_mode_str(MtlsBindMode m) {
         case MtlsBindMode::Off:     return "off";
     }
     return "enforce";
+}
+
+// WARN text when binding is relaxed. Empty when the mode is enforce.
+inline std::string mtls_relaxed_bind_warning(MtlsBindMode mode) {
+    if (mode == MtlsBindMode::Enforce) return "";
+    return std::string("mTLS device binding NOT enforced (mtls_device_bind=")
+        + mtls_bind_mode_str(mode)
+        + "): payload device_id is trusted; set enforce after reissuing certs";
+}
+
+// A cert that did not yield a device id, while binding is not enforce,
+// is logged at WARN as soon as the connection is up (not on the first payload).
+inline bool mtls_peer_gap_is_loud(MtlsBindMode mode, CertIdentityStatus status) {
+    return mode != MtlsBindMode::Enforce && status != CertIdentityStatus::Bound;
 }
 
 inline const char* cert_identity_status_str(CertIdentityStatus s) {

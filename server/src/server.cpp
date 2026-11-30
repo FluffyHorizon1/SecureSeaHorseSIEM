@@ -128,6 +128,7 @@ struct AgentSession {
     CertIdentity cert;
     MtlsBindMode bind_mode = MtlsBindMode::Enforce;
     bool noted_identity_gap = false;  // ambiguous/invalid logged once per connection
+    bool recorded_mismatch = false;   // one security_events row per connection
 };
 
 static int64_t wall_clock_ms() {
@@ -171,11 +172,14 @@ static bool gate_claimed_device(AgentSession& session, int32_t claimed, const ch
             if (gap) session.noted_identity_gap = true;
         }
     }
-    if (d.reason == "mismatch" && pg_store && session.cert.status == CertIdentityStatus::Bound) {
+    if (d.reason == "mismatch" && !session.recorded_mismatch && pg_store
+        && session.cert.status == CertIdentityStatus::Bound) {
+        session.recorded_mismatch = true;
         const std::string detail =
             "claimed_device_id=" + std::to_string(claimed)
             + " cert_device_id=" + std::to_string(session.cert.device_id)
             + " peer_ip=" + session.peer_ip
+            + " cn=" + session.subject_cn
             + " action=" + claim_action_str(d.action);
         pg_store->insert_security_event(
             session.cert.device_id, wall_clock_ms(), session.peer_ip.c_str(),
@@ -1092,14 +1096,26 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             if (c == '\0' || static_cast<unsigned char>(c) < 32) c = '?';
         }
         session.subject_cn = cn;
-        logger->log(AsyncLogger::INFO,
+        const std::string peer_line =
             std::string("mTLS peer status=") + cert_identity_status_str(session.cert.status)
             + " device_id=" + (session.cert.status == CertIdentityStatus::Bound
                     ? std::to_string(session.cert.device_id) : std::string("-"))
             + " via=" + (session.cert.source.empty() ? "-" : session.cert.source)
             + " cn=" + cn
             + " peer_ip=" + session.peer_ip
-            + " bind=" + mtls_bind_mode_str(session.bind_mode));
+            + " bind=" + mtls_bind_mode_str(session.bind_mode);
+        // Not-bound certs are WARN immediately when binding is relaxed, so
+        // the gap is visible before any payload arrives.
+        const bool loud = mtls_peer_gap_is_loud(session.bind_mode, session.cert.status);
+        logger->log(loud ? AsyncLogger::WARN : AsyncLogger::INFO, peer_line);
+        if (loud && pg_store) {
+            const char* rule = "mtls_device_unbound";
+            if (session.cert.status == CertIdentityStatus::Ambiguous) rule = "mtls_device_ambiguous";
+            else if (session.cert.status == CertIdentityStatus::Invalid) rule = "mtls_device_invalid";
+            pg_store->insert_security_event(
+                0, wall_clock_ms(), session.peer_ip.c_str(),
+                rule, "high", "identity", peer_line);
+        }
     }
 
     // Phase 3: HMAC key derivation
@@ -1337,13 +1353,15 @@ int main(int argc, char* argv[]) {
             logger->log(AsyncLogger::WARN,
                 "mtls_device_bind=\"" + raw + "\" is not enforce, warn, or off; using enforce");
         }
-        logger->log(AsyncLogger::INFO,
-            std::string("mTLS device bind: ") + mtls_bind_mode_str(g_mtls_bind_mode));
         if (g_mtls_bind_mode == MtlsBindMode::Enforce) {
+            logger->log(AsyncLogger::INFO,
+                std::string("mTLS device bind: ") + mtls_bind_mode_str(g_mtls_bind_mode));
             logger->log(AsyncLogger::INFO,
                 "Client certificates must carry device-<id> "
                 "(CN=device-<id> or DNS SAN device-<id>.agent.seahorse). "
                 "Set mtls_device_bind=warn until an existing fleet is reissued.");
+        } else {
+            logger->log(AsyncLogger::WARN, mtls_relaxed_bind_warning(g_mtls_bind_mode));
         }
     }
 

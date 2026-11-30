@@ -212,8 +212,15 @@ int main() {
         CHECK(ok);
         CHECK(parse_mtls_bind_mode("off", &ok) == MtlsBindMode::Off);
         CHECK(ok);
+        ok = true;
         CHECK(parse_mtls_bind_mode("true", &ok) == MtlsBindMode::Enforce);
-        CHECK(parse_mtls_bind_mode("0", &ok) == MtlsBindMode::Off);
+        CHECK(!ok);   // only the spelling "enforce" is recognised
+        ok = true;
+        CHECK(parse_mtls_bind_mode("false", &ok) == MtlsBindMode::Enforce);
+        CHECK(!ok);   // "false" must not mean off
+        ok = true;
+        CHECK(parse_mtls_bind_mode("0", &ok) == MtlsBindMode::Enforce);
+        CHECK(!ok);
         ok = true;
         CHECK(parse_mtls_bind_mode("sometimes", &ok) == MtlsBindMode::Enforce);
         CHECK(!ok);
@@ -221,6 +228,16 @@ int main() {
         CHECK(parse_mtls_bind_mode("", &ok) == MtlsBindMode::Enforce);
         CHECK(!ok);
         CHECK(std::string(mtls_bind_mode_str(MtlsBindMode::Warn)) == "warn");
+        const std::string warn_line = mtls_relaxed_bind_warning(MtlsBindMode::Warn);
+        CHECK(warn_line.find("mTLS device binding NOT enforced (mtls_device_bind=warn)") != std::string::npos);
+        CHECK(warn_line.find("payload device_id is trusted") != std::string::npos);
+        CHECK(mtls_relaxed_bind_warning(MtlsBindMode::Off).find("mtls_device_bind=off") != std::string::npos);
+        CHECK(mtls_relaxed_bind_warning(MtlsBindMode::Enforce).empty());
+        CHECK(mtls_peer_gap_is_loud(MtlsBindMode::Warn, CertIdentityStatus::Absent));
+        CHECK(mtls_peer_gap_is_loud(MtlsBindMode::Off, CertIdentityStatus::Invalid));
+        CHECK(mtls_peer_gap_is_loud(MtlsBindMode::Warn, CertIdentityStatus::Ambiguous));
+        CHECK(!mtls_peer_gap_is_loud(MtlsBindMode::Enforce, CertIdentityStatus::Absent));
+        CHECK(!mtls_peer_gap_is_loud(MtlsBindMode::Warn, CertIdentityStatus::Bound));
     }
 
     // warn + unbound logs every claim at WARN. No once-only suppression.

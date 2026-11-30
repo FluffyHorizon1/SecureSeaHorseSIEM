@@ -54,6 +54,10 @@ int main() {
         CHECK(server.count(k) == 1);
         CHECK(is_false(server[k]));
     }
+    // Shipped file is warn for the cert-reissue window. A missing key in
+    // code still means enforce; this assignment must not drift back.
+    CHECK(server.count("mtls_device_bind") == 1);
+    CHECK(server["mtls_device_bind"] == "warn");
     const char* client_false[] = {
         "selfprotect_enabled", "selfprotect_watchdog",
         "selfprotect_accept_updates", "usb_monitor_enabled"
