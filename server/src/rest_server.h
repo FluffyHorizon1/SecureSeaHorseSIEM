@@ -52,6 +52,8 @@ typedef int socklen_t;
 #include <cstring>
 #include <cstdint>
 
+#include "json_util.h"
+
 // =============================================================================
 // HTTP REQUEST
 // =============================================================================
@@ -144,19 +146,7 @@ struct HttpResponse {
     }
 
     static std::string json_escape(const std::string& s) {
-        std::string out;
-        out.reserve(s.size() + 16);
-        for (char c : s) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n";  break;
-                case '\r': out += "\\r";  break;
-                case '\t': out += "\\t";  break;
-                default:   out += c;      break;
-            }
-        }
-        return out;
+        return seahorse::json_escape(s);
     }
 
     static std::string status_for(int code) {

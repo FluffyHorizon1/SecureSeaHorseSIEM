@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <iomanip>
 
+#include "json_util.h"
+
 // =============================================================================
 // DEVICE INFO -- Inventory record for a single agent
 // =============================================================================
@@ -339,16 +341,7 @@ private:
     }
 
     static std::string json_escape(const std::string& s) {
-        std::string out;
-        for (char c : s) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n";  break;
-                default:   out += c;
-            }
-        }
-        return out;
+        return seahorse::json_escape(s);
     }
 
     std::string device_to_json(const DeviceInfo& d, int64_t now_ms) const {
@@ -361,7 +354,7 @@ private:
           << ",\"peer_ip\":\"" << json_escape(dev.peer_ip) << "\""
           << ",\"os_name\":\"" << json_escape(dev.os_name) << "\""
           << ",\"agent_version\":\"" << json_escape(dev.agent_version) << "\""
-          << ",\"status\":\"" << dev.status << "\""
+          << ",\"status\":\"" << json_escape(dev.status) << "\""
           << ",\"health_score\":" << std::fixed << std::setprecision(2) << dev.health_score
           << ",\"quarantined\":" << (dev.quarantined ? "true" : "false")
           << ",\"group\":\"" << json_escape(dev.group) << "\""

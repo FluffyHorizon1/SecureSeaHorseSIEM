@@ -13,9 +13,12 @@ int main() {
     CHECK(HttpResponse::json_escape("plain") == "plain");
     CHECK(HttpResponse::json_escape("a\"b") == "a\\\"b");
     CHECK(HttpResponse::json_escape("a\\b") == "a\\\\b");
-    CHECK(HttpResponse::json_escape("line1\nline2") == "line1\\nline2");
-    CHECK(HttpResponse::json_escape("tab\there") == "tab\\there");
-    CHECK(HttpResponse::json_escape("cr\r") == "cr\\r");
+    // Controls, including the ones that used to be short escapes, are \u00XX.
+    CHECK(HttpResponse::json_escape("line1\nline2") == "line1\\u000aline2");
+    CHECK(HttpResponse::json_escape("tab\there") == "tab\\u0009here");
+    CHECK(HttpResponse::json_escape("cr\r") == "cr\\u000d");
+    CHECK(HttpResponse::json_escape(std::string(1, '\x01')) == "\\u0001");
+    CHECK(HttpResponse::json_escape(std::string(1, '\0')) == "\\u0000");
 
     // A quote-injection attempt in a value cannot break out of the JSON string:
     // every embedded quote is emitted as \" so the value stays one JSON string.

@@ -16,6 +16,7 @@ set(SEAHORSE_TESTS
     test_deserializers
     test_config
     test_json_escape
+    test_query_json
     test_hunt
     test_rate_limiter
     test_ml
