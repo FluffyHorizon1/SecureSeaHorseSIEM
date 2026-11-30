@@ -5,7 +5,9 @@
 #include "test_util.h"
 #include "mtls_identity.h"
 #include "fleet_manager.h"
+#include "server_protocol.h"
 
+#include <fstream>
 #include <string>
 
 static CertNames names_cn(const std::string& cn) {
@@ -219,6 +221,39 @@ int main() {
         CHECK(parse_mtls_bind_mode("", &ok) == MtlsBindMode::Enforce);
         CHECK(!ok);
         CHECK(std::string(mtls_bind_mode_str(MtlsBindMode::Warn)) == "warn");
+    }
+
+    // warn + unbound logs every claim at WARN. No once-only suppression.
+    // The line names the certificate CN, the socket peer, and the device id
+    // enforce would have rejected.
+    {
+        const std::string cn = "seahorse-client";
+        const std::string peer = "203.0.113.9";
+        const int32_t claimed = 7001;
+        const std::string line = format_unbound_warn_line(cn, peer, claimed);
+        const std::string again = format_unbound_warn_line(cn, peer, claimed);
+        CHECK(line == again);
+        CHECK(line.find("cn=seahorse-client") != std::string::npos);
+        CHECK(line.find("peer_ip=203.0.113.9") != std::string::npos);
+        CHECK(line.find("would_reject_device_id=7001") != std::string::npos);
+
+        const std::string path = "unbound_warn_test.log";
+        std::remove(path.c_str());
+        {
+            AsyncLogger logger(path, 1024 * 1024, 2, false);
+            logger.log(AsyncLogger::WARN, line);
+            logger.log(AsyncLogger::WARN, again);
+        }
+        std::ifstream in(path);
+        CHECK(in.good());
+        std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+        CHECK(content.find("[WARN]") != std::string::npos);
+        int hits = 0;
+        for (size_t pos = 0; (pos = content.find(line, pos)) != std::string::npos; pos += line.size())
+            ++hits;
+        CHECK(hits == 2);
+        std::remove(path.c_str());
     }
 
     // Fleet keeps the agent-reported address and the socket address apart.

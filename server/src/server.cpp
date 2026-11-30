@@ -124,9 +124,10 @@ static MtlsBindMode g_mtls_bind_mode = MtlsBindMode::Enforce;
 // peer_ip is getpeername, kept beside whatever address the agent reports.
 struct AgentSession {
     std::string peer_ip = "unknown";
+    std::string subject_cn;           // first CN, controls replaced for logs
     CertIdentity cert;
     MtlsBindMode bind_mode = MtlsBindMode::Enforce;
-    bool noted_identity_gap = false;  // unbound/ambiguous/invalid logged once
+    bool noted_identity_gap = false;  // ambiguous/invalid logged once per connection
 };
 
 static int64_t wall_clock_ms() {
@@ -152,16 +153,23 @@ static std::string mtls_claim_message(const char* what, const AgentSession& sess
 
 // true => ingest under the claimed device_id. Reject drops the payload and
 // does not rewrite it onto the certificate id. Mismatches are logged (and
-// written to security_events) on every payload; a cert with no usable id is
-// logged once per connection so warn-mode migration does not flood the log.
+// written to security_events) on every payload. In warn mode an unbound
+// certificate is logged at WARN on every claim (CN, peer, claimed id),
+// with no once-only suppression. Ambiguous or invalid certs are logged once
+// per connection.
 static bool gate_claimed_device(AgentSession& session, int32_t claimed, const char* what) {
     const ClaimDecision d = evaluate_device_claim(session.bind_mode, session.cert, claimed);
     if (d.action == ClaimAction::Accept) return true;
 
-    const bool gap = (d.reason == "unbound" || d.reason == "ambiguous" || d.reason == "invalid");
-    if (!gap || !session.noted_identity_gap) {
-        if (logger) logger->log(AsyncLogger::WARN, mtls_claim_message(what, session, claimed, d));
-        if (gap) session.noted_identity_gap = true;
+    if (d.reason == "unbound" && session.bind_mode == MtlsBindMode::Warn) {
+        if (logger) logger->log(AsyncLogger::WARN,
+            format_unbound_warn_line(session.subject_cn, session.peer_ip, claimed));
+    } else {
+        const bool gap = (d.reason == "ambiguous" || d.reason == "invalid");
+        if (!gap || !session.noted_identity_gap) {
+            if (logger) logger->log(AsyncLogger::WARN, mtls_claim_message(what, session, claimed, d));
+            if (gap) session.noted_identity_gap = true;
+        }
     }
     if (d.reason == "mismatch" && pg_store && session.cert.status == CertIdentityStatus::Bound) {
         const std::string detail =
@@ -1083,6 +1091,7 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         for (char& c : cn) {
             if (c == '\0' || static_cast<unsigned char>(c) < 32) c = '?';
         }
+        session.subject_cn = cn;
         logger->log(AsyncLogger::INFO,
             std::string("mTLS peer status=") + cert_identity_status_str(session.cert.status)
             + " device_id=" + (session.cert.status == CertIdentityStatus::Bound

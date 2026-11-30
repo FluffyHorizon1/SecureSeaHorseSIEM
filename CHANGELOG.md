@@ -14,12 +14,13 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
   DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
-  or subject CN `device-<id>` / `<id>`. `mtls_device_bind` defaults to
-  `enforce` (a missing key does too): sessions whose cert has no device id
-  are closed, and payloads that claim a different id are dropped. `warn`
-  ingests and logs; `off` is the previous trust-the-payload behaviour.
-  Existing `CN=seahorse-client` deployments must set `warn` or `off` until
-  certs are reissued. See `docs/THREAT_MODEL.md`.
+  or subject CN `device-<id>` / `<id>`. A missing `mtls_device_bind` key
+  means `enforce`: sessions whose cert has no device id are closed, and
+  payloads that claim a different id are dropped. The shipped `server.conf`
+  sets `warn` for the cert-reissue window (it will move to `enforce`).
+  In `warn`, every unbound claim is logged at WARN with the certificate CN,
+  the peer address, and the device id enforce would have rejected. `off` is
+  the previous trust-the-payload behaviour. See `docs/THREAT_MODEL.md`.
 - **Socket peer address is stored beside the agent-reported address**
   (`telemetry.peer_ip`, `peer_ip` on `/api/devices`). `machine_ip` is still
   whatever the agent sent.

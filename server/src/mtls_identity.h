@@ -38,8 +38,11 @@
 //   enforce  Drop the TLS session when the cert has no usable device id.
 //            Drop any payload whose claimed device_id is not that id.
 //            The claimed id is never rewritten onto the certificate's id.
-//   warn     Accept the payload under the claimed device_id, but flag it
-//            (log, and a security_events row on an actual id mismatch).
+//   warn     Accept the payload under the claimed device_id, but flag it.
+//            An unbound certificate (no device id) is logged at WARN on
+//            every claim: CN, peer address, and the device_id enforce
+//            would have rejected. There is no once-only or rate limit.
+//            An id mismatch is also written to security_events.
 //   off      Legacy: trust the claimed device_id. The cert is still read
 //            and the socket peer IP is still recorded.
 //
@@ -334,6 +337,23 @@ inline CertIdentity derive_device_identity(const CertNames& names) {
     CertIdentity absent;
     absent.status = CertIdentityStatus::Absent;
     return absent;
+}
+
+// WARN line for warn-mode when the peer certificate has no device id.
+// `claimed_device_id` is the payload identity enforce would have rejected.
+// Emitted on every such claim; callers must not suppress repeats.
+inline std::string format_unbound_warn_line(const std::string& common_name,
+                                            const std::string& peer_ip,
+                                            int32_t claimed_device_id) {
+    std::string cn = common_name.empty() ? std::string("-") : common_name;
+    for (char& c : cn) {
+        if (static_cast<unsigned char>(c) < 32 || c == '\x7f') c = '?';
+    }
+    const std::string peer = peer_ip.empty() ? std::string("unknown") : peer_ip;
+    return std::string("[MTLS] unbound cn=") + cn
+        + " peer_ip=" + peer
+        + " would_reject_device_id=" + std::to_string(claimed_device_id)
+        + " bind=warn";
 }
 
 inline ClaimDecision evaluate_device_claim(MtlsBindMode mode, const CertIdentity& ident, int32_t claimed) {
