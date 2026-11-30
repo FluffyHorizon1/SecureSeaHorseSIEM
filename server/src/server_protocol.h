@@ -1,13 +1,17 @@
 #ifndef SERVER_PROTOCOL_H
 #define SERVER_PROTOCOL_H
 
-#define _CRT_SECURE_NO_WARNINGS 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX  // Prevent Windows min/max macro conflicts
 #endif 
 #if defined(_MSC_VER) && !defined(_WIN32)
 #define _WIN32
 #endif
+
+#include "ascii_tolower.h"
 
 #include <cstdint>
 #include <cstring>
@@ -46,6 +50,7 @@ struct PacketHeader {
     uint32_t payload_len = 0;
     uint32_t checksum = 0;
 };
+static_assert(sizeof(PacketHeader) == 14, "v1 PacketHeader is magic+version+len+crc");
 
 struct RawTelemetry {
     uint16_t struct_version = 0;
@@ -140,7 +145,7 @@ struct AppConfig {
     bool get_bool(const std::string& key, bool def) const {
         if (!data.count(key)) return def;
         std::string v = data.at(key);
-        std::transform(v.begin(), v.end(), v.begin(), ::tolower);
+        std::transform(v.begin(), v.end(), v.begin(), seahorse_ascii_tolower);
         if (v == "true" || v == "1" || v == "yes") return true;
         if (v == "false" || v == "0" || v == "no") return false;
         return def;

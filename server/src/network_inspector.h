@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 10: Network Deep Inspection
 // =============================================================================
@@ -61,7 +63,7 @@ public:
         if (domain.empty() || domain.size() < 4) return findings;
 
         std::string lower = domain;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
 
         // --- DGA Detection: Entropy + consonant ratio ---
         double entropy = char_entropy(lower);
@@ -176,7 +178,7 @@ private:
             if (c == '.' || c == '-') continue;
             if (std::isalpha(c)) {
                 alpha++;
-                if (vowels.find(std::tolower(c)) == std::string::npos)
+                if (vowels.find(seahorse_ascii_tolower(static_cast<unsigned char>(c))) == std::string::npos)
                     consonants++;
             }
         }

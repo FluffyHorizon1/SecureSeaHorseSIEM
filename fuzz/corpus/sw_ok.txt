@@ -1,0 +1,5 @@
+SWRPT|42|100|1
+nginx|1.24|nginx.org|2026-01-01|1048576
+SW_CHANGES
+installed|nginx|1.24|
+SW_END

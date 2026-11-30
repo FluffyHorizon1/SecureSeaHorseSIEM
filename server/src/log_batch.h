@@ -15,8 +15,10 @@
 //     existing "Unknown v2 msg_type" default -- the stream stays in sync.
 // =============================================================================
 
+#include <charconv>
 #include <cstdint>
 #include <string>
+#include <system_error>
 #include <vector>
 #include <sstream>
 #include <cctype>
@@ -68,6 +70,19 @@ inline std::string serialize_log_batch(const LogBatch& batch) {
 }
 
 namespace log_batch_detail {
+// Whole token, no whitespace, no trailing junk. Rejects values that do not
+// fit in long long so callers can range-check before narrowing.
+inline bool parse_i64(const std::string& v, long long& out) {
+    if (v.empty()) return false;
+    const char* first = v.data();
+    const char* last = first + v.size();
+    long long n = 0;
+    auto res = std::from_chars(first, last, n);
+    if (res.ec != std::errc() || res.ptr != last) return false;
+    out = n;
+    return true;
+}
+
 inline bool read_line(const std::string& s, size_t& i, std::string& line) {
     if (i >= s.size()) return false;
     size_t start = i;
@@ -93,9 +108,22 @@ inline LogBatch deserialize_log_batch(const std::string& payload) {
         if (eq == std::string::npos) return {};
         std::string k = line.substr(0, eq);
         std::string v = line.substr(eq + 1);
-        if (k == "device_id") batch.device_id = static_cast<int32_t>(std::stoll(v));
-        else if (k == "timestamp_ms") batch.timestamp_ms = std::stoll(v);
-        else if (k == "record_count") declared = static_cast<int>(std::stoll(v));
+        // Malformed or out-of-range numbers return an empty batch. Narrowing
+        // without a range check turned record_count 4294967297 into 1, which
+        // then passed the 4096 cap. device_id has the same hole.
+        if (k == "device_id" || k == "timestamp_ms" || k == "record_count") {
+            long long n = 0;
+            if (!log_batch_detail::parse_i64(v, n)) return {};
+            if (k == "device_id") {
+                if (n < INT32_MIN || n > INT32_MAX) return {};
+                batch.device_id = static_cast<int32_t>(n);
+            } else if (k == "timestamp_ms") {
+                batch.timestamp_ms = n;
+            } else {
+                if (n < 0 || n > 4096) return {};
+                declared = static_cast<int>(n);
+            }
+        }
     }
     if (declared < 0 || declared > 4096) return {};
     batch.records.reserve(static_cast<size_t>(declared));
@@ -106,7 +134,9 @@ inline LogBatch deserialize_log_batch(const std::string& payload) {
         rec.source = line.substr(7);
         if (!log_batch_detail::read_line(payload, i, line)) return {};
         if (line.rfind("ts=", 0) != 0) return {};
-        rec.timestamp_ms = std::stoll(line.substr(3));
+        long long ts = 0;
+        if (!log_batch_detail::parse_i64(line.substr(3), ts)) return {};
+        rec.timestamp_ms = ts;
         if (!log_batch_detail::read_line(payload, i, line)) return {};
         // length
         size_t len = 0;
