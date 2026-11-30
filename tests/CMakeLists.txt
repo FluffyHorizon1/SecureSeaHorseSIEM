@@ -27,6 +27,9 @@ set(SEAHORSE_TESTS
     test_sigma
     test_sigma_ingest
     test_rest_auth
+    test_mtls_identity
+    test_socket_io
+    test_mtls_x509
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -49,6 +52,17 @@ endforeach()
 if(TARGET test_conf_honest)
     target_compile_definitions(test_conf_honest PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# Peer-certificate parsing needs OpenSSL. The superbuild already found it for
+# the server; require it here so a green CI run actually executes this test.
+if(TARGET test_mtls_x509)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(test_mtls_x509 PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+if(TARGET test_socket_io AND WIN32)
+    target_link_libraries(test_socket_io PRIVATE ws2_32)
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).

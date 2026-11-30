@@ -98,7 +98,18 @@ def main() -> int:
         for rel, line, key, val in overclaim:
             print(f"  {rel}:{line}  {key} = {val}")
         return 1
+
+    # Shipped server.conf stays warn for the cert-reissue window. The code
+    # default when the key is absent is enforce; this assignment must not drift.
+    server_conf = root / "server" / "config" / "server.conf"
+    bind = {k: v for k, v, _ in conf_assignments(server_conf)}.get("mtls_device_bind")
+    if bind != "warn":
+        print(f"\nFAIL: server/config/server.conf mtls_device_bind must be warn "
+              f"(cert-reissue window), got {bind!r}")
+        return 1
+
     print("\nOK: no unread shipped key defaults to true (except documented hunt_enabled).")
+    print("OK: shipped mtls_device_bind = warn")
     return 0
 
 

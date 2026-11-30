@@ -202,7 +202,9 @@ inline void print_server_usage(const char* prog) {
               << "\nPhase 2 -- Data Intelligence:\n"
               << "  db_enabled / db_host / db_port / db_name / db_user / db_pass\n"
               << "  rules_file             Path to regex rules (default: rules.conf)\n"
-              << "  alert_enabled / alert_log\n";
+              << "  alert_enabled / alert_log\n"
+              << "\nAgent identity:\n"
+              << "  mtls_device_bind       enforce (default) | warn | off\n";
 }
 
 inline CliArgs parse_server_cli(int argc, char* argv[]) {

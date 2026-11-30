@@ -226,13 +226,36 @@ openssl x509 -req -in server.csr \
   -CA ca.crt -CAkey ca.key -CAcreateserial \
   -days 365 -out server.crt
 
-# 3. Create client certificate
+# 3. Create a client certificate bound to device_id 7001.
+#    The server (mtls_device_bind=enforce) reads this id from the cert.
+#    Use the same number as device_id in client.conf. Accepted forms:
+#      DNS SAN  device-<id>.agent.seahorse     (preferred)
+#      URI SAN  urn:seahorse:device:<id>
+#      CN       device-<id>   or   <id>
+#    A DNS or URI identity wins over CN. CN=seahorse-client is not a device id.
+#    Names are read as the raw certificate bytes (ASCII / UTF-8). A BMPString
+#    (UTF-16) CN does not match, so that certificate is treated as unbound.
+cat > client-san.cnf <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = device-7001
+O = YourOrg
+[v3_agent]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth
+subjectAltName = DNS:device-7001.agent.seahorse,URI:urn:seahorse:device:7001
+EOF
 openssl req -newkey rsa:2048 -nodes \
   -keyout client.key -out client.csr \
-  -subj "/CN=seahorse-client"
+  -config client-san.cnf
 openssl x509 -req -in client.csr \
   -CA ca.crt -CAkey ca.key -CAcreateserial \
-  -days 365 -out client.crt
+  -days 365 -out client.crt \
+  -extfile client-san.cnf -extensions v3_agent
+rm -f client-san.cnf
 
 # 4. Clean up CSRs
 rm -f *.csr *.srl
@@ -266,6 +289,7 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
+| `mtls_device_bind` | `enforce` if the key is absent or unrecognised. The shipped `server.conf` sets `warn` for the cert-reissue window and will move to `enforce`. Only `enforce`, `warn` and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. |
 
 #### Thread Pool
 
@@ -369,7 +393,7 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 |---|---|---|
 | `server_ip` | `127.0.0.1` | Server hostname or IP |
 | `port` | `65432` | Server TLS port |
-| `device_id` | `7001` | Unique device ID (must be unique per agent) |
+| `device_id` | `7001` | Unique device ID. Must match the client certificate (see §3.4) when the server uses `mtls_device_bind=enforce` |
 | `client_crt` | `certs/client.crt` | Client TLS certificate |
 | `client_key` | `certs/client.key` | Client TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for server verification |

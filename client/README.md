@@ -45,7 +45,10 @@ cmake --build . --config Release
 ```
 
 Set `server_ip`, `device_id`, and cert paths in `client.conf` first. The
-config is staged into the build directory at configure time.
+client certificate must carry that same device id (DNS SAN
+`device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`, or CN
+`device-<id>`) when the server is on the default `mtls_device_bind=enforce`.
+The config is staged into the build directory at configure time.
 
 ## Layout
 

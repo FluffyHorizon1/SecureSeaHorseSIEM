@@ -9,6 +9,28 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Agent `device_id` is taken from the verified mTLS client certificate.**
+  DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
+  or subject CN `device-<id>` / `<id>`. A missing `mtls_device_bind` key
+  means `enforce`: sessions whose cert has no device id are closed, and
+  payloads that claim a different id are dropped. The shipped `server.conf`
+  sets `warn` for the cert-reissue window (it will move to `enforce`).
+  In `warn` or `off`, startup logs at WARN that binding is not enforced.
+  A certificate that is not bound is logged at WARN as soon as the
+  connection is up (CN and peer address), and one `security_events` row is
+  written for that gap. Every unbound claim is also logged at WARN with the
+  device id enforce would have rejected. `off` still trusts the claimed
+  `device_id`. Only the spellings `enforce`, `warn` and `off` are accepted.
+  See `docs/THREAT_MODEL.md`.
+- **Socket peer address is stored beside the agent-reported address**
+  (`telemetry.peer_ip`, `peer_ip` on `/api/devices`). `machine_ip` is still
+  whatever the agent sent.
+- **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
+  that disconnects mid-write no longer kills the server. No-op on Windows.
+
 ## [5.1.1] — 2026-11-25 — Windows CI Fix & Docs Truth-Up
 
 **Status:** merged to `main` (#25, 27 Nov 2026). No release tag has been

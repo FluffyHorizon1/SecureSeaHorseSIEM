@@ -37,6 +37,7 @@ typedef int socklen_t;
 #define closesocket close
 #endif
 #endif
+#include "socket_io.h"
 
 #include <string>
 #include <vector>
@@ -704,7 +705,7 @@ private:
             resp.body = "";
             apply_cors(resp);
             std::string wire = resp.serialize();
-            send(sock, wire.c_str(), static_cast<int>(wire.size()), 0);
+            seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
             closesocket(sock);
             return;
         }
@@ -743,7 +744,7 @@ private:
         // Send response
         apply_cors(resp);
         std::string wire = resp.serialize();
-        send(sock, wire.c_str(), static_cast<int>(wire.size()), 0);
+        seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
         closesocket(sock);
     }
 

@@ -68,23 +68,29 @@ public:
     // -------------------------------------------------------------------------
     // INSERT: Telemetry record
     // -------------------------------------------------------------------------
+    // machine_ip is the address the agent reported. peer_ip is the socket's
+    // getpeername address (empty when the caller has none). Both are stored;
+    // peer_ip is nullable on databases created before this column existed.
     bool insert_telemetry(int32_t device_id, int64_t timestamp_ms,
                           const char* machine_name, const char* machine_ip,
                           const char* os_user,
                           double cpu_usage_pct,
                           uint64_t ram_total, uint64_t ram_avail,
                           uint64_t disk_total, uint64_t disk_free,
-                          uint64_t net_in, uint64_t net_out)
+                          uint64_t net_in, uint64_t net_out,
+                          const char* peer_ip = "")
     {
         if (!config_.enabled) return false;
+        if (!peer_ip) peer_ip = "";
 
         // Use parameterized query to prevent SQL injection
         const char* sql =
             "INSERT INTO telemetry "
             "(device_id, timestamp_ms, machine_name, machine_ip, os_user, "
             " cpu_usage_pct, ram_total_bytes, ram_avail_bytes, "
-            " disk_total_bytes, disk_free_bytes, net_bytes_in, net_bytes_out) "
-            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)";
+            " disk_total_bytes, disk_free_bytes, net_bytes_in, net_bytes_out, "
+            " peer_ip) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)";
 
         std::string s_dev   = std::to_string(device_id);
         std::string s_ts    = std::to_string(timestamp_ms);
@@ -96,16 +102,17 @@ public:
         std::string s_netin = std::to_string(net_in);
         std::string s_neto  = std::to_string(net_out);
 
-        const char* params[12] = {
+        const char* params[13] = {
             s_dev.c_str(), s_ts.c_str(),
             machine_name, machine_ip, os_user,
             s_cpu.c_str(),
             s_ramt.c_str(), s_rama.c_str(),
             s_diskt.c_str(), s_diskf.c_str(),
-            s_netin.c_str(), s_neto.c_str()
+            s_netin.c_str(), s_neto.c_str(),
+            peer_ip
         };
 
-        return exec_params(sql, 12, params);
+        return exec_params(sql, 13, params);
     }
 
     // -------------------------------------------------------------------------
@@ -644,6 +651,7 @@ private:
             "  disk_free_bytes  BIGINT,"
             "  net_bytes_in   BIGINT,"
             "  net_bytes_out  BIGINT,"
+            "  peer_ip        VARCHAR(64),"
             "  received_at    TIMESTAMPTZ DEFAULT NOW()"
             ")";
 
@@ -732,6 +740,13 @@ private:
         if (exec_sql(telemetry_ddl)) {
             log_msg("Schema OK: telemetry table ready.");
         }
+        // Existing installs created telemetry without peer_ip. Add it without
+        // rewriting machine_ip (that column stays the agent-reported address).
+        exec_sql(
+            "DO $$ BEGIN "
+            "ALTER TABLE telemetry ADD COLUMN peer_ip VARCHAR(64); "
+            "EXCEPTION WHEN duplicate_column THEN NULL; "
+            "END $$;");
         if (exec_sql(events_ddl)) {
             log_msg("Schema OK: security_events table ready.");
         }

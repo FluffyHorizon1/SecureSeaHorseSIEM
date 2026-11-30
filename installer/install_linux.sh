@@ -221,14 +221,32 @@ generate_certs() {
         -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
         -CAcreateserial -days 365 -out "$CERT_DIR/server.crt" 2>/dev/null
 
+    # device-7001 matches the sample client.conf device_id. The server's
+    # default mtls_device_bind=enforce refuses a cert with no device id
+    # (the previous CN=seahorse-client). Change both together for any other id.
+    cat > "$CERT_DIR/client-san.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = device-7001
+O = SecureSeaHorse
+C = US
+[v3_agent]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = clientAuth
+subjectAltName = DNS:device-7001.agent.seahorse,URI:urn:seahorse:device:7001
+EOF
     openssl req -newkey rsa:2048 -nodes \
         -keyout "$CERT_DIR/client.key" -out "$CERT_DIR/client.csr" \
-        -subj "/CN=seahorse-client/O=SecureSeaHorse/C=US" 2>/dev/null
+        -config "$CERT_DIR/client-san.cnf" 2>/dev/null
     openssl x509 -req -in "$CERT_DIR/client.csr" \
         -CA "$CERT_DIR/ca.crt" -CAkey "$CERT_DIR/ca.key" \
-        -CAcreateserial -days 365 -out "$CERT_DIR/client.crt" 2>/dev/null
+        -CAcreateserial -days 365 -out "$CERT_DIR/client.crt" \
+        -extfile "$CERT_DIR/client-san.cnf" -extensions v3_agent 2>/dev/null
 
-    rm -f "$CERT_DIR"/*.csr "$CERT_DIR"/*.srl
+    rm -f "$CERT_DIR"/*.csr "$CERT_DIR"/*.srl "$CERT_DIR"/client-san.cnf
     chmod 600 "$CERT_DIR"/*.key "$CERT_DIR"/*.crt
 
     [ -d "$PREFIX/server/certs" ] && cp "$CERT_DIR"/ca.crt "$CERT_DIR"/server.crt "$CERT_DIR"/server.key "$PREFIX/server/certs/" && chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/server/certs/"
