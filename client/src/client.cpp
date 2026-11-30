@@ -1014,7 +1014,9 @@ int main(int argc, char* argv[]) {
     // -------------------------------------------------------------------------
     while (g_running) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-        sockaddr_in a = { AF_INET, htons(static_cast<uint16_t>(port)) };
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port = htons(static_cast<uint16_t>(port));
         if (inet_pton(AF_INET, server_ip.c_str(), &a.sin_addr) <= 0) {
             logger->log(AsyncLogger::ERROR_LOG, "Invalid Server IP: " + server_ip);
             break;
@@ -1157,8 +1159,7 @@ int main(int argc, char* argv[]) {
 
         while (g_running && session_alive) {
             // --- Gather telemetry ---
-            RawTelemetry r;
-            std::memset(&r, 0, sizeof(r));
+            RawTelemetry r{};
             r.struct_version = 1;
             r.device_id = my_id;
             auto now = std::chrono::system_clock::now();

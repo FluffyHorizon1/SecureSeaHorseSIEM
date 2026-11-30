@@ -171,8 +171,7 @@ inline PacketHeaderV2 build_v2_header(MsgType type, uint32_t payload_len,
                                        const uint8_t* payload_data,
                                        const uint8_t* hmac_key)
 {
-    PacketHeaderV2 hdr;
-    std::memset(&hdr, 0, sizeof(hdr));
+    PacketHeaderV2 hdr{};
 
     hdr.magic       = htonl(0xDEADBEEF);
     hdr.version     = htons(2);

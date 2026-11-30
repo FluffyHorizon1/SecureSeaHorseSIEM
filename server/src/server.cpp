@@ -1033,9 +1033,21 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         if (version == 2) {
             uint8_t rest[38];
             if (!recv_exact_ssl(ssl, (char*)rest, 38)) break;
-            PacketHeaderV2 hdr;
-            std::memcpy(&hdr, prefix, 6);
-            std::memcpy(((uint8_t*)&hdr) + 6, rest, 38);
+            PacketHeaderV2 hdr{};
+            // Copy wire bytes into fields. PacketHeaderV2 is not trivial
+            // (default member initializers), so memcpy onto the struct warns.
+            uint32_t magic_raw = 0;
+            uint16_t version_raw = 0;
+            uint32_t payload_len_raw = 0;
+            std::memcpy(&magic_raw, prefix, 4);
+            std::memcpy(&version_raw, prefix + 4, 2);
+            std::memcpy(&payload_len_raw, rest + 1, 4);
+            hdr.magic = magic_raw;
+            hdr.version = version_raw;
+            hdr.msg_type = rest[0];
+            hdr.payload_len = payload_len_raw;
+            std::memcpy(hdr.hmac, rest + 5, sizeof(hdr.hmac));
+            hdr.reserved = rest[37];
 
             uint8_t msg_type = hdr.msg_type;
             uint32_t plen    = ntohl(hdr.payload_len);
@@ -1102,9 +1114,19 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         } else if (version == 1) {
             uint8_t rest[8];
             if (!recv_exact_ssl(ssl, (char*)rest, 8)) break;
-            PacketHeader h;
-            std::memcpy(&h, prefix, 6);
-            std::memcpy(((uint8_t*)&h) + 6, rest, 8);
+            PacketHeader h{};
+            uint32_t magic_raw = 0;
+            uint16_t version_raw = 0;
+            uint32_t payload_len_raw = 0;
+            uint32_t checksum_raw = 0;
+            std::memcpy(&magic_raw, prefix, 4);
+            std::memcpy(&version_raw, prefix + 4, 2);
+            std::memcpy(&payload_len_raw, rest, 4);
+            std::memcpy(&checksum_raw, rest + 4, 4);
+            h.magic = magic_raw;
+            h.version = version_raw;
+            h.payload_len = payload_len_raw;
+            h.checksum = checksum_raw;
 
             uint32_t payload_len = ntohl(h.payload_len);
             if (payload_len != sizeof(RawTelemetry)) break;
@@ -1557,7 +1579,9 @@ int main(int argc, char* argv[]) {
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ltv, sizeof(ltv));
 #endif
 
-    sockaddr_in a = { AF_INET, htons(static_cast<uint16_t>(port)) };
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(port));
     a.sin_addr.s_addr = INADDR_ANY;
     if (bind(s, (sockaddr*)&a, sizeof(a)) < 0) {
         logger->log(AsyncLogger::ERROR_LOG, "Bind failed. Port " + std::to_string(port) + " in use.");

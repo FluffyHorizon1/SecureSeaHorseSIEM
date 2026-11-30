@@ -25,9 +25,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(BUILD_SERVER "Build the SeaHorse analysis server" ON)
 option(BUILD_CLIENT "Build the SeaHorse endpoint agent" ON)
 option(BUILD_TESTS  "Build the test suite (Phase 29)" ON)
-# Flip on once the remaining -Wall -Wextra warnings are cleared (see docs/ROADMAP_v5.1.md).
-# CI passes -DENABLE_WERROR=ON; the default build stays lenient so contributors are not blocked.
-option(ENABLE_WERROR "Treat warnings as errors" OFF)
+# Linux CI configures this superbuild with -DENABLE_WERROR=ON. The default
+# stays OFF so a local build is not blocked. The option adds -Werror only for
+# non-MSVC compilers. It does not turn on MSVC /WX: the Windows job still
+# builds with /W3, and /WX has not been verified warning-clean.
+option(ENABLE_WERROR "Treat warnings as errors on non-MSVC compilers" OFF)
 
 if(ENABLE_WERROR AND NOT MSVC)
     add_compile_options(-Werror)

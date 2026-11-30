@@ -1,9 +1,8 @@
 name: CI
 
-# Phase 29: a fresh clone must build and the tests must pass. This job would
-# have caught every headline issue from the 2026-09-18 review: the mangled
-# filenames (nothing configures), the missing includes, and -- via the
-# deserializer tests -- the ingest crash.
+# Linux configures the superbuild with -DENABLE_WERROR=ON (-Wall -Wextra are
+# already on the server, client, and test targets). MSVC /WX is not passed:
+# the Windows job stays on /W3 because /WX has not been verified warning-clean.
 
 on:
   push:
@@ -11,12 +10,20 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     name: Linux (build + test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install dependencies
         run: |
@@ -24,7 +31,7 @@ jobs:
           sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Configure (superbuild, server + client + tests)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_WERROR=ON
 
       - name: Build
         run: cmake --build build -j"$(nproc)"
@@ -44,11 +51,41 @@ jobs:
             || { echo "dashboard_html.h version does not match VERSION ($VER)"; exit 1; }
           echo "version consistent across VERSION, banner, dashboard"
 
+  linux-sanitizers:
+    name: Linux (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Debug
+          -DENABLE_WERROR=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure
+
   windows:
     name: Windows (build via vcpkg)
-    runs-on: windows-latest
+    runs-on: windows-2022
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install OpenSSL + libpq (vcpkg)
         shell: pwsh
