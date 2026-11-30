@@ -1034,8 +1034,10 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             uint8_t rest[38];
             if (!recv_exact_ssl(ssl, (char*)rest, 38)) break;
             PacketHeaderV2 hdr{};
-            // Copy wire bytes into fields. PacketHeaderV2 is not trivial
-            // (default member initializers), so memcpy onto the struct warns.
+            // Copy wire bytes into aligned locals, then assign. PacketHeaderV2
+            // is packed and non-trivial (default member initializers), so
+            // memcpy onto the struct warns and would be a misaligned load.
+            // Layout: magic(4) version(2) type(1) len(4) hmac(32) reserved(1).
             uint32_t magic_raw = 0;
             uint16_t version_raw = 0;
             uint32_t payload_len_raw = 0;
@@ -1114,6 +1116,8 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         } else if (version == 1) {
             uint8_t rest[8];
             if (!recv_exact_ssl(ssl, (char*)rest, 8)) break;
+            // Same as the v2 header: aligned locals, then assign.
+            // Layout: magic(4) version(2) payload_len(4) checksum(4).
             PacketHeader h{};
             uint32_t magic_raw = 0;
             uint16_t version_raw = 0;

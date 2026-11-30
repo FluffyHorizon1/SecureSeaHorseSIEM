@@ -38,12 +38,28 @@ foreach(t ${SEAHORSE_TESTS})
     target_include_directories(${t} PRIVATE ${SERVER_SRC} ${CLIENT_SRC} ${CMAKE_CURRENT_SOURCE_DIR})
     if(MSVC)
         target_compile_definitions(${t} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
-        target_compile_options(${t} PRIVATE /W3)
+        # /W3 must not follow /W4: MSVC keeps the last warning level.
+        if(SIEM_WERROR)
+            target_compile_options(${t} PRIVATE /W4 /WX)
+        else()
+            target_compile_options(${t} PRIVATE /W3)
+        endif()
     else()
         target_compile_options(${t} PRIVATE -Wall -Wextra)
+        if(SIEM_WERROR)
+            target_compile_options(${t} PRIVATE -Werror)
+        endif()
     endif()
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# test_deserializers pulls in fim_common.h, which includes OpenSSL for the
+# file hasher. Linking the imported target supplies the include path (vcpkg
+# on Windows does not put those headers on the default search path).
+if(TARGET test_deserializers)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
+endif()
 
 # test_conf_honest opens the shipped conf files from the source tree.
 if(TARGET test_conf_honest)

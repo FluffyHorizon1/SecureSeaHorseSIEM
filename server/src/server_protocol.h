@@ -46,6 +46,7 @@ struct PacketHeader {
     uint32_t payload_len = 0;
     uint32_t checksum = 0;
 };
+static_assert(sizeof(PacketHeader) == 14, "v1 PacketHeader is magic+version+len+crc");
 
 struct RawTelemetry {
     uint16_t struct_version = 0;

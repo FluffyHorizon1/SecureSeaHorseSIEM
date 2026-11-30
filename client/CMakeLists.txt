@@ -19,11 +19,29 @@ set(CONFIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/config")
 
 find_package(OpenSSL REQUIRED)
 
+# Standalone configure (cmake -S client) does not see the superbuild's
+# option() call. -DSIEM_WERROR=ON still works; default stays lenient.
+if(NOT DEFINED SIEM_WERROR)
+    option(SIEM_WERROR "Treat warnings as errors (-Wall -Wextra -Werror, or /W4 /WX on MSVC)" OFF)
+endif()
+if(ENABLE_WERROR)
+    set(SIEM_WERROR ON)
+endif()
+
 if(MSVC)
     add_compile_definitions(NOMINMAX _CRT_SECURE_NO_WARNINGS)
-    add_compile_options(/W3)
+    # /W3 unless SIEM_WERROR, which asks for /W4 /WX. Adding both makes MSVC
+    # keep the last /W level, so the lenient flag must not follow /W4.
+    if(SIEM_WERROR)
+        add_compile_options(/W4 /WX)
+    else()
+        add_compile_options(/W3)
+    endif()
 else()
     add_compile_options(-Wall -Wextra)
+    if(SIEM_WERROR)
+        add_compile_options(-Werror)
+    endif()
 endif()
 
 file(GLOB CLIENT_HEADERS "${SRC}/*.h")

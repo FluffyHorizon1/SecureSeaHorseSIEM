@@ -8,6 +8,7 @@
 #include "connection_inventory.h"
 #include "session_tracker.h"
 #include "software_inventory.h"
+#include "fim_common.h"
 
 int main() {
     std::printf("test_deserializers\n");
@@ -52,6 +53,26 @@ int main() {
         auto r = deserialize_software_report("SWRPT|42|100|1\nnginx|1.24|nginx.org|2026-01-01|1048576\nSW_END\n");
         CHECK(r.device_id == 42);
         CHECK(r.software.size() == 1);
+    }
+
+    // FIM count is a reserve hint. A huge count must not throw, and the
+    // reserve is capped at payload_bytes/6 (shortest stored entry "||0|0\n"),
+    // not at the raw count and not at one slot per payload byte.
+    {
+        FimReport out;
+        const std::string body = "FIM|7|100|999999999999999999\nFIM_END\n";
+        bool ok = false;
+        CHECK_NOTHROW(ok = FimReport::deserialize(body, out));
+        CHECK(ok);
+        CHECK(out.device_id == 7);
+        CHECK(out.entries.empty());
+        CHECK(out.entries.capacity() <= body.size() / 6);
+    }
+    {
+        FimReport out;
+        CHECK(FimReport::deserialize("FIM|7|100|1\n/etc/passwd|abc|10|20\nFIM_END\n", out));
+        CHECK(out.entries.size() == 1);
+        CHECK(out.entries[0].size_bytes == 10);
     }
 
     TEST_MAIN_RETURN();
