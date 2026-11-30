@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
@@ -106,3 +106,70 @@ jobs:
       - name: Test
         shell: pwsh
         run: ctest --test-dir build -C Release --output-on-failure
+
+  # Builds the analysis server from the private SecureSeaHorseServer pin
+  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests do not receive
+  # SEAHORSE_SERVER_READ_TOKEN; the job then skips with a notice.
+  linux-server-fetch:
+    name: Linux (server fetch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check SEAHORSE_SERVER_READ_TOKEN
+        id: token
+        env:
+          SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+        run: |
+          if [ -z "${SEAHORSE_SERVER_READ_TOKEN}" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Fetch-mode server build skipped::SEAHORSE_SERVER_READ_TOKEN is empty, so this job will not fetch the private SecureSeaHorseServer repository. Fork pull requests do not receive this secret."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.token.outputs.present == 'true'
+
+      - name: Install dependencies
+        if: steps.token.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+
+      - name: Authenticate git for SecureSeaHorseServer
+        if: steps.token.outputs.present == 'true'
+        env:
+          SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+        run: |
+          # insteadOf replaces the matched prefix. The repository path is on
+          # both sides so only this URL is rewritten and the path is kept.
+          git config --global url."https://x-access-token:${SEAHORSE_SERVER_READ_TOKEN}@github.com/FluffyHorizon1/SecureSeaHorseServer".insteadOf "https://github.com/FluffyHorizon1/SecureSeaHorseServer"
+
+      - name: Configure (fetch server)
+        if: steps.token.outputs.present == 'true'
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DENABLE_WERROR=ON
+          -DSIEM_SERVER_SOURCE=fetch
+          -DBUILD_CLIENT=OFF
+
+      - name: Build
+        if: steps.token.outputs.present == 'true'
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        if: steps.token.outputs.present == 'true'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Version
+        if: steps.token.outputs.present == 'true'
+        run: |
+          src_ver="build/_deps/seahorseserver-src/VERSION"
+          bin="build/_deps/seahorseserver-build/SeaHorseServer"
+          test -f "$src_ver"
+          test -x "$bin"
+          VER="$(tr -d '[:space:]' < "$src_ver")"
+          echo "Pinned server VERSION: $VER"
+          "$bin" --version | grep -q "v$VER" \
+            || { echo "fetched SeaHorseServer --version does not match pinned VERSION ($VER)"; exit 1; }
