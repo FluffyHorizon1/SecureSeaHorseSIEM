@@ -1,5 +1,9 @@
-#define _CRT_SECURE_NO_WARNINGS 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX   // Prevent Windows.h from defining min/max macros
+#endif
 
 // Platform-specific socket definitions (must come BEFORE other includes)
 #ifdef _WIN32
@@ -36,6 +40,7 @@ using SOCKET = int;
 #include <memory> 
 #include <chrono> 
 #include <algorithm>
+#include <climits>
 #include <csignal>   
 #include <atomic>    
 
@@ -232,12 +237,19 @@ bool recv_exact_ssl(SSL* ssl, char* buf, int len) {
     return true;
 }
 
-bool send_exact_ssl(SSL* ssl, const void* buf, int len) {
-    int total = 0;
-    while (total < len) {
-        int b = SSL_write(ssl, (const char*)buf + total, len - total);
+bool send_exact_ssl(SSL* ssl, const void* buf, size_t len) {
+    const auto* p = static_cast<const char*>(buf);
+    size_t sent = 0;
+    while (sent < len) {
+        size_t remain = len - sent;
+        // SSL_write takes an int. Payloads can be larger than INT_MAX, so
+        // each call is capped and the rest is written on the next pass.
+        int chunk = remain > static_cast<size_t>(INT_MAX)
+            ? INT_MAX
+            : static_cast<int>(remain);
+        int b = SSL_write(ssl, p + sent, chunk);
         if (b <= 0) return false;
-        total += b;
+        sent += static_cast<size_t>(b);
     }
     return true;
 }
