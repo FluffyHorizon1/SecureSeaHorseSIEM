@@ -9,6 +9,23 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Agent `device_id` is taken from the verified mTLS client certificate.**
+  DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
+  or subject CN `device-<id>` / `<id>`. `mtls_device_bind` defaults to
+  `enforce` (a missing key does too): sessions whose cert has no device id
+  are closed, and payloads that claim a different id are dropped. `warn`
+  ingests and logs; `off` is the previous trust-the-payload behaviour.
+  Existing `CN=seahorse-client` deployments must set `warn` or `off` until
+  certs are reissued. See `docs/THREAT_MODEL.md`.
+- **Socket peer address is stored beside the agent-reported address**
+  (`telemetry.peer_ip`, `peer_ip` on `/api/devices`). `machine_ip` is still
+  whatever the agent sent.
+- **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
+  that disconnects mid-write no longer kills the server. No-op on Windows.
+
 ## [5.1.1] — 2026-11-25 — Windows CI Fix & Docs Truth-Up
 
 **Status:** merged to `main` (#25, 27 Nov 2026). No release tag has been

@@ -50,10 +50,35 @@ SecureSeaHorse SIEM comprises:
 
 | Threat | Category | Existing Mitigations | Identified Gaps |
 |---|---|---|---|
-| Compromised agent in Tenant A spoofs `device_id` belonging to Tenant B | **S / E** | Mutual TLS (`SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`), TLS 1.2+ pinned (`server.cpp`), optional CRL & OCSP stapling (`crypto_utils.h`) | Server validates CA signature only; **no cert-to-device or cert-to-tenant binding** (CN/SAN/fingerprint not mapped to `tenant_id` or `device_id`). Any valid client cert can emit telemetry for any `device_id`. |
+| Compromised agent in Tenant A spoofs `device_id` belonging to another device | **S / E** | Mutual TLS (`SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`). After the handshake the server reads the verified peer certificate and derives `device_id` from DNS SAN, URI SAN, or CN (`mtls_identity.h`). `mtls_device_bind=enforce` (default) closes the session when the cert has no device id and drops payloads whose claimed id does not match. The claimed id is not rewritten onto the cert id. Socket `getpeername` is stored as `peer_ip` beside the agent-reported `machine_ip`. | **No cert-to-tenant binding.** The certificate carries a device id, not a `tenant_id`. Two tenants that share a CA still cannot claim each other's device ids, but REST/Hunt/DB queries are not filtered by tenant (see TB3). A stolen client key fully impersonates that one device. `mtls_device_bind=warn` or `off` restores the old trust-the-payload behaviour for migration. |
 | Wire packet tampering or replay | **T** | Protocol v2 uses per-session HMAC-SHA256 derived via `SSL_export_keying_material` (`SEAHORSE_SIEM_HMAC_V1`) and constant-time `CRYPTO_memcmp` (`crypto_utils.h`) | Protocol v1 (CRC32) fallback still accepted if `hmac_enabled` is off or legacy header (`MsgType` v1) arrives unless disabled; no explicit sequence-number / anti-replay counter beyond TLS record layer. |
 | Malformed telemetry causes server crash or thread exhaustion | **D** | Phase 27 `wire_parse.h` non-throwing integer parsers, `DynamicThreadPool` exception catch, `test_deserializers` regression tests | No per-IP/per-agent connection rate limit or max concurrent TLS handshake cap; `connection_timeout_s` exists, but pre-auth TLS handshake or slowloris/oversized frame flood is not bounded per tenant; no automated fuzzing in CI. |
+| Client disconnect during a server write raises `SIGPIPE` and kills the process | **D** | `ignore_sigpipe()` at startup (`SIG_IGN`). POSIX `send` uses `MSG_NOSIGNAL` (`seahorse_send` in `rest_server.h`); the flag is 0 on Windows, which has no `SIGPIPE`. OpenSSL's socket BIO also passes `MSG_NOSIGNAL` on POSIX. | None for this crash. A disconnect still drops that one connection. |
 | Rogue server impersonation to agent | **S / I** | Agent verifies server cert against `ca.crt` and supports optional `cert_pin_sha256` (`verify_cert_pin`) & `ocsp_must_staple` | `cert_pin_sha256` and `ocsp_must_staple` are off by default; `server_ip` / DNS mismatch check (`SSL_set1_host` / X509 hostname verification) is not enforced by default in `client.cpp`. |
+
+#### Device identity mapping (`mtls_device_bind`)
+
+The server calls `SSL_get_verify_result` and reads the peer certificate only when the result is `X509_V_OK`. The device id is the first tier below that contains a device-id name. Later tiers are not consulted (a SAN identity suppresses CN, as in RFC 6125).
+
+| Tier | Name | Example for device 7001 |
+|---|---|---|
+| 1. DNS SAN | `device-<id>.agent.seahorse` (ASCII case-insensitive, one trailing dot allowed) | `device-7001.agent.seahorse` |
+| 2. URI SAN | `urn:seahorse:device:<id>` (ASCII case-insensitive, no extra suffix) | `urn:seahorse:device:7001` |
+| 3. Subject CN | `device-<id>`, or the DNS form above, or a bare `<id>` | `device-7001` or `7001` |
+
+`<id>` is a decimal integer from 1 to 2147483647 with no leading zeros and no sign. Every name in the winning tier must carry the same id. A device-id-shaped name that does not parse (`device-007`, `device-2147483648`) or two different ids makes the certificate unusable (`invalid` or `ambiguous`) rather than falling through to a lower tier. Unrelated names (`CN=seahorse-client`, a normal hostname SAN) are ignored. An embedded NUL is part of the name, so `device-7001\0...` does not bind as 7001.
+
+`server.conf` key `mtls_device_bind`:
+
+| Value | Behaviour |
+|---|---|
+| `enforce` | Default, including when the key is absent. Close the session if the cert has no usable device id. Drop any payload whose claimed `device_id` is not that id. Do not rewrite the claim onto the cert id. |
+| `warn` | Ingest under the claimed id and log the gap. An actual id mismatch is also inserted into `security_events` as `mtls_device_mismatch`, attributed to the certificate's device id, with the socket address in `machine_ip`. |
+| `off` | Legacy: trust the claimed `device_id`. The cert is still read and the peer address is still recorded. |
+
+**Migration.** Certificates issued before this mapping (installer and manual `CN=seahorse-client`) have no device id. Upgrading the binary without changing config refuses those agents: the handshake succeeds, then the session is closed and nothing is stored. Set `mtls_device_bind = warn` (flag, still ingest) or `off` (silent legacy) until each agent cert is reissued to match `client.conf` `device_id`, then set `enforce`. New `install_linux.sh certs` output uses `device-7001`, matching the sample client config.
+
+`telemetry.machine_ip` remains the address the agent put in the payload. `telemetry.peer_ip` (and `peer_ip` on `/api/devices`) is `getpeername` on the mTLS socket. They are allowed to differ; a mismatch is visible to the analyst and is not, by itself, a dropped report.
 
 ### TB2: REST API, JWT & Web Dashboard (`port 8080`)
 
@@ -101,7 +126,7 @@ SecureSeaHorse SIEM comprises:
 |---|---|---|---|
 | **P0 (Critical)** | Enforce per-route RBAC + `tenant_id` isolation across all REST, Hunt, DB (`PgStore`), and in-memory engines; add tenant-isolation regression suite | `v5.2` | Full RBAC coverage + tenant isolation tests |
 | **P0 (Critical)** | Set `rbac_enabled = true` by default (secure-by-default) and remove empty-token loopback auth bypass (or isolate strictly to explicit `--dev-no-auth` flag) + constant-time `rest_api_token` check | `v5.1.1` / `v5.2` | Fail-closed auth & RBAC default-on |
-| **P0 (Critical)** | Bind agent mTLS client certs (CN/SAN/fingerprint) to registered `(tenant_id, device_id)` and enforce server hostname verification on agents | `v5.2` | Per-tenant mTLS identity binding |
+| **P0 (Critical)** | Device id is now bound to the client certificate (`mtls_device_bind`, default `enforce`). Still open: put `tenant_id` in the cert (or an enrollment record) and enforce server hostname verification on agents | `v5.2` | Cert-to-tenant binding and agent hostname check |
 | **P0 (Critical)** | Rotate any historical `changeme-*` defaults in live/staging configs; remove secrets from plaintext `server.conf` via env-var / secrets manager support & enforce Postgres TLS | `v5.1.1` / `v5.2` | Credential rotation & secrets management |
 | **P1 (High)** | Add rate limiting / lockout on `/api/auth/login` and REST endpoints; wrap remaining JSON fields with `json_escape()` | `v5.2` | Auth rate limiting & JSON escape hardening |
 | **P1 (High)** | Partition `MlAnomalyDetector` per tenant (and normalize features) so tenants cannot poison each other's baselines | `v5.2` | Per-tenant ML isolation & calibration |

@@ -169,10 +169,15 @@ on `security/threat-model-v511`) and the 26 Nov hardening, in operator terms.
 These are open, documented limitations, not things to hand-wave in a partner
 conversation:
 
-- **No cert-to-device / cert-to-tenant binding.** Any client certificate
-  signed by our CA can present any `device_id`. Mitigation for a pilot:
-  issue a unique client cert per partner (or per host), keep the CA private,
-  and run one partner per server process.
+- **Device id is bound to the client certificate; tenant id is not.**
+  `mtls_device_bind` defaults to `enforce`: the server derives `device_id`
+  from the peer cert (DNS SAN `device-<id>.agent.seahorse`, URI SAN
+  `urn:seahorse:device:<id>`, or CN `device-<id>` / `<id>`) and drops a
+  payload that claims another id. Certs minted as `CN=seahorse-client` are
+  refused until reissued or the key is set to `warn` (or `off`) for the
+  migration window. The certificate still has no `tenant_id`, and queries
+  are not tenant-filtered. Mitigation for a pilot: one partner per server
+  process, one client cert per host, CA kept private.
 - **Protocol v1 (CRC32) may still be accepted** if HMAC is off or a legacy
   header arrives. Mitigation: keep `hmac_enabled` on; do not issue v1 agents.
 - **RBAC is not on by default and is not yet complete per-route / per-tenant

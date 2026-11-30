@@ -35,7 +35,8 @@
 struct DeviceInfo {
     int32_t     device_id       = 0;
     std::string hostname;
-    std::string machine_ip;
+    std::string machine_ip;       // Address the agent reported in telemetry
+    std::string peer_ip;          // getpeername of the mTLS socket; may differ
     std::string os_name;          // "Windows 10", "Ubuntu 24.04"
     std::string agent_version;    // "1.7.0"
     int64_t     first_seen_ms   = 0;
@@ -79,9 +80,13 @@ public:
     // =========================================================================
     // UPDATE: Called on every telemetry report
     // =========================================================================
+    // `ip` is the agent-reported address (or the peer address for report
+    // types that do not carry one). `peer_ip`, when non-empty, is the
+    // socket address and is stored beside it; an empty peer_ip does not
+    // clear a peer address learned from an earlier report.
     void update_telemetry(int32_t device_id, const std::string& hostname,
                            const std::string& ip, const std::string& os_name,
-                           int64_t timestamp_ms)
+                           int64_t timestamp_ms, const std::string& peer_ip = "")
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto now_ms = current_ms();
@@ -96,6 +101,7 @@ public:
 
         dev.hostname = hostname;
         dev.machine_ip = ip;
+        if (!peer_ip.empty()) dev.peer_ip = peer_ip;
         if (!os_name.empty()) dev.os_name = os_name;
         dev.last_seen_ms = now_ms;
         dev.last_telemetry_ms = timestamp_ms;
@@ -352,6 +358,7 @@ private:
         j << "{\"device_id\":" << dev.device_id
           << ",\"hostname\":\"" << json_escape(dev.hostname) << "\""
           << ",\"machine_ip\":\"" << json_escape(dev.machine_ip) << "\""
+          << ",\"peer_ip\":\"" << json_escape(dev.peer_ip) << "\""
           << ",\"os_name\":\"" << json_escape(dev.os_name) << "\""
           << ",\"agent_version\":\"" << json_escape(dev.agent_version) << "\""
           << ",\"status\":\"" << dev.status << "\""
