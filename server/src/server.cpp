@@ -1939,10 +1939,10 @@ int main(int argc, char* argv[]) {
                     const auto& a = actions[i];
                     json += "{\"timestamp_ms\":" + std::to_string(a.timestamp_ms)
                         + ",\"device_id\":" + std::to_string(a.device_id)
-                        + ",\"source\":\"" + a.incident_source + "\""
-                        + ",\"category\":\"" + a.incident_category + "\""
-                        + ",\"severity\":\"" + a.severity + "\""
-                        + ",\"action\":\"" + action_type_str(a.action_type) + "\""
+                        + ",\"source\":\"" + HttpResponse::json_escape(a.incident_source) + "\""
+                        + ",\"category\":\"" + HttpResponse::json_escape(a.incident_category) + "\""
+                        + ",\"severity\":\"" + HttpResponse::json_escape(a.severity) + "\""
+                        + ",\"action\":\"" + HttpResponse::json_escape(action_type_str(a.action_type)) + "\""
                         + ",\"target\":\"" + HttpResponse::json_escape(a.target) + "\""
                         + ",\"success\":" + (a.success ? "true" : "false")
                         + ",\"detail\":\"" + HttpResponse::json_escape(a.detail) + "\"}";
@@ -1958,7 +1958,7 @@ int main(int argc, char* argv[]) {
                 for (size_t i = 0; i < blocks.size(); i++) {
                     if (i > 0) json += ",";
                     const auto& b = blocks[i];
-                    json += "{\"ip\":\"" + b.ip + "\""
+                    json += "{\"ip\":\"" + HttpResponse::json_escape(b.ip) + "\""
                         + ",\"blocked_at_ms\":" + std::to_string(b.blocked_at_ms)
                         + ",\"expires_at_ms\":" + std::to_string(b.expires_at_ms)
                         + ",\"reason\":\"" + HttpResponse::json_escape(b.reason) + "\""
@@ -2000,12 +2000,15 @@ int main(int argc, char* argv[]) {
 
             // Record an analyst's disposition (the label). Body:
             //   {"id":"123","disposition":"true_positive","analyst":"alice"}
+            // `id` may also be a JSON number. GET /api/alerts emits id as a
+            // number, and echoing that number back still labels the row.
             rest_server->post("/api/alerts/disposition", [](const HttpRequest& req) {
                 if (!pg_store) return HttpResponse::error(503, "DB disabled");
                 // Phase 31: labeling requires analyst+ when RBAC is enabled.
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
                 std::string id      = json_field(req.body, "id");
+                if (id.empty()) id = seahorse::json_number_field(req.body, "id");
                 std::string disp    = json_field(req.body, "disposition");
                 std::string analyst = json_field(req.body, "analyst");
                 if (id.empty() || disp.empty())
@@ -2125,9 +2128,9 @@ int main(int argc, char* argv[]) {
                 }
                 login_user_throttle->record_success(ukey);
                 return HttpResponse::json(
-                    std::string("{\"token\":\"") + res.jwt
-                    + "\",\"role\":\""   + role_to_str(res.role)
-                    + "\",\"tenant\":\"" + res.tenant_id + "\"}");
+                    std::string("{\"token\":\"") + HttpResponse::json_escape(res.jwt)
+                    + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(res.role))
+                    + "\",\"tenant\":\"" + HttpResponse::json_escape(res.tenant_id) + "\"}");
             }, false);
 
             rest_server->post("/api/auth/me", [](const HttpRequest& req) {
@@ -2137,9 +2140,9 @@ int main(int argc, char* argv[]) {
                 auto c = rbac->verify_jwt(t);
                 if (!c.valid) return HttpResponse::error(401, "Invalid token");
                 return HttpResponse::json(
-                    std::string("{\"username\":\"") + c.username
-                    + "\",\"role\":\""   + role_to_str(c.role)
-                    + "\",\"tenant\":\"" + c.tenant_id
+                    std::string("{\"username\":\"") + HttpResponse::json_escape(c.username)
+                    + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(c.role))
+                    + "\",\"tenant\":\"" + HttpResponse::json_escape(c.tenant_id)
                     + "\",\"exp_ms\":"   + std::to_string(c.exp_ms) + "}");
             }, false);
 

@@ -16,9 +16,14 @@
 #include <sstream>
 #include <chrono>
 #include <cstring>
+#include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
 #include <libpq-fe.h>
+
+#include "json_util.h"
 
 // Forward declaration -- logger must be defined externally (from server_protocol.h)
 class AsyncLogger;
@@ -296,31 +301,32 @@ public:
         int rows = PQntuples(res);
         int cols = PQnfields(res);
 
-        std::string json = "[";
+        // Types come from the result OID, not from the column name. Numeric
+        // scalars become JSON numbers; NULL becomes null; text (and any
+        // numeric whose literal is not a JSON number, such as NaN) stays a
+        // string. Encoding itself is json_encode_table, covered by
+        // tests/test_query_json.cpp without a database.
+        std::vector<std::vector<seahorse::JsonCell>> table;
+        table.reserve(static_cast<size_t>(rows > 0 ? rows : 0));
         for (int r = 0; r < rows; r++) {
-            if (r > 0) json += ",";
-            json += "{";
+            std::vector<seahorse::JsonCell> rec;
+            rec.reserve(static_cast<size_t>(cols > 0 ? cols : 0));
             for (int c = 0; c < cols; c++) {
-                if (c > 0) json += ",";
-                std::string col_name = PQfname(res, c);
-                std::string val = PQgetisnull(res, r, c) ? "" : PQgetvalue(res, r, c);
-                // Escape JSON special chars in value
-                std::string escaped;
-                for (char ch : val) {
-                    switch (ch) {
-                        case '"':  escaped += "\\\""; break;
-                        case '\\': escaped += "\\\\"; break;
-                        case '\n': escaped += "\\n";  break;
-                        case '\r': escaped += "\\r";  break;
-                        case '\t': escaped += "\\t";  break;
-                        default:   escaped += ch;     break;
-                    }
+                seahorse::JsonCell cell;
+                const char* fname = PQfname(res, c);
+                cell.name = fname ? fname : "";
+                cell.is_null = PQgetisnull(res, r, c) != 0;
+                if (!cell.is_null) {
+                    const char* v = PQgetvalue(res, r, c);
+                    if (v) cell.text.assign(v);
                 }
-                json += "\"" + col_name + "\":\"" + escaped + "\"";
+                cell.as_number = seahorse::pg_type_is_json_number(
+                    static_cast<uint32_t>(PQftype(res, c)));
+                rec.push_back(std::move(cell));
             }
-            json += "}";
+            table.push_back(std::move(rec));
         }
-        json += "]";
+        std::string json = seahorse::json_encode_table(table);
 
         PQclear(res);
         return json;
