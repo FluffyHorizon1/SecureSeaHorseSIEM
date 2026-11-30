@@ -291,6 +291,14 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
 | `mtls_device_bind` | `enforce` if the key is absent or unrecognised. The shipped `server.conf` sets `warn` for the cert-reissue window and will move to `enforce`. Only `enforce`, `warn` and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. |
 
+#### Phase 3: Wire authentication
+
+| Key | Default | Description |
+|---|---|---|
+| `hmac_enabled` | `true` | Derive a TLS session HMAC and require it on every protocol v2 packet, including zero-length payloads. If derivation fails the connection is dropped (no CRC fallback) |
+| `allow_protocol_v1` | `false` | Accept CRC-only protocol v1. Off by default: a v1 header drops the connection. Set `true` only for legacy agents; this is a downgrade and is not HMAC. It does not keep a session open when `hmac_enabled` is on and key derivation fails |
+| `connection_timeout_s` | `120` | Seconds with no agent message before the connection is closed |
+
 #### Thread Pool
 
 | Key | Default | Description |

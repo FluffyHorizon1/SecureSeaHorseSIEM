@@ -36,9 +36,11 @@ Two server paths consume this telemetry:
   Sigma.
 
 With `hmac_enabled = false` (or an HMAC/v2 handshake that fails) the agent
-sends no batch and only the preview reaches the server. With
-`auth_log_enabled = false` the agent also leaves `raw_log_chunk` empty. There
-is no separate JSON log parser and no live syslog listener in this tree.
+sends no batch. The server drops that CRC-only session unless
+`allow_protocol_v1` is true, so the preview does not reach `process_report`
+on a default install. With `auth_log_enabled = false` the agent also leaves
+`raw_log_chunk` empty. There is no separate JSON log parser and no live
+syslog listener in this tree.
 
 ---
 

@@ -178,8 +178,12 @@ conversation:
   migration window. The certificate still has no `tenant_id`, and queries
   are not tenant-filtered. Mitigation for a pilot: one partner per server
   process, one client cert per host, CA kept private.
-- **Protocol v1 (CRC32) may still be accepted** if HMAC is off or a legacy
-  header arrives. Mitigation: keep `hmac_enabled` on; do not issue v1 agents.
+- **Protocol v1 (CRC32) is rejected unless `allow_protocol_v1` is set.**
+  The default is false: a v1 header drops the connection. v2 packets are
+  HMAC-checked at every payload length, and a failed HMAC key derivation
+  drops the connection instead of falling back to CRC. Turn the flag on
+  only for a fleet that still runs v1 agents; those packets are not
+  authenticated beyond CRC32.
 - **RBAC is not on by default and is not yet complete per-route / per-tenant
   in the Hunt path, `PgStore`, and in-memory engines.** Mitigation: one
   partner per process; treat RBAC as a dashboard login, not as a multi-tenant

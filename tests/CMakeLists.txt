@@ -31,6 +31,7 @@ set(SEAHORSE_TESTS
     test_mtls_identity
     test_socket_io
     test_mtls_x509
+    test_wire_auth
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -63,6 +64,12 @@ endforeach()
 if(TARGET test_deserializers)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
+endif()
+
+# test_wire_auth reads server.cpp and the shipped server.conf.
+if(TARGET test_wire_auth)
+    target_compile_definitions(test_wire_auth PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_conf_honest opens the shipped conf files from the source tree.
