@@ -28,8 +28,14 @@ typedef int socklen_t;
 #include <arpa/inet.h>
 #include <unistd.h>
 #define SOCKET int
+// server.cpp defines the same sentinel before including this header.
+// Guard so the two definitions do not fight (-1 vs (-1) is a redefinition).
+#ifndef INVALID_SOCKET
 #define INVALID_SOCKET (-1)
+#endif
+#ifndef closesocket
 #define closesocket close
+#endif
 #endif
 
 #include <string>

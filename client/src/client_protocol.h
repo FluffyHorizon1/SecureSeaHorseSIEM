@@ -93,7 +93,13 @@ inline uint32_t calculate_crc32(const uint8_t* data, size_t len) {
 }
 
 inline void safe_strncpy(char* dest, const char* src, size_t dest_size) {
-    if (dest_size > 0) { strncpy(dest, src, dest_size - 1); dest[dest_size - 1] = '\0'; }
+    if (dest_size == 0) return;
+    // Match strncpy(dest, src, dest_size - 1) + an explicit NUL: copy at most
+    // dest_size-1 bytes, then zero the remainder. A hand copy avoids
+    // -Wstringop-truncation without reading past a non-terminated source.
+    size_t i = 0;
+    for (; i + 1 < dest_size && src[i] != '\0'; ++i) dest[i] = src[i];
+    for (; i < dest_size; ++i) dest[i] = '\0';
 }
 
 // =============================================================================
@@ -273,7 +279,7 @@ private:
     }
 public:
     AsyncLogger(const std::string& filename = "", size_t max_file_size = 10*1024*1024, int max_files = 5, bool echo_console = true)
-        : base_filename_(filename), max_file_size_(max_file_size), max_rotated_files_(max_files), current_file_size_(0), echo_to_console_(echo_console) {
+        : base_filename_(filename), max_file_size_(max_file_size), current_file_size_(0), max_rotated_files_(max_files), echo_to_console_(echo_console) {
         if (!filename.empty()) { log_file_.open(filename, std::ios::app); if (log_file_.is_open()) { log_file_.seekp(0, std::ios::end); current_file_size_ = static_cast<size_t>(log_file_.tellp()); } }
         worker_ = std::thread(&AsyncLogger::worker_loop, this);
     }

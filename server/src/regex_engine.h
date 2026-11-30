@@ -264,7 +264,6 @@ private:
         // than with threat intel feeds, but defense in depth is cheap.
         const size_t MAX_RULES       = 10000;
         const size_t MAX_LINE_LEN    = 8192;
-        const size_t MAX_FIELD_LEN   = 4096;
         const size_t MAX_PATTERN_LEN = 4096;  // std::regex compilation cost grows with pattern size
 
         while (std::getline(file, line)) {
