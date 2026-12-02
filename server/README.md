@@ -6,13 +6,16 @@ the client.
 ## What it does
 
 **Live in v5.1.1:** Accepts mTLS connections (port `65432`, protocol v2 with
-HMAC-SHA256) from SeaHorse agents, then runs events through: regex + threshold
+HMAC-SHA256 on every packet, including zero-length payloads) from SeaHorse
+agents, then runs events through: regex + threshold
 alerting, 6-category traffic classification with MITRE ATT&CK tags,
 threat-intel IoC matching, file integrity monitoring (FIM), deep network
 inspection, cross-device correlation, incident-response playbooks, fleet
 management, labeled `alert_history` persistence, PBKDF2 + JWT RBAC/multi-tenancy,
 parameterized Hunt DSL (`POST /api/hunt`), and unsupervised ML anomaly detection
 (`GET /api/anomalies`) behind the REST API and embedded dashboard (`127.0.0.1:8080`).
+A failed HMAC key derivation drops the connection. CRC-only protocol v1 is
+rejected unless `allow_protocol_v1` is set; the shipped default is false.
 
 **Planned / not yet wired in v5.1.1:** Sigma YAML engine (Phase 32), agent
 auto-update/self-protection (Phase 17), scheduled compliance reports (Phase 18),

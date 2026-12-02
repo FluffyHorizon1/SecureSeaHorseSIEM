@@ -15,6 +15,7 @@
 //   - OCSP stapling setup
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -38,6 +39,7 @@
 #include <openssl/pem.h>
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
+#include "wire_auth.h"
 
 // =============================================================================
 // CONSTANTS
@@ -76,8 +78,9 @@ enum MsgType : uint8_t {
 // v2 header: magic(4) + version(2) + msg_type(1) + payload_len(4)
 //            + hmac(32) + reserved(1)                                = 44 bytes
 //
-// Backward compatibility: server checks header.version to decide
-// which validation path to use (CRC32 for v1, HMAC for v2).
+// v2 packets are HMAC-SHA256, including payload_len == 0 (MAC over the
+// first 11 header bytes, up to but not including hmac). v1 (CRC32) is
+// accepted only when the server's allow_protocol_v1 is set.
 // =============================================================================
 #pragma pack(push, 1)
 struct PacketHeaderV2 {
@@ -91,6 +94,8 @@ struct PacketHeaderV2 {
 #pragma pack(pop)
 
 static_assert(sizeof(PacketHeaderV2) == 44, "PacketHeaderV2 must be 44 bytes");
+static_assert(offsetof(PacketHeaderV2, hmac) == V2_ZERO_PAYLOAD_HMAC_LEN,
+              "zero-length HMAC input is the header prefix before hmac");
 
 // =============================================================================
 // HEARTBEAT PAYLOAD (lightweight, fixed size)

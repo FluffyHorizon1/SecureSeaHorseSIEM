@@ -59,6 +59,7 @@ using SOCKET = int;
 // --- Phase 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 Headers ---
 #include "server_protocol.h" 
 #include "crypto_utils.h"         // Phase 3: HMAC, CRL, OCSP, heartbeat
+#include "wire_auth.h"            // v2 HMAC coverage and v1 acceptance policy
 #include "regex_engine.h"         // Phase 2: Regex-based log analysis
 #include "alert_engine.h"         // Phase 2: Log-based threshold alerting
 #include "db_layer.h"             // Phase 2+4+5+6+7: PostgreSQL persistence
@@ -120,6 +121,7 @@ static std::chrono::steady_clock::time_point server_start_time;
 
 // Phase 3 config
 static bool g_hmac_enabled       = true;
+static bool g_allow_protocol_v1  = kAllowProtocolV1Default;
 static int  g_connection_timeout = 120;
 
 // mTLS device binding. Default enforce: a missing config key fails closed.
@@ -1082,7 +1084,7 @@ bool send_heartbeat_pong(SSL* ssl, const HeartbeatPayload& ping, const uint8_t* 
 }
 
 // =============================================================================
-// CLIENT HANDLER -- Dual-protocol v1/v2
+// CLIENT HANDLER -- v2 HMAC required; v1 only when allow_protocol_v1 is set
 // =============================================================================
 void handle_client_ssl(SSL* ssl, SOCKET sock) {
     if (SSL_accept(ssl) <= 0) {
@@ -1130,19 +1132,8 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         }
     }
 
-    // Phase 3: HMAC key derivation
-    uint8_t hmac_key[HMAC_KEY_LEN] = {0};
-    bool hmac_ready = false;
-    if (g_hmac_enabled) {
-        if (derive_hmac_key(ssl, hmac_key)) {
-            hmac_ready = true;
-            logger->log(AsyncLogger::DEBUG, "HMAC session key derived.");
-        } else {
-            logger->log(AsyncLogger::WARN, "HMAC derivation failed -- v1 fallback.");
-        }
-    }
-
-    // Connection timeout
+    // Connection timeout (set before the derive check so a fail-closed
+    // goto does not jump over this initialisation).
 #ifdef _WIN32
     DWORD read_timeout = g_connection_timeout * 1000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&read_timeout, sizeof(read_timeout));
@@ -1155,6 +1146,9 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
     // enforce + no usable device id: do not read payloads at all. warn/off
     // stay up and flag (or ignore) per message. Legacy CN=seahorse-client
     // lands here until the cert is reissued or mtls_device_bind is relaxed.
+    // HMAC failure is independent: a missing session key still drops the
+    // connection and is not turned into a CRC session.
+    uint8_t hmac_key[HMAC_KEY_LEN] = {0};
     bool session_open = true;
     if (session.bind_mode == MtlsBindMode::Enforce
         && session.cert.status != CertIdentityStatus::Bound) {
@@ -1163,6 +1157,20 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             + " (cert " + cert_identity_status_str(session.cert.status)
             + "). Reissue the client cert as CN=device-<id> or DNS SAN "
               "device-<id>.agent.seahorse, or set mtls_device_bind=warn to migrate.");
+        session_open = false;
+    }
+
+    bool derive_ok = false;
+    if (g_hmac_enabled) {
+        if (derive_hmac_key(ssl, hmac_key)) {
+            derive_ok = true;
+            logger->log(AsyncLogger::DEBUG, "HMAC session key derived.");
+        }
+    }
+    const SessionAuth wire_auth = session_auth_after_derive(g_hmac_enabled, derive_ok);
+    if (wire_auth == SessionAuth::DropConnection) {
+        logger->log(AsyncLogger::ERROR_LOG,
+            "HMAC key derivation failed. Dropping connection.");
         session_open = false;
     }
 
@@ -1206,15 +1214,36 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             uint32_t plen    = ntohl(hdr.payload_len);
             if (plen > 1048576) { logger->log(AsyncLogger::WARN, "V2 payload too large."); break; }
 
+            const PacketAuth decision = authenticate_packet(
+                wire_auth, g_allow_protocol_v1, version, plen);
+            if (decision == PacketAuth::DropConnection) {
+                logger->log(AsyncLogger::WARN,
+                    "Protocol v2 requires a valid HMAC and no session key is available. Dropping connection.");
+                break;
+            }
+
             std::vector<char> payload(plen);
             if (plen > 0 && !recv_exact_ssl(ssl, payload.data(), plen)) break;
 
-            if (hmac_ready && plen > 0) {
-                if (!verify_hmac(hmac_key, HMAC_KEY_LEN,
-                        reinterpret_cast<const uint8_t*>(payload.data()), plen, hdr.hmac)) {
-                    logger->log(AsyncLogger::WARN, "HMAC verification FAILED. Dropping packet.");
-                    continue;
-                }
+            // plen == 0 is still authenticated: MAC the 11-byte header prefix,
+            // matching build_v2_header. A zero length is not a bypass.
+            bool hmac_ok = false;
+            if (decision == PacketAuth::VerifyHmacHeader) {
+                uint8_t mac_input[V2_ZERO_PAYLOAD_HMAC_LEN];
+                v2_zero_payload_hmac_input(
+                    reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr), mac_input);
+                hmac_ok = verify_hmac(hmac_key, HMAC_KEY_LEN,
+                    mac_input, V2_ZERO_PAYLOAD_HMAC_LEN, hdr.hmac);
+            } else if (decision == PacketAuth::VerifyHmacPayload) {
+                hmac_ok = verify_hmac(hmac_key, HMAC_KEY_LEN,
+                    reinterpret_cast<const uint8_t*>(payload.data()), plen, hdr.hmac);
+            } else {
+                logger->log(AsyncLogger::WARN, "Protocol v2 packet has no HMAC decision. Dropping connection.");
+                break;
+            }
+            if (!v2_hmac_satisfied(decision, hmac_ok)) {
+                logger->log(AsyncLogger::WARN, "HMAC verification FAILED. Dropping packet.");
+                continue;
             }
 
             switch (msg_type) {
@@ -1271,6 +1300,13 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             }
 
         } else if (version == 1) {
+            const PacketAuth decision = authenticate_packet(
+                wire_auth, g_allow_protocol_v1, version, 0);
+            if (decision != PacketAuth::AcceptV1) {
+                logger->log(AsyncLogger::WARN,
+                    "Protocol v1 (CRC-only) rejected. Set allow_protocol_v1 = true to accept legacy clients. Dropping connection.");
+                break;
+            }
             uint8_t rest[8];
             if (!recv_exact_ssl(ssl, (char*)rest, 8)) break;
             // Same as the v2 header: aligned locals, then assign.
@@ -1343,6 +1379,7 @@ int main(int argc, char* argv[]) {
 
     // Phase 3 config
     g_hmac_enabled       = conf.get_bool("hmac_enabled", true);
+    g_allow_protocol_v1  = conf.get_bool("allow_protocol_v1", kAllowProtocolV1Default);
     g_connection_timeout = conf.get_int("connection_timeout_s", 120);
 
     // -------------------------------------------------------------------------
@@ -1357,6 +1394,13 @@ int main(int argc, char* argv[]) {
 
     logger->log(AsyncLogger::INFO, "=== SecureSeaHorse Server v" SEAHORSE_VERSION " starting ===");
     logger->log(AsyncLogger::INFO, "Config loaded from: " + cli.config_path);
+    logger->log(AsyncLogger::INFO,
+        std::string("Wire auth: hmac_enabled=") + (g_hmac_enabled ? "true" : "false")
+        + " allow_protocol_v1=" + (g_allow_protocol_v1 ? "true" : "false"));
+    if (g_allow_protocol_v1) {
+        logger->log(AsyncLogger::WARN,
+            "allow_protocol_v1 is true: CRC-only v1 packets are accepted (downgrade).");
+    }
 
     {
         // Missing key defaults to enforce (secure for a new install). An
