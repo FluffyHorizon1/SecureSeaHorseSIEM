@@ -86,6 +86,7 @@ using SOCKET = int;
 #include "hunt_query.h"           // Phase 23/33: Hunt DSL -> parameterised SQL
 #include "ml_anomaly.h"           // Phase 24/34: isolation forest + beaconing
 #include "sigma_ingest.h"         // v5.2 groundwork: Sigma YAML subset on ingest
+#include "chimera_ingest.h"       // v5.2: Chimera deception events (off by default)
 
 // =============================================================================
 // GLOBAL CONTROL
@@ -116,6 +117,8 @@ static std::unique_ptr<SessionScanner>     auth_log_scanner; // MSG_LOG_BATCH pa
 static std::unique_ptr<RbacManager>        rbac;           // Phase 20/31
 static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
 static std::unique_ptr<seahorse::sigma::SigmaPipeline> sigma_pipeline;
+static bool g_chimera_enabled = false;
+static std::unique_ptr<seahorse::chimera::Pipeline> chimera_pipeline;
 static std::chrono::steady_clock::time_point server_start_time;
 
 // Phase 3 config
@@ -1046,6 +1049,65 @@ void process_log_batch(const char* data, uint32_t len, AgentSession& session) {
     if (fleet_mgr) fleet_mgr->increment_alerts(batch.device_id, fails);
 }
 
+// Chimera 0x0D. Off unless chimera_ingest_enabled. Logs identifiers and
+// counters only. Unsigned / unknown_key / retired_key / failed signatures
+// stay in the pipeline result and are not passed to correlation.
+// TODO(v5.2 item 3): cert-to-device binding, tenant on CorrEvent, repeat
+// rules, and response playbooks. This path does not call the alert engine
+// or the incident-response engine.
+static std::string chimera_log_id(const std::string& s) {
+    if (s.empty() || s.size() > 128) return "-";
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':';
+        if (!ok) return "-";
+    }
+    return seahorse::json_escape(s);
+}
+
+void process_deception_batch(const char* data, uint32_t len, AgentSession& session) {
+    if (!g_chimera_enabled || !chimera_pipeline || !data || len == 0) return;
+    try {
+        const auto result = chimera_pipeline->ingest(std::string(data, len), wall_clock_ms());
+        if (!logger) return;
+        if (!result.envelope_ok) {
+            logger->log(AsyncLogger::WARN,
+                "[CHIMERA] envelope reason=" + chimera_log_id(result.envelope_error) +
+                " peer_ip=" + seahorse::json_escape(session.peer_ip));
+            return;
+        }
+        logger->log(AsyncLogger::INFO,
+            "[CHIMERA] device_id=" + std::to_string(result.device_id) +
+            " batch_seq=" + std::to_string(result.batch_seq) +
+            " records=" + std::to_string(result.records) +
+            " accepted=" + std::to_string(result.accepted) +
+            " quarantined=" + std::to_string(result.quarantined) +
+            " rejected=" + std::to_string(result.rejected) +
+            " duplicates=" + std::to_string(result.duplicates) +
+            " health=" + std::to_string(result.health_updates) +
+            " health_suppressed=" + std::to_string(result.health_suppressed) +
+            " gap=" + std::to_string(result.batch_seq_gap ? 1 : 0) +
+            " reset=" + std::to_string(result.batch_seq_reset ? 1 : 0) +
+            " peer_ip=" + seahorse::json_escape(session.peer_ip));
+        for (const auto& rec : result.records_out) {
+            if (rec.disposition == "accepted") continue;
+            logger->log(AsyncLogger::WARN,
+                "[CHIMERA] record device_id=" + std::to_string(result.device_id) +
+                " disposition=" + chimera_log_id(rec.disposition) +
+                " reason=" + chimera_log_id(rec.reason) +
+                " event_id=" + chimera_log_id(rec.event_id) +
+                " sensor_id=" + chimera_log_id(rec.sensor_id) +
+                " tenant=" + chimera_log_id(rec.tenant));
+        }
+        // TODO(v5.2 item 3): correlation rules and response actions.
+        if (correlator) {
+            for (const auto& ev : result.for_correlation) correlator->ingest(ev);
+        }
+    } catch (...) {
+        if (logger) logger->log(AsyncLogger::WARN, "[CHIMERA] ingest failed");
+    }
+}
+
 void process_software_report(const char* data, uint32_t len, AgentSession& session) {
     std::string payload(data, len);
     SoftwareReport report = deserialize_software_report(payload);
@@ -1263,6 +1325,15 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
                 }
                 case MSG_LOG_BATCH: {
                     if (plen > 0) process_log_batch(payload.data(), plen, session);
+                    break;
+                }
+                case MSG_DECEPTION: {
+                    if (!g_chimera_enabled || !chimera_pipeline) {
+                        logger->log(AsyncLogger::WARN,
+                            "Unknown v2 msg_type: " + std::to_string(msg_type));
+                        break;
+                    }
+                    if (plen > 0) process_deception_batch(payload.data(), plen, session);
                     break;
                 }
                 default:
@@ -1522,6 +1593,28 @@ int main(int argc, char* argv[]) {
             logger->log(warn ? AsyncLogger::WARN : AsyncLogger::INFO, m);
         };
         sigma_pipeline->load(sc, slog);
+    }
+
+    // -------------------------------------------------------------------------
+    // CHIMERA DECEPTION INGEST (v5.2): off by default.
+    // TODO(v5.2 item 3): cert binding, tenant on CorrEvent, repeat rules.
+    // -------------------------------------------------------------------------
+    {
+        g_chimera_enabled = conf.get_bool("chimera_ingest_enabled", false);
+        const std::string enrol_path = conf.get("chimera_enrolment_file", "");
+        if (g_chimera_enabled) {
+            chimera_pipeline = std::make_unique<seahorse::chimera::Pipeline>();
+            if (!enrol_path.empty()) {
+                std::string err;
+                const int loaded = chimera_pipeline->load_enrolment_file(enrol_path, err);
+                logger->log(err.empty() ? AsyncLogger::INFO : AsyncLogger::WARN,
+                    "[CHIMERA] enrolment loaded=" + std::to_string(loaded) +
+                    (err.empty() ? "" : " reason=" + err));
+            }
+            logger->log(AsyncLogger::INFO, "Chimera deception ingest: enabled");
+        } else {
+            logger->log(AsyncLogger::INFO, "Chimera deception ingest: disabled");
+        }
     }
 
     // -------------------------------------------------------------------------
