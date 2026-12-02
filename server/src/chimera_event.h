@@ -176,7 +176,9 @@ inline int64_t days_from_civil(int y, unsigned m, unsigned d) {
     y -= m <= 2;
     const int era = (y >= 0 ? y : y - 399) / 400;
     const unsigned yoe = static_cast<unsigned>(y - era * 400);
-    const unsigned doy = (153u * (m + (m > 2 ? -3u : 9u)) + 2u) / 5u + d - 1u;
+    const int month_shift = m > 2 ? -3 : 9;
+    const unsigned doy = static_cast<unsigned>((153 * (static_cast<int>(m) + month_shift) + 2) / 5 +
+                                               static_cast<int>(d) - 1);
     const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
     return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
 }

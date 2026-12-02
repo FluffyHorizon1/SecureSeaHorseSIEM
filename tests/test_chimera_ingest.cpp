@@ -217,9 +217,9 @@ int main() {
         ValidateResult base = must_parse(end(""));
         CHECK(base.ok);
         CHECK(!base.view.has_edo);
-        ValidateResult one = must_parse(end("\"events_dropped_oversized\":1"));
-        CHECK(one.ok);
-        CHECK(one.view.events_dropped_oversized == 1);
+        ValidateResult edo = must_parse(end("\"events_dropped_oversized\":1"));
+        CHECK(edo.ok);
+        CHECK(edo.view.events_dropped_oversized == 1);
         ValidateResult sat = must_parse(end("\"events_dropped_oversized\":4294967295"));
         CHECK(sat.ok);
         CHECK(!must_parse(end("\"events_dropped_oversized\":0")).ok);
