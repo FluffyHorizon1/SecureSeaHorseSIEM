@@ -266,28 +266,45 @@ validate_cn() {
     [ "${#1}" -le 64 ]
 }
 
+# A DNS name may have any number of labels. Each label is at most 63
+# characters; the whole name is at most 253. The machine hostname is
+# optional: a name that does not fit is skipped. An explicit SAN is not.
+dns_name_ok() {
+    local name="$1" label rest
+    [ -n "$name" ] || return 1
+    [ "${#name}" -le 253 ] || return 1
+    case "$name" in
+        [A-Za-z0-9]*) ;;
+        *) return 1 ;;
+    esac
+    case "$name" in
+        *[!A-Za-z0-9.-]*|*..*|*.|.*) return 1 ;;
+    esac
+    rest="$name"
+    while [ -n "$rest" ]; do
+        label="${rest%%.*}"
+        [ -n "$label" ] && [ "${#label}" -le 63 ] || return 1
+        case "$label" in
+            -*|*-) return 1 ;;
+        esac
+        case "$rest" in
+            *.*) rest="${rest#*.}" ;;
+            *) rest="" ;;
+        esac
+    done
+    return 0
+}
+
 try_add_dns() {
     local name="$1"
-    [ -n "$name" ] || return 0
-    case "$name" in
-        *[!A-Za-z0-9.-]*|*..*) return 0 ;;
-        [A-Za-z0-9]*) ;;
-        *) return 0 ;;
-    esac
+    dns_name_ok "$name" || return 0
     add_dns "$name"
 }
 
 add_dns() {
     local name="$1"
     [ -n "$name" ] || return 0
-    case "$name" in
-        [A-Za-z0-9]*) ;;
-        *) error "Refusing DNS name '$name' (letters, digits, dots, and hyphens only)." ;;
-    esac
-    case "$name" in
-        *[!A-Za-z0-9.-]*|*.*.*.*.*) error "Refusing DNS name '$name'." ;;
-        *..*) error "Refusing DNS name '$name'." ;;
-    esac
+    dns_name_ok "$name" || error "Refusing DNS name '$name'."
     local existing
     for existing in "${DNS_SANS[@]+"${DNS_SANS[@]}"}"; do
         [ "$existing" = "$name" ] && return 0

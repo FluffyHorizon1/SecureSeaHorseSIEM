@@ -284,11 +284,12 @@ run_certs "$legacy_root"
 [ -f "$legacy/crl.pem" ] || fail "adopting an existing tree did not write an initial CRL"
 cp "$legacy/server.crt" "$legacy/server.crt.v511"
 cp "$legacy/server.key" "$legacy/server.key.v511"
-SEAHORSE_SERVER_SANS="DNS:siem.example,IP:10.9.8.7" SEAHORSE_PREFIX="$legacy_root" \
+SEAHORSE_SERVER_SANS="DNS:siem.example,DNS:a.b.c.d.e.example,IP:10.9.8.7" SEAHORSE_PREFIX="$legacy_root" \
     bash "$INSTALLER" certs reissue-server >/dev/null
 [ "$(fingerprint "$legacy/ca.crt")" = "$legacy_ca" ] || fail "reissue-server changed the CA"
 [ "$(fingerprint "$legacy/server.crt")" != "$legacy_srv" ] || fail "reissue-server kept the old server leaf"
 ext_has "$legacy/server.crt" subjectAltName "DNS:siem.example"
+ext_has "$legacy/server.crt" subjectAltName "DNS:a.b.c.d.e.example"
 ext_has "$legacy/server.crt" subjectAltName "IP Address:10.9.8.7"
 ext_has "$legacy/server.crt" subjectAltName "IP Address:127.0.0.1"
 [ "$(subject_cn "$legacy/client.crt")" = "seahorse-client" ] || fail "existing client CN was rewritten"
