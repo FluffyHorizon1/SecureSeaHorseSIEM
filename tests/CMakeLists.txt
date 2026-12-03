@@ -18,6 +18,7 @@ set(SEAHORSE_TESTS
     test_deserializers
     test_config
     test_telemetry_text
+    test_log_batch_concurrent
     test_json_escape
     test_query_json
     test_hunt
@@ -91,6 +92,12 @@ endif()
 if(TARGET test_telemetry_text)
     target_compile_definitions(test_telemetry_text PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# Two agents' log batches are ingested on two std::threads.
+if(TARGET test_log_batch_concurrent)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_log_batch_concurrent PRIVATE Threads::Threads)
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.

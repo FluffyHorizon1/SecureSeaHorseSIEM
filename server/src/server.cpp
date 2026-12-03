@@ -116,7 +116,6 @@ static std::unique_ptr<IncidentResponseEngine> ir_engine;  // Phase 8
 static std::unique_ptr<FleetManager>       fleet_mgr;       // Phase 9
 static std::unique_ptr<NetworkInspector>   net_inspector;   // Phase 10
 static std::unique_ptr<CorrelationEngine>  correlator;     // Phase 15
-static std::unique_ptr<SessionScanner>     auth_log_scanner; // MSG_LOG_BATCH parsers
 static std::unique_ptr<RbacManager>        rbac;           // Phase 20/31
 static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
 static std::unique_ptr<seahorse::sigma::SigmaPipeline> sigma_pipeline;
@@ -1055,16 +1054,10 @@ void process_log_batch(const char* data, uint32_t len, AgentSession& session) {
         logger->log(AsyncLogger::WARN, "LOG_BATCH: parse failed or missing device_id from peer " + session.peer_ip);
         return;
     }
-    if (!auth_log_scanner) {
-        SessionScannerConfig cfg;
-        cfg.enabled = true;
-        cfg.track_auth_events = true;
-        auth_log_scanner = std::make_unique<SessionScanner>(cfg);
-    }
     AuthIngestHooks hooks;
     hooks.alerts = alert_engine.get();
     hooks.correlator = correlator.get();
-    auto events = ingest_log_batch(*auth_log_scanner, batch, session.peer_ip, hooks);
+    auto events = ingest_log_batch(batch, session.peer_ip, hooks);  // own scanner per batch
 
     int fails = 0;
     for (const auto& e : events)
