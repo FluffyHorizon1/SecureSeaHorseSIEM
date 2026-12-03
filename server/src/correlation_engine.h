@@ -75,7 +75,8 @@ struct CorrelationRule {
     std::string mitre_tactic;
     std::string mitre_technique;
     int         window_seconds = 300;   // Time window for correlation
-    int         min_events     = 2;     // Minimum events to trigger
+    int         min_events     = 2;     // Minimum distinct events to trigger
+    int         min_devices    = 1;     // Minimum distinct devices involved
 
     // Event match criteria (all must match for an event to be "part of" this rule)
     struct EventMatcher {
@@ -242,29 +243,38 @@ private:
         auto now_ms = current_ms();
         auto window_start = now_ms - (rule.window_seconds * 1000LL);
 
-        // Collect events matching rule stages within window
-        std::vector<std::vector<const CorrEvent*>> stage_matches(rule.stages.size());
+        // Events in the window that match at least one stage. An event that
+        // matches several stages is still one event.
+        std::vector<const CorrEvent*> matched;
+        std::vector<bool> stage_seen(rule.stages.size(), false);
 
         for (const auto& ev : event_window_) {
             if (ev.timestamp_ms < window_start) continue;
             if (!rule.cross_device && ev.device_id != trigger.device_id) continue;
 
+            bool any = false;
             for (size_t s = 0; s < rule.stages.size(); s++) {
                 if (matches_stage(rule.stages[s], ev)) {
-                    stage_matches[s].push_back(&ev);
+                    stage_seen[s] = true;
+                    any = true;
                 }
             }
+            if (any) matched.push_back(&ev);
         }
 
-        // Check if all stages have at least one match
-        bool all_stages_matched = true;
-        int total_matches = 0;
-        for (const auto& sm : stage_matches) {
-            if (sm.empty()) { all_stages_matched = false; break; }
-            total_matches += static_cast<int>(sm.size());
+        // Every stage needs at least one event
+        for (bool seen : stage_seen) {
+            if (!seen) return;
         }
 
-        if (!all_stages_matched || total_matches < rule.min_events) return;
+        int total_matches = static_cast<int>(matched.size());
+        if (total_matches < rule.min_events) return;
+
+        // Devices involved. Checked before the cooldown is stamped, so a
+        // rule that does not fire does not suppress the next evaluation.
+        std::set<int32_t> devices;
+        for (const auto* ev : matched) devices.insert(ev->device_id);
+        if (static_cast<int>(devices.size()) < rule.min_devices) return;
 
         // Cooldown check
         std::string scope_key = rule.cross_device ? "global" : std::to_string(trigger.device_id);
@@ -286,14 +296,10 @@ private:
         inc.last_seen_ms = now_ms;
         inc.is_active = true;
 
-        // Collect involved devices and event summaries
-        std::set<int32_t> devices;
-        for (const auto& sm : stage_matches) {
-            for (const auto* ev : sm) {
-                devices.insert(ev->device_id);
-                inc.events.push_back(ev->source + "/" + ev->category
-                    + " from device " + std::to_string(ev->device_id));
-            }
+        // Involved devices and event summaries
+        for (const auto* ev : matched) {
+            inc.events.push_back(ev->source + "/" + ev->category
+                + " from device " + std::to_string(ev->device_id));
         }
         inc.device_ids.assign(devices.begin(), devices.end());
 
@@ -407,8 +413,8 @@ private:
             r.mitre_technique = "T1486";
             r.window_seconds = 300;
             r.min_events = 4;
+            r.min_devices = 2;
             r.cross_device = true;
-            r.stages.push_back({"", "", "high"});
             r.stages.push_back({"", "", "high"});
             rules_.push_back(std::move(r));
         }

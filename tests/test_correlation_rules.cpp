@@ -7,6 +7,8 @@
 //   * The rules that could never fire (category names no detector emits, and
 //     no IoC / FIM / network-inspector feed) fire from that producer output.
 //   * server.cpp feeds those producers to the correlator.
+//   * multi_device_campaign needs four distinct high-severity events from at
+//     least two devices.
 #include "test_util.h"
 #include "event_routing.h"
 #include "log_batch.h"
@@ -170,6 +172,14 @@ static void ingest_all(CorrelationEngine& corr, const std::vector<CorrEvent>& ev
     for (const auto& e : evs) corr.ingest(e);
 }
 
+static std::vector<CorrelatedIncident> incidents_of(const CorrelationEngine& c,
+                                                    const std::string& rule) {
+    std::vector<CorrelatedIncident> out;
+    for (const auto& inc : c.get_recent_incidents(1000))
+        if (inc.rule_name == rule) out.push_back(inc);
+    return out;
+}
+
 int main() {
     std::printf("test_correlation_rules\n");
 
@@ -271,6 +281,52 @@ int main() {
         ingest_all(corr, ioc_events(207));
         ingest_all(corr, exfil_events(208));
         CHECK(!fired(corr, "ioc_then_exfil"));
+    }
+
+    // ---- multi_device_campaign: distinct events, several devices -----------
+    {
+        // An admin runs two sudo commands on one host.
+        CorrelationEngine corr;
+        ingest_auth_lines(corr, 7001, {kSudoLine, kSudoLine});
+        CHECK(corr.window_size() == 2);
+        CHECK(!fired(corr, "multi_device_campaign"));
+    }
+    {
+        CorrelationEngine corr;
+        for (int i = 0; i < 2; ++i) corr.ingest(suspicious_process_event(7002));
+        CHECK(!fired(corr, "multi_device_campaign"));
+        for (int i = 0; i < 2; ++i) corr.ingest(suspicious_process_event(7002));
+        CHECK(!fired(corr, "multi_device_campaign"));   // 4 events, 1 device
+    }
+    {
+        CorrelationEngine corr;
+        corr.ingest(suspicious_process_event(7003));
+        corr.ingest(suspicious_process_event(7004));
+        corr.ingest(suspicious_process_event(7003));
+        CHECK(!fired(corr, "multi_device_campaign"));   // 3 events, 2 devices
+    }
+    {
+        CorrelationEngine corr;
+        corr.ingest(suspicious_process_event(7005));
+        corr.ingest(suspicious_process_event(7006));
+        corr.ingest(suspicious_process_event(7007));
+        corr.ingest(suspicious_process_event(7005));
+        const auto incs = incidents_of(corr, "multi_device_campaign");
+        CHECK(incs.size() == 1);
+        CHECK(!incs.empty() && incs[0].device_ids.size() == 3);
+        CHECK(!incs.empty() && incs[0].events.size() == 4);   // each event once
+        CHECK(!incs.empty() &&
+              incs[0].description.find("3 device(s), 4 events") != std::string::npos);
+    }
+    {
+        // A single busy host must not use up the cooldown before a second
+        // device makes it a campaign.
+        CorrelationEngine corr;
+        for (int i = 0; i < 3; ++i) corr.ingest(suspicious_process_event(7008));
+        corr.ingest(suspicious_process_event(7009));
+        const auto incs = incidents_of(corr, "multi_device_campaign");
+        CHECK(incs.size() == 1);
+        CHECK(!incs.empty() && incs[0].device_ids.size() == 2);
     }
 
     // ---- server.cpp feeds every producer to the correlator ------------------
