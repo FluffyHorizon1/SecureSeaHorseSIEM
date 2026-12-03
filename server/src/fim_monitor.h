@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <regex>
 
 #include "fim_common.h"
 #include "fim_scanner.h"   // For FimScanner::diff()
@@ -162,50 +161,61 @@ private:
     std::atomic<size_t> total_changes_{0};
     std::atomic<size_t> total_alerts_{0};
 
-    // Compiled critical/high path patterns
-    std::vector<std::regex> critical_patterns_;
-    std::vector<std::regex> high_patterns_;
+    // Critical/high path patterns: lower-case path fragments, matched as
+    // plain substrings of the lower-cased path. The path is agent-supplied
+    // and unbounded; std::regex recursed once per character a '.*' consumed,
+    // so one long path overflowed a pool worker's stack.
+    std::vector<std::string> critical_patterns_;
+    std::vector<std::string> high_patterns_;
 
     void init_default_paths() {
-        auto compile = [](const std::string& pattern) -> std::regex {
-            try {
-                return std::regex(pattern,
-                    std::regex_constants::icase | std::regex_constants::optimize);
-            } catch (...) {
-                return std::regex("(?!)");
-            }
+        // fim_critical_paths / fim_high_paths entries are matched the same
+        // way: case-insensitive substrings, not regular expressions.
+        auto lower = [](std::string p) {
+            std::transform(p.begin(), p.end(), p.begin(), seahorse_ascii_tolower);
+            return p;
         };
 
         // Built-in critical patterns (OS core, auth, boot)
         std::vector<std::string> default_critical = {
             // Linux
-            R"(/etc/passwd)", R"(/etc/shadow)", R"(/etc/sudoers)",
-            R"(/etc/ssh/sshd_config)", R"(/etc/pam\.d/)",
-            R"(/boot/)", R"(/usr/sbin/)",
-            R"(/etc/crontab)", R"(/etc/cron\.d/)",
+            "/etc/passwd", "/etc/shadow", "/etc/sudoers",
+            "/etc/ssh/sshd_config", "/etc/pam.d/",
+            "/boot/", "/usr/sbin/",
+            "/etc/crontab", "/etc/cron.d/",
             // Windows
-            R"(system32\\config\\)", R"(system32\\drivers\\)",
-            R"(\\windows\\system32\\)", R"(\\windows\\syswow64\\)",
-            R"(\\boot\\bcd)", R"(boot\.ini)",
+            R"(system32\config\)", R"(system32\drivers\)",
+            R"(\windows\system32\)", R"(\windows\syswow64\)",
+            R"(\boot\bcd)", "boot.ini",
         };
 
-        // Built-in high patterns (config, services, web roots)
+        // Built-in high patterns (config, services, web roots). The roaming
+        // profile pair is in_roaming_profile().
         std::vector<std::string> default_high = {
             // Linux
-            R"(/etc/nginx/)", R"(/etc/apache2/)", R"(/etc/httpd/)",
-            R"(/etc/systemd/)", R"(/usr/lib/systemd/)",
-            R"(/var/www/)", R"(/opt/)",
-            R"(/etc/hosts)", R"(/etc/resolv\.conf)",
+            "/etc/nginx/", "/etc/apache2/", "/etc/httpd/",
+            "/etc/systemd/", "/usr/lib/systemd/",
+            "/var/www/", "/opt/",
+            "/etc/hosts", "/etc/resolv.conf",
             // Windows
-            R"(\\inetpub\\)", R"(\\program files\\)",
-            R"(\\programdata\\)", R"(\\users\\.*\\appdata\\roaming\\)",
+            R"(\inetpub\)", R"(\program files\)",
+            R"(\programdata\)",
         };
 
         // Merge user-configured paths with defaults
-        for (const auto& p : default_critical)       critical_patterns_.push_back(compile(p));
-        for (const auto& p : config_.critical_paths)  critical_patterns_.push_back(compile(p));
-        for (const auto& p : default_high)            high_patterns_.push_back(compile(p));
-        for (const auto& p : config_.high_paths)      high_patterns_.push_back(compile(p));
+        for (const auto& p : default_critical)       critical_patterns_.push_back(p);
+        for (const auto& p : config_.critical_paths)  critical_patterns_.push_back(lower(p));
+        for (const auto& p : default_high)            high_patterns_.push_back(p);
+        for (const auto& p : config_.high_paths)      high_patterns_.push_back(lower(p));
+    }
+
+    // \users\<any depth>\appdata\roaming\ in a lower-cased path: two finds,
+    // the second after the first.
+    static bool in_roaming_profile(const std::string& lower) {
+        static const std::string users = R"(\users\)";
+        const size_t u = lower.find(users);
+        return u != std::string::npos &&
+               lower.find(R"(\appdata\roaming\)", u + users.size()) != std::string::npos;
     }
 
     std::string classify_severity(const std::string& path) const {
@@ -213,11 +223,12 @@ private:
         std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
 
         for (const auto& pat : critical_patterns_) {
-            if (std::regex_search(lower, pat)) return "critical";
+            if (lower.find(pat) != std::string::npos) return "critical";
         }
         for (const auto& pat : high_patterns_) {
-            if (std::regex_search(lower, pat)) return "high";
+            if (lower.find(pat) != std::string::npos) return "high";
         }
+        if (in_roaming_profile(lower)) return "high";
         return config_.default_severity;
     }
 
