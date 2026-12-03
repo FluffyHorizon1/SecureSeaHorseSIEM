@@ -9,13 +9,25 @@
 // for one device through FimReport::serialize / deserialize and
 // FimMonitor::process on a std::thread, as process_fim_report() does on a
 // pool worker; the first report only sets the baseline.
+//
+// Windows agents send paths with '/' separators (see as_sent_by_agent), so
+// the built-in Windows patterns, written with '\', never matched them: SAM
+// and SYSTEM hive or driver changes came out "medium".
 #include "test_util.h"
 #include "fim_common.h"
 #include "fim_monitor.h"
 
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <vector>
+
+// FimScanner::scan_file (client/src/fim_scanner.h) turns every '\' of the
+// absolute path into '/' before the path leaves the endpoint.
+static std::string as_sent_by_agent(std::string native) {
+    std::replace(native.begin(), native.end(), '\\', '/');
+    return native;
+}
 
 static FimEntry entry(const std::string& path, char hash) {
     return {path, std::string(64, hash), 10, 20};
@@ -98,6 +110,45 @@ int main() {
         CHECK(severity_of_new(mon, ++dev, p) == "high");
     }
 
+    // ---- Windows paths exactly as the agent sends them ----------------------
+    struct { const char* native; const char* severity; } windows[] = {
+        {R"(C:\Windows\System32\config\SAM)", "critical"},
+        {R"(C:\Windows\System32\config\SYSTEM)", "critical"},
+        {R"(C:\Windows\System32\drivers\evil.sys)", "critical"},
+        {R"(C:\Windows\System32\drivers\etc\hosts)", "critical"},
+        {R"(C:\Windows\System32\cmd.exe)", "critical"},
+        {R"(C:\Windows\SysWOW64\wow.dll)", "critical"},
+        {R"(C:\Boot\BCD)", "critical"},
+        {R"(S:\EFI\Microsoft\Boot\BCD)", "critical"},
+        {R"(C:\inetpub\wwwroot\shell.aspx)", "high"},
+        {R"(C:\Program Files\App\app.exe)", "high"},
+        {R"(C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\x.lnk)", "high"},
+        {R"(C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.lnk)", "high"},
+        // Paths that only look similar keep the default severity.
+        {R"(C:\Windows\System32_old\config\SAM)", "medium"},
+        {R"(C:\Users\alice\Documents\System32\config.txt)", "medium"},
+        {R"(C:\Users\alice\AppData\Local\Temp\x.exe)", "medium"},
+        {R"(C:\Users\AppData\Roaming\x.exe)", "medium"},
+        {R"(C:\inetpub_old\wwwroot\x.aspx)", "medium"},
+        {R"(C:\Program Files Backup\x.exe)", "medium"},
+        {R"(D:\Backup\ProgramData.zip)", "medium"},
+    };
+    for (const auto& w : windows) {
+        const std::string sent = as_sent_by_agent(w.native);
+        const std::string got = severity_of_new(mon, ++dev, sent);
+        std::printf("  %s -> %s\n", sent.c_str(), got.c_str());
+        CHECK(got == w.severity);
+    }
+    CHECK(severity_of_new(mon, ++dev,
+          as_sent_by_agent("C:\\Users\\" + run + "\\AppData\\Roaming\\evil.exe")) == "high");
+    {
+        // A changed SAM hive maps to the critical-path MITRE technique.
+        const std::string sam = as_sent_by_agent(R"(C:\Windows\System32\config\SAM)");
+        auto alerts = changes_on_worker(mon, ++dev, {entry(sam, 'a')}, {entry(sam, 'b')});
+        CHECK(alerts.size() == 1 && alerts[0].severity == "critical");
+        CHECK(alerts.size() == 1 && alerts[0].mitre_id == "T1565.001");
+    }
+
     // ---- Operator patterns are path fragments, not regular expressions -----
     FimMonitorConfig cfg;
     cfg.critical_paths = {"/srv/Payroll/"};
@@ -110,6 +161,15 @@ int main() {
     CHECK(severity_of_new(op, ++dev, "/srv/" + run + "/keys/id_rsa") == "low");
     CHECK(severity_of_new(op, ++dev, "/srv/data/keys/id_rsa") == "low");
     CHECK(severity_of_new(op, ++dev, "/etc/shadow") == "critical");     // built-ins stay
+    {
+        // Either separator, in the fragment or in the path.
+        FimMonitorConfig wcfg;
+        wcfg.critical_paths = {R"(D:\Finance\)"};
+        wcfg.high_paths = {"e:/shares/hr/"};
+        FimMonitor wop(wcfg);
+        CHECK(severity_of_new(wop, ++dev, as_sent_by_agent(R"(D:\Finance\q4.xlsx)")) == "critical");
+        CHECK(severity_of_new(wop, ++dev, R"(E:\Shares\HR\x.docx)") == "high");
+    }
 
     TEST_MAIN_RETURN();
 }
