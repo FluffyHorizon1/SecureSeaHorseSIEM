@@ -1,11 +1,13 @@
-// RbacManager's file store (users.db, tenants.db, audit.log). Every block
-// drives the real RbacManager against a scratch directory under the working
-// directory. A second RbacManager on the same files stands for
-// `SeaHorseServer --create-admin` run while the server is up, and a fresh one
-// for what the next server start loads.
+// RbacManager's file store (users.db, tenants.db, audit.log) and its login
+// path. Every block drives the real RbacManager against a scratch directory
+// under the working directory. A second RbacManager on the same files
+// stands for `SeaHorseServer --create-admin` run while the server is up, and
+// a fresh one for what the next server start loads.
 #include "test_util.h"
 #include "rbac.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +63,14 @@ static size_t count_char(const std::string& s, char c) {
     size_t n = 0;
     for (char x : s) if (x == c) ++n;
     return n;
+}
+
+static double login_ms(RbacManager& rbac, const std::string& user) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = rbac.login(user, "definitely-wrong", "198.51.100.9").success;
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(!ok);
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
 #ifndef _WIN32
@@ -222,9 +232,34 @@ int main() {
     }
 #endif
 
+    // ---- the time to refuse a login does not tell which usernames exist ------
+    // login() returned before the PBKDF2 hash for an unknown or disabled
+    // account: a wrong password took ~0.2 s for a real account and well under
+    // a millisecond otherwise, the same 401 either way.
+    {
+        const std::string dir = fresh_dir("rbac_test_timing");
+        const auto rc = cfg_in(dir);
+        RbacManager rbac(rc);
+        CHECK(rbac.create_tenant("default", "Default"));
+        CHECK(rbac.create_user("admin@example.test", "admin-password", "default", Role::ADMIN));
+        CHECK(rbac.create_user("gone@example.test", "gone-password", "default", Role::VIEWER));
+        CHECK(rbac.disable_user("gone@example.test"));
+        double known = 1e18, unknown = 1e18, disabled = 1e18;
+        for (int i = 0; i < 3; ++i) {                 // interleaved; the fastest of each
+            known    = (std::min)(known,    login_ms(rbac, "admin@example.test"));
+            unknown  = (std::min)(unknown,  login_ms(rbac, "nobody@example.test"));
+            disabled = (std::min)(disabled, login_ms(rbac, "gone@example.test"));
+        }
+        std::printf("    wrong password: existing %.3f ms, unknown %.3f ms, disabled %.3f ms\n",
+                    known, unknown, disabled);
+        // Every path runs the same hash now; a factor of 4 leaves room for noise.
+        CHECK(unknown * 4.0 > known);
+        CHECK(disabled * 4.0 > known);
+    }
+
     std::error_code ec;
     for (const char* d : {"rbac_test_store", "rbac_test_unwritable", "rbac_test_rename",
-                          "rbac_test_audit", "rbac_test_modes"})
+                          "rbac_test_audit", "rbac_test_modes", "rbac_test_timing"})
         fs::remove_all(d, ec);
     TEST_MAIN_RETURN();
 }

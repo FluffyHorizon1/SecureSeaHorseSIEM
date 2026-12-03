@@ -386,13 +386,19 @@ public:
         LoginResult r;
         std::unique_lock<std::mutex> lock(mutex_);
         auto it = users_.find(username);
-        if (it == users_.end() || it->second.disabled) {
+        const bool usable = it != users_.end() && !it->second.disabled;
+        // Hash on every path, under the same lock: refusing an unknown or
+        // disabled account takes as long as a wrong password for a real one,
+        // so the answer time does not tell a client which usernames exist.
+        static const std::string no_account_salt(32, '0');
+        const std::string attempt =
+            hash_password(usable ? it->second.pw_salt : no_account_salt, password);
+        if (!usable) {
             lock.unlock();
             audit_locked("login", username, "", source_ip, false, "unknown user or disabled");
             r.reason = "invalid credentials";
             return r;
         }
-        std::string attempt = hash_password(it->second.pw_salt, password);
         // Phase 31 (review 4.6): constant-time comparison. std::string::operator!=
         // short-circuits on the first differing byte and is timing-observable.
         const std::string& stored = it->second.pw_hash;
