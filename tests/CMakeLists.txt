@@ -27,6 +27,7 @@ set(SEAHORSE_TESTS
     test_conf_honest
     test_sigma
     test_sigma_ingest
+    test_chimera_ingest
     test_rest_auth
     test_mtls_identity
     test_socket_io
@@ -92,6 +93,13 @@ endif()
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
 if(TARGET test_sigma)
     target_compile_definitions(test_sigma PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+if(TARGET test_chimera_ingest)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(test_chimera_ingest PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(test_chimera_ingest PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 

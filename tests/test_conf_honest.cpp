@@ -45,7 +45,7 @@ int main() {
     // These keys are not read by the v5.1.1-prep server/client. They must not
     // default to true in the shipped files.
     const char* server_false[] = {
-        "sigma_enabled", "sigma_auto_reload",
+        "sigma_enabled", "sigma_auto_reload", "chimera_ingest_enabled",
         "reports_enabled", "usb_enabled", "ws_enabled",
         "updates_enabled", "soar_enabled",
         "syslog_listener_enabled", "syslog_forwarder_enabled"
