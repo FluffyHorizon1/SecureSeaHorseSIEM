@@ -1804,7 +1804,8 @@ int main(int argc, char* argv[]) {
         ti_cfg.feeds_dir          = conf.get("feeds_dir", "feeds");
         ti_cfg.reload_interval_s  = conf.get_int("feeds_reload_interval_s", 300);
 
-        threat_intel = std::make_unique<ThreatIntelEngine>(ti_cfg);
+        threat_intel = std::make_unique<ThreatIntelEngine>(ti_cfg,
+            [](const std::string& m) { if (logger) logger->log(AsyncLogger::WARN, m); });
 
         if (ti_cfg.enabled) {
             logger->log(AsyncLogger::INFO,

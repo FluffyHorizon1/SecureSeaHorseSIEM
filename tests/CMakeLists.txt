@@ -134,6 +134,12 @@ if(TARGET test_rules_conf)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
+# test_threat_intel loads the sample feeds shipped in server/feeds.
+if(TARGET test_threat_intel)
+    target_compile_definitions(test_threat_intel PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
 if(TARGET test_sigma)
     target_compile_definitions(test_sigma PRIVATE
