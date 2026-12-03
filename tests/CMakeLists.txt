@@ -20,6 +20,7 @@ set(SEAHORSE_TESTS
     test_telemetry_text
     test_log_batch_concurrent
     test_report_limits
+    test_thread_pool
     test_json_escape
     test_query_json
     test_hunt
@@ -106,6 +107,12 @@ if(TARGET test_report_limits)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
     target_link_libraries(test_report_limits PRIVATE OpenSSL::Crypto)
+endif()
+
+# DynamicThreadPool starts and joins worker threads.
+if(TARGET test_thread_pool)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_thread_pool PRIVATE Threads::Threads)
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.

@@ -2430,6 +2430,7 @@ int main(int argc, char* argv[]) {
     pool_cfg.min_threads          = conf.get_size("pool_min", 2);
     pool_cfg.max_threads          = conf.get_size("pool_max", 32);
     pool_cfg.idle_timeout_seconds = conf.get_int("pool_idle_timeout_s", 30);
+    pool_cfg.logger               = logger.get();
     logger->log(AsyncLogger::INFO, "Thread pool: min=" + std::to_string(pool_cfg.min_threads)
                  + " max=" + std::to_string(pool_cfg.max_threads));
 
