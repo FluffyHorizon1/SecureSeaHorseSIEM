@@ -2,14 +2,17 @@
 #define SEAHORSE_EVENT_ROUTING_H
 
 // =============================================================================
-// Detector output -> CorrEvent. server.cpp builds every correlation event it
-// feeds from these functions, and the tests call the same functions, so the
-// records under test are the ones the server produces (server.cpp holds main()
-// and cannot be included by a test). Names come from event_names.h.
+// Detector output -> CorrEvent and IR Incident. server.cpp builds the
+// correlation events it feeds, and the incidents that playbooks match on by
+// source or category, from these functions. The tests call the same
+// functions, so the records under test are the ones the server produces
+// (server.cpp holds main() and cannot be included by a test). Names come from
+// event_names.h.
 // =============================================================================
 
 #include "event_names.h"
 #include "correlation_engine.h"
+#include "incident_response.h"
 #include "traffic_classifier.h"
 #include "threat_intel.h"
 #include "fim_monitor.h"
@@ -46,14 +49,18 @@ inline CorrEvent corr_event_from_ioc(int32_t device_id, int64_t timestamp_ms,
     return ce;
 }
 
-// FIM change (process_fim_report). The category is the one the IR incident
-// carries: fim_added, fim_modified or fim_deleted.
+// fim_added, fim_modified or fim_deleted
+inline std::string fim_event_category(FimChangeType t) {
+    return "fim_" + fim_change_str(t);
+}
+
+// FIM change (process_fim_report).
 inline CorrEvent corr_event_from_fim(const FimAlert& a) {
     CorrEvent ce;
     ce.device_id    = a.device_id;
     ce.timestamp_ms = a.timestamp_ms;
     ce.source       = seahorse::corr_source::kFim;
-    ce.category     = "fim_" + fim_change_str(a.change_type);
+    ce.category     = fim_event_category(a.change_type);
     ce.severity     = a.severity;
     ce.machine_ip   = a.machine_ip;
     ce.indicator    = a.path;
@@ -90,6 +97,53 @@ inline CorrEvent corr_event_from_suspicious_process(int32_t device_id, int64_t t
     ce.indicator    = process_name;
     ce.detail       = reason;
     return ce;
+}
+
+// ---- IR incidents -----------------------------------------------------------
+
+// TrafficClassifier detection (process_report).
+inline Incident incident_from_threat(const ThreatDetection& t) {
+    Incident inc;
+    inc.device_id    = t.device_id;
+    inc.timestamp_ms = t.timestamp_ms;
+    inc.machine_ip   = t.machine_ip;
+    inc.source       = seahorse::ir_source::kTrafficClassifier;
+    inc.category     = t.category;
+    inc.severity     = t.severity;
+    inc.mitre_id     = t.mitre_id;
+    inc.description  = t.description;
+    return inc;
+}
+
+// IoC feed hit in a telemetry report (process_report).
+inline Incident incident_from_ioc(int32_t device_id, int64_t timestamp_ms,
+                                  const std::string& machine_ip, const IoCMatch& m) {
+    Incident inc;
+    inc.device_id    = device_id;
+    inc.timestamp_ms = timestamp_ms;
+    inc.machine_ip   = machine_ip;
+    inc.source       = seahorse::ir_source::kThreatIntel;
+    inc.category     = seahorse::category::kIocMatch;
+    inc.severity     = m.ioc.severity;
+    inc.mitre_id     = m.ioc.mitre_id;
+    inc.description  = m.ioc.description;
+    inc.ioc_value    = m.ioc.value;
+    return inc;
+}
+
+// FIM change (process_fim_report).
+inline Incident incident_from_fim(const FimAlert& a) {
+    Incident inc;
+    inc.device_id    = a.device_id;
+    inc.timestamp_ms = a.timestamp_ms;
+    inc.machine_ip   = a.machine_ip;
+    inc.source       = seahorse::ir_source::kFim;
+    inc.category     = fim_event_category(a.change_type);
+    inc.severity     = a.severity;
+    inc.mitre_id     = a.mitre_id;
+    inc.description  = a.description;
+    inc.file_path    = a.path;
+    return inc;
 }
 
 #endif

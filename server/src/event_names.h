@@ -3,10 +3,11 @@
 
 // =============================================================================
 // Source and category names shared by the detectors that emit events and the
-// correlation rules that match them. Producers and consumers both use these
-// constants, so a rule cannot name an event that no detector emits.
-// tests/test_correlation_rules.cpp checks every default rule stage against
-// what the real producers emit.
+// correlation rules and incident-response playbooks that match them.
+// Producers and consumers both use these constants, so a rule or playbook
+// cannot name an event that no detector emits. tests/test_correlation_rules.cpp
+// checks every default rule stage and playbook trigger against what the real
+// producers emit.
 // =============================================================================
 
 namespace seahorse {
@@ -21,7 +22,14 @@ inline constexpr const char* kSession          = "session";            // auth /
 inline constexpr const char* kProcess          = "process";            // process report
 } // namespace corr_source
 
-// Event categories.
+// Incident::source (incident_response.h)
+namespace ir_source {
+inline constexpr const char* kTrafficClassifier = "traffic_classifier";
+inline constexpr const char* kThreatIntel       = "threat_intel";
+inline constexpr const char* kFim               = "fim";
+} // namespace ir_source
+
+// Event categories, used by CorrEvent::category and Incident::category.
 namespace category {
 // ThreatDetection::category (traffic_classifier.h)
 inline constexpr const char* kDdos            = "ddos";

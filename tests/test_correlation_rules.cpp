@@ -1,12 +1,16 @@
-// Default correlation rules against the events the server really emits.
-//   * Every stage of every default rule names a source, category and minimum
-//     severity that some producer emits. The producers are the real ones
-//     (traffic classifier, network inspector, IoC feed match, FIM monitor,
-//     process report, forwarded auth logs), turned into CorrEvents by the
-//     event_routing.h functions that server.cpp calls.
+// Default correlation rules and incident-response playbooks against the
+// events the server really emits.
+//   * Every stage of every default rule, and every default playbook trigger,
+//     names a source, category and minimum severity that some producer emits.
+//     The producers are the real ones (traffic classifier, network inspector,
+//     IoC feed match, FIM monitor, process report, forwarded auth logs),
+//     turned into CorrEvents and Incidents by the event_routing.h functions
+//     that server.cpp calls.
 //   * The rules that could never fire (category names no detector emits, and
-//     no IoC / FIM / network-inspector feed) fire from that producer output.
-//   * server.cpp feeds those producers to the correlator.
+//     no IoC / FIM / network-inspector feed) fire from that producer output,
+//     and so do the brute_force_block, c2_containment and exfil_throttle
+//     playbooks.
+//   * server.cpp feeds those producers to the correlator and the IR engine.
 //   * multi_device_campaign needs four distinct high-severity events from at
 //     least two devices.
 #include "test_util.h"
@@ -19,6 +23,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -70,26 +75,36 @@ static std::vector<ThreatDetection> classify(int32_t dev, const std::string& log
     return cls.classify(dev, now_ms(), "10.0.0.5", 1000, 1000, 5.0, 20.0, log, evs);
 }
 
-static std::vector<CorrEvent> traffic_events(int32_t dev, const std::string& log,
-                                             int auth_failures, const char* category) {
-    std::vector<CorrEvent> out;
+static std::vector<ThreatDetection> threats(int32_t dev, const std::string& log,
+                                            int auth_failures, const char* category) {
+    std::vector<ThreatDetection> out;
     for (const auto& t : classify(dev, log, auth_failures))
-        if (t.category == category) out.push_back(corr_event_from_threat(t));
+        if (t.category == category) out.push_back(t);
     return out;
 }
 
-static std::vector<CorrEvent> brute_force_events(int32_t dev) {
-    return traffic_events(dev, "sshd: repeated failures", 6, cat::kBruteforce);
+static std::vector<ThreatDetection> brute_force_threats(int32_t dev) {
+    return threats(dev, "sshd: repeated failures", 6, cat::kBruteforce);
 }
-static std::vector<CorrEvent> portscan_events(int32_t dev) {
-    return traffic_events(dev, "nmap scan report for 10.0.0.7", 0, cat::kPortscan);
+static std::vector<ThreatDetection> portscan_threats(int32_t dev) {
+    return threats(dev, "nmap scan report for 10.0.0.7", 0, cat::kPortscan);
 }
-static std::vector<CorrEvent> exfil_events(int32_t dev) {
-    return traffic_events(dev, "dns tunnel session opened", 0, cat::kExfiltration);
+static std::vector<ThreatDetection> exfil_threats(int32_t dev) {
+    return threats(dev, "dns tunnel session opened", 0, cat::kExfiltration);
 }
-static std::vector<CorrEvent> c2_events(int32_t dev) {
-    return traffic_events(dev, "cobalt strike beacon loaded", 0, cat::kC2Beaconing);
+static std::vector<ThreatDetection> c2_threats(int32_t dev) {
+    return threats(dev, "cobalt strike beacon loaded", 0, cat::kC2Beaconing);
 }
+
+static std::vector<CorrEvent> corr_events(const std::vector<ThreatDetection>& ts) {
+    std::vector<CorrEvent> out;
+    for (const auto& t : ts) out.push_back(corr_event_from_threat(t));
+    return out;
+}
+static std::vector<CorrEvent> brute_force_events(int32_t dev) { return corr_events(brute_force_threats(dev)); }
+static std::vector<CorrEvent> portscan_events(int32_t dev)    { return corr_events(portscan_threats(dev)); }
+static std::vector<CorrEvent> exfil_events(int32_t dev)       { return corr_events(exfil_threats(dev)); }
+static std::vector<CorrEvent> c2_events(int32_t dev)          { return corr_events(c2_threats(dev)); }
 
 static std::vector<CorrEvent> dns_tunnel_events(int32_t dev) {
     NetworkInspector::InspectorConfig cfg;
@@ -103,30 +118,40 @@ static std::vector<CorrEvent> dns_tunnel_events(int32_t dev) {
     return out;
 }
 
-// IoC hits through a real ThreatIntelEngine loaded from a feed file.
-static std::vector<CorrEvent> ioc_events(int32_t dev) {
+// IoC hits (one high, one critical) through a real ThreatIntelEngine loaded
+// from a feed file.
+static std::vector<IoCMatch> ioc_matches() {
     const auto dir = std::filesystem::temp_directory_path() /
         ("seahorse_corr_rules_" + std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     {
         std::ofstream f(dir / "test_feed.csv");
-        f << "ip|198.51.100.23|high|Test C2 server|T1071|test\n";
+        f << "ip|198.51.100.23|high|Test C2 server|T1071|test\n"
+             "ip|198.51.100.24|critical|Test C2 server|T1071|test\n";
     }
     ThreatIntelEngine::Config cfg;
     cfg.feeds_dir = dir.string();
-    ThreatIntelEngine ti(cfg);
-    std::vector<CorrEvent> out;
-    for (const auto& m : ti.match("10.0.0.5", "", "",
-                                  "conn to 198.51.100.23:443 established"))
-        out.push_back(corr_event_from_ioc(dev, now_ms(), "10.0.0.5", m));
+    std::vector<IoCMatch> out;
+    {
+        ThreatIntelEngine ti(cfg);
+        out = ti.match("10.0.0.5", "", "",
+                       "conn to 198.51.100.23:443 then 198.51.100.24:443");
+    }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     return out;
 }
 
+static std::vector<CorrEvent> ioc_events(int32_t dev) {
+    std::vector<CorrEvent> out;
+    for (const auto& m : ioc_matches())
+        out.push_back(corr_event_from_ioc(dev, now_ms(), "10.0.0.5", m));
+    return out;
+}
+
 // A FIM report against a baseline, as process_fim_report runs it.
-static std::vector<CorrEvent> fim_events(int32_t dev) {
+static std::vector<FimAlert> fim_alerts(int32_t dev) {
     FimMonitor fm;
     FimReport base;
     base.device_id = dev;
@@ -136,10 +161,33 @@ static std::vector<CorrEvent> fim_events(int32_t dev) {
     FimReport changed = base;
     changed.entries[0].sha256 = std::string(64, 'b');
     changed.entries[0].mtime_epoch = 2;
+    return fm.process(changed, "10.0.0.5");
+}
+
+static std::vector<CorrEvent> fim_events(int32_t dev) {
     std::vector<CorrEvent> out;
-    for (const auto& a : fm.process(changed, "10.0.0.5"))
-        out.push_back(corr_event_from_fim(a));
+    for (const auto& a : fim_alerts(dev)) out.push_back(corr_event_from_fim(a));
     return out;
+}
+
+// Incidents through the default playbooks; returns the IR log lines.
+static std::vector<std::string> run_playbooks(const std::vector<Incident>& incs) {
+    std::vector<std::string> lines;
+    std::mutex mu;
+    IncidentResponseEngine ir([&](int, const std::string& m) {
+        std::lock_guard<std::mutex> lock(mu);
+        lines.push_back(m);
+    });
+    ir.start();
+    for (const auto& i : incs) ir.report_incident(i);
+    ir.stop();   // runs every queued action before it returns
+    return lines;
+}
+
+static bool has_line(const std::vector<std::string>& lines, const std::string& want) {
+    for (const auto& l : lines)
+        if (l.find(want) != std::string::npos) return true;
+    return false;
 }
 
 static CorrEvent suspicious_process_event(int32_t dev) {
@@ -243,6 +291,53 @@ int main() {
         CHECK(missing == 0);
     }
 
+    // ---- Every default playbook trigger has a producer ----------------------
+    {
+        std::vector<Incident> raised;
+        for (const auto& ts : {brute_force_threats(8), portscan_threats(8),
+                               exfil_threats(8), c2_threats(8)})
+            for (const auto& t : ts) raised.push_back(incident_from_threat(t));
+        for (const auto& m : ioc_matches())
+            raised.push_back(incident_from_ioc(9, now_ms(), "10.0.0.5", m));
+        for (const auto& a : fim_alerts(10)) raised.push_back(incident_from_fim(a));
+
+        IncidentResponseEngine ir;
+        int triggers = 0, missing = 0;
+        for (const auto& pb : ir.playbooks()) {
+            ++triggers;
+            bool ok = false;
+            for (const auto& i : raised) {
+                if (!pb.match_source.empty() && pb.match_source != i.source) continue;
+                if (!pb.match_category.empty() && pb.match_category != i.category) continue;
+                if (sev_level(i.severity) < sev_level(pb.min_severity)) continue;
+                ok = true;
+                break;
+            }
+            if (!ok) {
+                ++missing;
+                std::printf("    no producer raises playbook %s trigger %s/%s at %s or above\n",
+                            pb.name.c_str(), pb.match_source.c_str(),
+                            pb.match_category.c_str(), pb.min_severity.c_str());
+            }
+        }
+        std::printf("    %d playbook triggers checked\n", triggers);
+        CHECK(triggers > 0);
+        CHECK(missing == 0);
+    }
+
+    // ---- The category playbooks run for the classifier's detections ---------
+    {
+        std::vector<Incident> incs;
+        for (const auto& t : brute_force_threats(301)) incs.push_back(incident_from_threat(t));
+        for (const auto& t : c2_threats(302)) incs.push_back(incident_from_threat(t));
+        for (const auto& t : exfil_threats(303)) incs.push_back(incident_from_threat(t));
+        const auto lines = run_playbooks(incs);
+        CHECK(has_line(lines, "block_ip | rule=brute_force_block | dev=301 | IP blocked: 10.0.0.5"));
+        CHECK(has_line(lines, "block_ip | rule=c2_containment | dev=302 | IP blocked: 10.0.0.5"));
+        CHECK(has_line(lines, "quarantine | rule=c2_containment | dev=302 | Device quarantined: 302"));
+        CHECK(has_line(lines, "rate_limit | rule=exfil_throttle | dev=303 | Rate limit applied: 10.0.0.5"));
+    }
+
     // ---- The rules that never fired now fire from real producer output -------
     {
         // Classifier brute force on one host, then logins on another.
@@ -329,7 +424,7 @@ int main() {
         CHECK(!incs.empty() && incs[0].device_ids.size() == 2);
     }
 
-    // ---- server.cpp feeds every producer to the correlator ------------------
+    // ---- server.cpp feeds the correlator and the IR engine through them -----
     {
         const std::string server =
             read_file(std::string(SEAHORSE_SOURCE_DIR) + "/server/src/server.cpp");
@@ -339,6 +434,9 @@ int main() {
         CHECK(server.find("correlator->ingest(corr_event_from_network_finding(nf))") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_fim(a))") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_suspicious_process(") != std::string::npos);
+        CHECK(server.find("ir_engine->report_incident(incident_from_threat(t))") != std::string::npos);
+        CHECK(server.find("ir_engine->report_incident(incident_from_ioc(") != std::string::npos);
+        CHECK(server.find("ir_engine->report_incident(incident_from_fim(a))") != std::string::npos);
     }
 
     TEST_MAIN_RETURN();

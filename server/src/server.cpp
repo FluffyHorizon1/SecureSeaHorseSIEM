@@ -84,7 +84,7 @@ using SOCKET = int;
 #include "correlation_engine.h"   // Phase 15: Cross-device correlation
 #include "log_batch.h"            // MSG_LOG_BATCH (0x0C)
 #include "auth_log_ingest.h"      // Parse forwarded auth logs into alerts / correlation
-#include "event_routing.h"        // Detector output -> CorrEvent
+#include "event_routing.h"        // Detector output -> CorrEvent / IR Incident
 #include "rbac.h"                 // Phase 20/31: RBAC, JWT auth, PBKDF2, tenants
 #include "hunt_query.h"           // Phase 23/33: Hunt DSL -> parameterised SQL
 #include "ml_anomaly.h"           // Phase 24/34: isolation forest + beaconing
@@ -663,14 +663,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 }
 
                 // Phase 8: Route to incident response
-                if (ir_engine) {
-                    Incident inc;
-                    inc.device_id = t.device_id; inc.timestamp_ms = t.timestamp_ms;
-                    inc.machine_ip = t.machine_ip; inc.source = "traffic_classifier";
-                    inc.category = t.category; inc.severity = t.severity;
-                    inc.mitre_id = t.mitre_id; inc.description = t.description;
-                    ir_engine->report_incident(inc);
-                }
+                if (ir_engine) ir_engine->report_incident(incident_from_threat(t));
                 // Phase 9: Increment fleet counters
                 if (fleet_mgr) fleet_mgr->increment_threats(t.device_id);
                 // Phase 15: Feed to correlation engine
@@ -734,15 +727,9 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 }
 
                 // Phase 8: Route IoC to incident response
-                if (ir_engine) {
-                    Incident inc;
-                    inc.device_id = current.device_id; inc.timestamp_ms = current.timestamp_ms;
-                    inc.machine_ip = current.machine_ip; inc.source = "threat_intel";
-                    inc.category = "ioc_match"; inc.severity = m.ioc.severity;
-                    inc.mitre_id = m.ioc.mitre_id; inc.description = m.ioc.description;
-                    inc.ioc_value = m.ioc.value;
-                    ir_engine->report_incident(inc);
-                }
+                if (ir_engine)
+                    ir_engine->report_incident(incident_from_ioc(current.device_id,
+                        current.timestamp_ms, current.machine_ip, m));
                 // Phase 15: Feed to correlation engine
                 if (correlator)
                     correlator->ingest(corr_event_from_ioc(current.device_id,
@@ -900,15 +887,7 @@ void process_fim_report(const char* payload_data, uint32_t payload_len,
         }
 
         // Phase 8: Route FIM to incident response
-        if (ir_engine) {
-            Incident inc;
-            inc.device_id = a.device_id; inc.timestamp_ms = a.timestamp_ms;
-            inc.machine_ip = a.machine_ip; inc.source = "fim";
-            inc.category = "fim_" + fim_change_str(a.change_type);
-            inc.severity = a.severity; inc.mitre_id = a.mitre_id;
-            inc.description = a.description; inc.file_path = a.path;
-            ir_engine->report_incident(inc);
-        }
+        if (ir_engine) ir_engine->report_incident(incident_from_fim(a));
         // Phase 15: Feed to correlation engine
         if (correlator) correlator->ingest(corr_event_from_fim(a));
         // Phase 9: Increment fleet counters
