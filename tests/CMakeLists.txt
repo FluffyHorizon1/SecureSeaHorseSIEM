@@ -40,6 +40,7 @@ set(SEAHORSE_TESTS
     test_syslog_listener
     test_traffic_classifier
     test_baseline
+    test_ml_features
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -126,6 +127,12 @@ endif()
 
 if(TARGET test_socket_io AND WIN32)
     target_link_libraries(test_socket_io PRIVATE ws2_32)
+endif()
+
+# test_ml_features reads server.cpp to check what process_report feeds the forest.
+if(TARGET test_ml_features)
+    target_compile_definitions(test_ml_features PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).

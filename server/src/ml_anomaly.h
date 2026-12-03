@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -58,8 +59,8 @@
 struct AnomalyFeatures {
     double cpu_pct        = 0.0;   // 0..100
     double ram_pct        = 0.0;   // 0..100
-    double net_in_rate    = 0.0;   // bytes / interval
-    double net_out_rate   = 0.0;   // bytes / interval
+    double net_in_rate    = 0.0;   // bytes / second over the report interval
+    double net_out_rate   = 0.0;   // bytes / second over the report interval
     double event_rate     = 0.0;   // security_events / interval
     double auth_fail_rate = 0.0;   // auth_failures / interval
     double interval_ms    = 0.0;   // time since previous report
@@ -72,6 +73,15 @@ struct AnomalyFeatures {
                 event_rate, auth_fail_rate, interval_ms};
     }
 };
+
+// Bytes per second between two readings of a cumulative byte counter taken
+// interval_ms apart: what net_in_rate and net_out_rate hold. A counter that
+// went backwards (host rebooted, interface reset) or a non-positive interval
+// gives 0, since no rate can be measured across it.
+inline double counter_rate_per_s(uint64_t prev, uint64_t cur, double interval_ms) {
+    if (interval_ms <= 0.0 || cur < prev) return 0.0;
+    return static_cast<double>(cur - prev) * 1000.0 / interval_ms;
+}
 
 // =============================================================================
 // ANOMALY FINDING -- Output from the detector
@@ -485,8 +495,8 @@ public:
 
                 std::ostringstream ev;
                 ev << "cpu=" << feat.cpu_pct << "% ram=" << feat.ram_pct << "% "
-                   << "net_in=" << feat.net_in_rate << "B "
-                   << "net_out=" << feat.net_out_rate << "B "
+                   << "net_in=" << feat.net_in_rate << "B/s "
+                   << "net_out=" << feat.net_out_rate << "B/s "
                    << "events=" << feat.event_rate << " "
                    << "auth_fail=" << feat.auth_fail_rate;
                 f.evidence = ev.str();
@@ -565,6 +575,7 @@ private:
     // beaconing gets its own dedicated detector.
     static void assign_iforest_mitre(AnomalyFinding& f, const AnomalyFeatures& feat) {
         // Priority order: exfil signal > resource hijack > auth misuse > generic
+        // Outbound above 1 MB/s and more than twice the inbound rate.
         if (feat.net_out_rate > feat.net_in_rate * 2.0 && feat.net_out_rate > 1e6) {
             f.mitre_id = "T1041";
             f.mitre_tactic = "Exfiltration";
