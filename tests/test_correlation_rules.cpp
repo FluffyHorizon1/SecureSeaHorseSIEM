@@ -13,6 +13,9 @@
 //   * server.cpp feeds those producers to the correlator and the IR engine.
 //   * multi_device_campaign needs four distinct high-severity events from at
 //     least two devices.
+//   * A correlation incident on one device reaches incident response with
+//     that device's address; one that spans devices has no address, and
+//     block_ip refuses it instead of blocking "".
 #include "test_util.h"
 #include "event_routing.h"
 #include "log_batch.h"
@@ -424,6 +427,64 @@ int main() {
         CHECK(!incs.empty() && incs[0].device_ids.size() == 2);
     }
 
+    // ---- Correlation incidents reach incident response with an address -----
+    {
+        std::vector<CorrelatedIncident> raised;
+        std::mutex mu;
+        auto keep = [&](const CorrelatedIncident& inc) {
+            std::lock_guard<std::mutex> lock(mu);
+            raised.push_back(inc);
+        };
+        {
+            CorrelationEngine corr(keep);   // fim_and_c2 on one device
+            ingest_all(corr, fim_events(401));
+            ingest_all(corr, c2_events(401));
+        }
+        {
+            // Newest contributing event that has an address wins.
+            CorrelationEngine corr(keep);
+            auto fim = fim_events(402);
+            for (auto& e : fim) e.machine_ip = "198.51.100.40";
+            auto c2 = c2_events(402);
+            for (auto& e : c2) e.machine_ip.clear();
+            ingest_all(corr, fim);
+            ingest_all(corr, c2);
+        }
+        {
+            CorrelationEngine corr(keep);   // campaign over two devices
+            corr.ingest(suspicious_process_event(403));
+            corr.ingest(suspicious_process_event(404));
+            corr.ingest(suspicious_process_event(403));
+            corr.ingest(suspicious_process_event(404));
+        }
+        CHECK(raised.size() == 3);
+        if (raised.size() == 3) {
+            const CorrelatedIncident& one = raised[0];
+            CHECK(one.rule_name == "fim_and_c2");
+            CHECK(one.machine_ip == "10.0.0.5");
+            const Incident ir_inc = incident_from_correlation(one);
+            CHECK(ir_inc.source == "correlation");
+            CHECK(ir_inc.category == "fim_and_c2");
+            CHECK(ir_inc.severity == "critical");
+            CHECK(ir_inc.device_id == 401);
+            CHECK(ir_inc.machine_ip == "10.0.0.5");
+            const auto lines = run_playbooks({ir_inc});
+            CHECK(has_line(lines, "block_ip | rule=critical_response | dev=401 | IP blocked: 10.0.0.5"));
+
+            CHECK(raised[1].rule_name == "fim_and_c2");
+            CHECK(raised[1].machine_ip == "198.51.100.40");
+
+            const CorrelatedIncident& many = raised[2];
+            CHECK(many.rule_name == "multi_device_campaign");
+            CHECK(many.device_ids.size() == 2);
+            CHECK(many.machine_ip.empty());
+            const auto lines2 = run_playbooks({incident_from_correlation(many)});
+            CHECK(has_line(lines2, "block_ip | rule=critical_response | dev=403 | "
+                                   "Refused: no IP address for this incident"));
+            CHECK(!has_line(lines2, "IP blocked"));
+        }
+    }
+
     // ---- server.cpp feeds the correlator and the IR engine through them -----
     {
         const std::string server =
@@ -437,6 +498,7 @@ int main() {
         CHECK(server.find("ir_engine->report_incident(incident_from_threat(t))") != std::string::npos);
         CHECK(server.find("ir_engine->report_incident(incident_from_ioc(") != std::string::npos);
         CHECK(server.find("ir_engine->report_incident(incident_from_fim(a))") != std::string::npos);
+        CHECK(server.find("ir_engine->report_incident(incident_from_correlation(inc))") != std::string::npos);
     }
 
     TEST_MAIN_RETURN();

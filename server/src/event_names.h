@@ -27,6 +27,7 @@ namespace ir_source {
 inline constexpr const char* kTrafficClassifier = "traffic_classifier";
 inline constexpr const char* kThreatIntel       = "threat_intel";
 inline constexpr const char* kFim               = "fim";
+inline constexpr const char* kCorrelation       = "correlation";
 } // namespace ir_source
 
 // Event categories, used by CorrEvent::category and Incident::category.

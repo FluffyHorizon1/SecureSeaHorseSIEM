@@ -1916,17 +1916,7 @@ int main(int argc, char* argv[]) {
                             + " | " + inc.description);
                     }
                     // Feed correlated incidents to IR engine
-                    if (ir_engine) {
-                        Incident ir_inc;
-                        ir_inc.device_id = inc.device_ids.empty() ? 0 : inc.device_ids[0];
-                        ir_inc.timestamp_ms = inc.first_seen_ms;
-                        ir_inc.source = "correlation";
-                        ir_inc.category = inc.rule_name;
-                        ir_inc.severity = inc.severity;
-                        ir_inc.mitre_id = inc.mitre_technique;
-                        ir_inc.description = inc.description;
-                        ir_engine->report_incident(ir_inc);
-                    }
+                    if (ir_engine) ir_engine->report_incident(incident_from_correlation(inc));
                 });
             logger->log(AsyncLogger::INFO,
                 "Correlation Engine: ENABLED | " + std::to_string(correlator->rule_count()) + " rules loaded");

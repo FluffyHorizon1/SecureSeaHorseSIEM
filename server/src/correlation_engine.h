@@ -45,6 +45,7 @@ struct CorrelatedIncident {
     std::string mitre_tactic;        // Kill-chain phase
     std::string mitre_technique;
     std::vector<int32_t> device_ids; // All devices involved
+    std::string machine_ip;          // That device's address when only one is involved
     std::vector<std::string> events; // Summary of contributing events
     double      confidence    = 0.0;
     bool        is_active     = true;
@@ -302,6 +303,18 @@ private:
                 + " from device " + std::to_string(ev->device_id));
         }
         inc.device_ids.assign(devices.begin(), devices.end());
+
+        // One device: carry its address, from the newest contributing event
+        // that has one, so incident response has a target. Several devices
+        // have no single address and leave it empty.
+        if (devices.size() == 1) {
+            for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
+                if (!(*it)->machine_ip.empty()) {
+                    inc.machine_ip = (*it)->machine_ip;
+                    break;
+                }
+            }
+        }
 
         // Build description
         std::ostringstream desc;

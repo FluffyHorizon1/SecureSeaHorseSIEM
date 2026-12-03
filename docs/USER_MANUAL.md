@@ -675,7 +675,7 @@ Seven built-in playbooks map detection events to automated response actions:
 | `fim_critical_quarantine` | FIM (critical) | Log + Quarantine |
 | `general_log` | Any medium+ | Log |
 
-Brute force, C2 beacon and data exfiltration are the traffic classifier's `bruteforce`, `c2_beaconing` and `exfiltration` detections. Playbooks match the source and category names in `server/src/event_names.h`. Block IP and rate limit act only on one IPv4 or IPv6 host address that is not loopback or unspecified (the IoC value when the incident has one, otherwise the device's address), and quarantine only on a device id. When an incident has none, for example a domain or hash IoC, that action is refused; the refusal is logged and recorded in `/api/ir/actions` with `success: false`.
+Brute force, C2 beacon and data exfiltration are the traffic classifier's `bruteforce`, `c2_beaconing` and `exfiltration` detections. Playbooks match the source and category names in `server/src/event_names.h`. Block IP and rate limit act only on one IPv4 or IPv6 host address that is not loopback or unspecified (the IoC value when the incident has one, otherwise the device's address; a correlation incident carries the address of its device when only one device is involved), and quarantine only on a device id. When an incident has none, for example a domain or hash IoC or a correlation incident that spans several devices, that action is refused; the refusal is logged and recorded in `/api/ir/actions` with `success: false`.
 
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 

@@ -146,4 +146,19 @@ inline Incident incident_from_fim(const FimAlert& a) {
     return inc;
 }
 
+// Correlated incident (the CorrelationEngine callback in server.cpp main()).
+// machine_ip is set only when one device is involved.
+inline Incident incident_from_correlation(const CorrelatedIncident& c) {
+    Incident inc;
+    inc.device_id    = c.device_ids.empty() ? 0 : c.device_ids[0];
+    inc.timestamp_ms = c.first_seen_ms;
+    inc.machine_ip   = c.machine_ip;
+    inc.source       = seahorse::ir_source::kCorrelation;
+    inc.category     = c.rule_name;
+    inc.severity     = c.severity;
+    inc.mitre_id     = c.mitre_technique;
+    inc.description  = c.description;
+    return inc;
+}
+
 #endif
