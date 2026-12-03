@@ -434,6 +434,14 @@ void process_report(RawTelemetry& current, AgentSession& session) {
     current.net_bytes_in    = ntohll_custom(current.net_bytes_in);
     current.net_bytes_out   = ntohll_custom(current.net_bytes_out);
 
+    // The three text fields need not be NUL-terminated on the wire. Read them
+    // once, bounded and with control bytes replaced (server_protocol.h); the
+    // raw arrays are not used below.
+    const TelemetryText text = telemetry_text(current);
+    const std::string& machine_name = text.machine_name;
+    const std::string& machine_ip   = text.machine_ip;
+    const std::string& os_user      = text.os_user;
+
     // Certificate identity wins over the payload. A rejected claim is not
     // registered and is not rewritten onto the cert's device_id.
     if (!gate_claimed_device(session, current.device_id, "TELEMETRY")) return;
@@ -476,7 +484,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             for (const auto& ev : sec_events) {
                 pg_store->insert_security_event(
                     current.device_id, current.timestamp_ms,
-                    current.machine_ip,
+                    machine_ip.c_str(),
                     ev.rule_name, ev.severity,
                     ev.category, ev.matched_text);
             }
@@ -484,7 +492,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
 
         // Phase 2: Alert evaluation
         if (alert_engine && !sec_events.empty()) {
-            alert_engine->ingest(current.device_id, current.machine_ip, sec_events);
+            alert_engine->ingest(current.device_id, machine_ip, sec_events);
         }
 
         // Sigma subset (off unless sigma_enabled=true). Keyword-style rules
@@ -493,12 +501,12 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         // at load; evaluate errors are swallowed inside the pipeline.
         if (sigma_pipeline && sigma_pipeline->enabled()) {
             auto sigma_hits = sigma_pipeline->evaluate_and_alert(
-                raw_log, current.device_id, current.machine_ip, alert_engine.get());
+                raw_log, current.device_id, machine_ip, alert_engine.get());
             if (pg_store) {
                 for (const auto& h : sigma_hits) {
                     pg_store->insert_security_event(
                         current.device_id, current.timestamp_ms,
-                        current.machine_ip,
+                        machine_ip.c_str(),
                         h.rule_id, h.level, "sigma", h.title);
                 }
             }
@@ -509,11 +517,11 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             state->last_report = current;
             state->has_history = true;
             logger->log(AsyncLogger::INFO, "Device " + std::to_string(current.device_id) + " baseline established."
-                + " reported_ip=" + current.machine_ip + " peer_ip=" + session.peer_ip);
+                + " reported_ip=" + machine_ip + " peer_ip=" + session.peer_ip);
             if (pg_store) {
                 pg_store->insert_telemetry(
                     current.device_id, current.timestamp_ms,
-                    current.machine_name, current.machine_ip, current.os_user,
+                    machine_name.c_str(), machine_ip.c_str(), os_user.c_str(),
                     0.0, current.ram_total_bytes, current.ram_avail_bytes,
                     current.disk_total_bytes, current.disk_free_bytes,
                     current.net_bytes_in, current.net_bytes_out,
@@ -521,13 +529,13 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             }
             if (fleet_mgr) {
                 fleet_mgr->update_telemetry(current.device_id,
-                    current.machine_name, current.machine_ip,
+                    machine_name, machine_ip,
                     "", current.timestamp_ms, session.peer_ip);
             }
             // Phase 4: Feed first sample to classifier (for baseline warmup)
             if (classifier) {
                 classifier->classify(
-                    current.device_id, current.timestamp_ms, current.machine_ip,
+                    current.device_id, current.timestamp_ms, machine_ip,
                     current.net_bytes_in, current.net_bytes_out,
                     0.0, 0.0, raw_log, sec_events);
             }
@@ -559,7 +567,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             feat.interval_ms    = static_cast<double>(current.timestamp_ms - last.timestamp_ms);
 
             auto ml_findings = ml->observe(current.device_id, current.timestamp_ms,
-                                           current.machine_ip, feat);
+                                           machine_ip, feat);
             for (const auto& f : ml_findings) {
                 g_total_threats++;
                 if (pg_store) {
@@ -592,7 +600,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         if (pg_store) {
             pg_store->insert_telemetry(
                 current.device_id, current.timestamp_ms,
-                current.machine_name, current.machine_ip, current.os_user,
+                machine_name.c_str(), machine_ip.c_str(), os_user.c_str(),
                 static_cast<double>(cpu_usage),
                 current.ram_total_bytes, current.ram_avail_bytes,
                 current.disk_total_bytes, current.disk_free_bytes,
@@ -615,7 +623,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             std::vector<ThreatDetection> threats = classifier->classify(
                 current.device_id,
                 current.timestamp_ms,
-                current.machine_ip,
+                machine_ip,
                 current.net_bytes_in,
                 current.net_bytes_out,
                 static_cast<double>(cpu_usage),
@@ -689,9 +697,9 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         // =================================================================
         if (threat_intel) {
             std::vector<IoCMatch> ioc_matches = threat_intel->match(
-                current.machine_ip,
-                current.machine_name,
-                current.os_user,
+                machine_ip,
+                machine_name,
+                os_user,
                 raw_log);
 
             for (const auto& m : ioc_matches) {
@@ -701,7 +709,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 if (pg_store) {
                     pg_store->insert_ioc_match(
                         current.device_id, current.timestamp_ms,
-                        current.machine_ip,
+                        machine_ip.c_str(),
                         ioc_type_str(m.ioc.type),
                         m.ioc.value,
                         m.ioc.severity,
@@ -712,7 +720,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                         m.ioc.tags);
                     // Phase 30: mirror into the labeled alert-history substrate.
                     pg_store->insert_alert(
-                        current.device_id, current.timestamp_ms, current.machine_ip,
+                        current.device_id, current.timestamp_ms, machine_ip.c_str(),
                         "threat_intel", "ioc_match", m.ioc.severity,
                         m.ioc.mitre_id, m.ioc.description);
                 }
@@ -721,7 +729,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 std::stringstream iss;
                 iss << "\033[1;31m[IoC HIT]\033[0m "
                     << "device=" << current.device_id
-                    << " ip=" << current.machine_ip
+                    << " ip=" << machine_ip
                     << " | " << ioc_type_str(m.ioc.type) << "=" << m.ioc.value
                     << " | " << m.ioc.severity
                     << " | feed=" << m.ioc.feed_source
@@ -743,7 +751,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 if (ir_engine) {
                     Incident inc;
                     inc.device_id = current.device_id; inc.timestamp_ms = current.timestamp_ms;
-                    inc.machine_ip = current.machine_ip; inc.source = "threat_intel";
+                    inc.machine_ip = machine_ip; inc.source = "threat_intel";
                     inc.category = "ioc_match"; inc.severity = m.ioc.severity;
                     inc.mitre_id = m.ioc.mitre_id; inc.description = m.ioc.description;
                     inc.ioc_value = m.ioc.value;
@@ -758,7 +766,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         // =================================================================
         if (fleet_mgr) {
             fleet_mgr->update_telemetry(current.device_id,
-                current.machine_name, current.machine_ip,
+                machine_name, machine_ip,
                 "", current.timestamp_ms, session.peer_ip);
         }
 
@@ -766,9 +774,9 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         // PHASE 10 [NETWORK INSPECTOR]: Deep inspection of log content
         // =================================================================
         if (net_inspector && !raw_log.empty()) {
-            auto net_findings = net_inspector->inspect(raw_log, current.device_id, current.machine_ip);
+            auto net_findings = net_inspector->inspect(raw_log, current.device_id, machine_ip);
             // Also check connection patterns
-            auto conn_findings = net_inspector->check_connections(current.device_id, current.machine_ip);
+            auto conn_findings = net_inspector->check_connections(current.device_id, machine_ip);
             net_findings.insert(net_findings.end(), conn_findings.begin(), conn_findings.end());
 
             for (const auto& nf : net_findings) {
@@ -826,7 +834,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                     Incident inc;
                     inc.device_id = current.device_id;
                     inc.timestamp_ms = current.timestamp_ms;
-                    inc.machine_ip = current.machine_ip;
+                    inc.machine_ip = machine_ip;
                     inc.source = "alert_engine";
                     inc.category = ev.rule_name;
                     inc.severity = ev.severity;
@@ -841,7 +849,7 @@ void process_report(RawTelemetry& current, AgentSession& session) {
         ss << "Dev: " << current.device_id << " | CPU: " << std::fixed << std::setprecision(1) << cpu_usage
            << "% | Events: " << sec_events.size()
            << " | Fails: " << new_fails
-           << " | reported_ip=" << current.machine_ip
+           << " | reported_ip=" << machine_ip
            << " | peer_ip=" << session.peer_ip;
         logger->log(AsyncLogger::INFO, ss.str());
     }

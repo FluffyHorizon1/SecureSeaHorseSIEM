@@ -103,6 +103,38 @@ inline void safe_strncpy(char* dest, const char* src, size_t dest_size) {
     for (; i < dest_size; ++i) dest[i] = '\0';
 }
 
+// =============================================================================
+// TELEMETRY TEXT FIELDS
+// =============================================================================
+// machine_name, machine_ip and os_user arrive as fixed char arrays. The agent
+// NUL-terminates them, but nothing on the wire makes a sender do so, so the
+// server never reads them as C strings. Each is copied once, bounded by its
+// array, and control bytes (below 0x20, and DEL) become '?' as in the
+// certificate CN, so a CR or LF cannot start a line of its own in server.log
+// or alerts.log. process_report uses only these copies.
+inline std::string telemetry_text_field(const char* field, size_t field_size) {
+    std::string s(field, strnlen(field, field_size));
+    for (char& c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) c = '?';
+    }
+    return s;
+}
+
+struct TelemetryText {
+    std::string machine_name;
+    std::string machine_ip;
+    std::string os_user;
+};
+
+inline TelemetryText telemetry_text(const RawTelemetry& r) {
+    TelemetryText t;
+    t.machine_name = telemetry_text_field(r.machine_name, sizeof(r.machine_name));
+    t.machine_ip   = telemetry_text_field(r.machine_ip, sizeof(r.machine_ip));
+    t.os_user      = telemetry_text_field(r.os_user, sizeof(r.os_user));
+    return t;
+}
+
 inline uint64_t swap_uint64(uint64_t val) {
     val = ((val << 8) & 0xFF00FF00FF00FF00ULL) | ((val >> 8) & 0x00FF00FF00FF00FFULL);
     val = ((val << 16) & 0xFFFF0000FFFF0000ULL) | ((val >> 16) & 0x0000FFFF0000FFFFULL);

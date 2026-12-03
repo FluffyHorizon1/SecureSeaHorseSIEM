@@ -17,6 +17,7 @@ set(SEAHORSE_TESTS
     test_wire_parse
     test_deserializers
     test_config
+    test_telemetry_text
     test_json_escape
     test_query_json
     test_hunt
@@ -84,6 +85,12 @@ if(TARGET test_syslog_listener)
     if(WIN32)
         target_link_libraries(test_syslog_listener PRIVATE ws2_32)
     endif()
+endif()
+
+# test_telemetry_text reads server.cpp.
+if(TARGET test_telemetry_text)
+    target_compile_definitions(test_telemetry_text PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.
