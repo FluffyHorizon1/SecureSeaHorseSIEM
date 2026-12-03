@@ -414,7 +414,7 @@ contain a `#`.
 
 #### RBAC login throttle (`POST /api/auth/login`)
 
-Failed logins are counted per username and per client IP. Reaching the limit inside the window locks that key (HTTP `429` with `Retry-After`); the check runs before password hashing. The client IP is the direct peer unless `rest_trusted_proxies` is set (see below). Behind an unlisted reverse proxy all clients share the proxy's IP, so keep the per-IP limit well above the per-user limit.
+Failed logins are counted per username and per client IP. Reaching the limit inside the window locks that key (HTTP `429` with `Retry-After`); the check runs before password hashing. An attempt counts against both limits from the moment it is let through, so simultaneous requests cannot exceed them; while attempts in progress use up a limit, further requests get `429` with `Retry-After: 1`. The client IP is the direct peer unless `rest_trusted_proxies` is set (see below). Behind an unlisted reverse proxy all clients share the proxy's IP, so keep the per-IP limit well above the per-user limit.
 
 | Key | Default | Description |
 |---|---|---|

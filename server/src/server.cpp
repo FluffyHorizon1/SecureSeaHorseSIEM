@@ -2346,8 +2346,11 @@ int main(int argc, char* argv[]) {
 
             // --- Phase 20/31: authentication endpoints ---
             // Brute-force protection: failed logins are throttled per normalised
-            // username AND per peer IP. The lock is checked BEFORE the PBKDF2
-            // hash so a locked client cannot burn server CPU. 429 + Retry-After.
+            // username AND per peer IP. gated_attempt() reserves the attempt
+            // under both throttles BEFORE the PBKDF2 hash, in the same step as
+            // the lock check, so neither a locked client nor a burst of
+            // simultaneous requests gets more hashes than the limits. 429 +
+            // Retry-After.
             // Behind an unlisted reverse proxy the peer IP is the proxy's, hence
             // the higher per-IP threshold. Set rest_trusted_proxies to honour XFF.
             FailureThrottle::Config tu;
@@ -2374,21 +2377,16 @@ int main(int argc, char* argv[]) {
                 const std::string ukey = FailureThrottle::normalize_key(u);
                 const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-                const int64_t wait_ms = (std::max)(login_ip_throttle->retry_after_ms(ip, now_ms),
-                                                   login_user_throttle->retry_after_ms(ukey, now_ms));
-                if (wait_ms > 0) {
+                RbacManager::LoginResult res;
+                const GatedAttempt g = gated_attempt(*login_ip_throttle, ip, *login_user_throttle, ukey,
+                    now_ms, [&] { res = rbac->login(u, p, ip); return res.success; });
+                if (!g.admitted) {
                     HttpResponse r = HttpResponse::error(429, "too many failed logins; try again later");
-                    r.headers["Retry-After"] = std::to_string((wait_ms + 999) / 1000);
+                    r.headers["Retry-After"] = std::to_string((g.retry_after_ms + 999) / 1000);
                     return r;
                 }
-
-                auto res = rbac->login(u, p, ip);
-                if (!res.success) {
-                    login_ip_throttle->record_failure(ip, now_ms);
-                    login_user_throttle->record_failure(ukey, now_ms);
+                if (!res.success)
                     return HttpResponse::error(401, "invalid credentials");
-                }
-                login_user_throttle->record_success(ukey);
                 return HttpResponse::json(
                     std::string("{\"token\":\"") + HttpResponse::json_escape(res.jwt)
                     + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(res.role))
