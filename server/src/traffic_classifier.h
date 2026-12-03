@@ -292,7 +292,9 @@ private:
                      double cpu_pct)
     {
         // --- Statistical: inbound volume spike ---
-        if (bl.net_bytes_in_rate.is_ready()) {
+        // Not for a report whose byte delta was not comparable (counter
+        // restart, reporting gap): it was not fed to the baseline.
+        if (bl.net_comparable && bl.net_bytes_in_rate.is_ready()) {
             double z = bl.net_bytes_in_rate.z_score();
             double abs_val = bl.net_bytes_in_rate.last_value;
 
@@ -466,7 +468,8 @@ private:
                              const DeviceBaseline& bl, const std::string& log)
     {
         // --- Statistical: outbound volume spike ---
-        if (bl.net_bytes_out_rate.is_ready()) {
+        // Skipped like the inbound check when the delta was not comparable.
+        if (bl.net_comparable && bl.net_bytes_out_rate.is_ready()) {
             double z = bl.net_bytes_out_rate.z_score();
             double abs_val = bl.net_bytes_out_rate.last_value;
 
@@ -487,7 +490,7 @@ private:
         }
 
         // --- Statistical: in/out ratio anomaly (sudden reversal) ---
-        if (bl.net_in_out_ratio.is_ready()) {
+        if (bl.net_comparable && bl.net_in_out_ratio.is_ready()) {
             // Normally servers have higher inbound. If outbound suddenly
             // exceeds inbound drastically, that's suspicious.
             double z = bl.net_in_out_ratio.z_score();
