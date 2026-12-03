@@ -375,7 +375,7 @@ contain a `#`.
 |---|---|---|
 | `rest_enabled` | `true` | Enable REST API server |
 | `rest_port` | `8080` | REST API port |
-| `rest_bind` | `127.0.0.1` | REST API bind address (loopback default; requires strong token if non-loopback) |
+| `rest_bind` | `127.0.0.1` | REST API bind address (loopback default; requires strong token if non-loopback). An IPv4 address, or `localhost` (bound as `127.0.0.1`); any other value (a host name, `::1`, `127.1`) keeps the API down |
 | `rest_api_token` | _(empty)_ | Bearer token for API auth when RBAC is off. The API **refuses to start** with no token and no RBAC (any bind); values containing `changeme` are rejected. **Ignored when `rbac_enabled = true`** (it would bypass tenant scoping). Fresh installs must set a token or enable RBAC before the dashboard starts |
 | `rest_allow_noauth` | `false` | Dev only: allow an unauthenticated API when bound to loopback with no token and RBAC off |
 | `rest_cors_origin` | _(empty)_ | Allowed CORS origin (empty = same-origin only; never use `*` with tokens) |
