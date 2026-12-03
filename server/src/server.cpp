@@ -2368,6 +2368,10 @@ int main(int argc, char* argv[]) {
                 std::string p = json_field(req.body, "password");
                 if (u.empty() || p.empty())
                     return HttpResponse::error(400, "username+password required");
+                // No control bytes (a newline would split the audit record) and
+                // no more than kRbacFieldMax bytes, before any throttle or hash.
+                if (!rbac_username_acceptable(u))
+                    return HttpResponse::error(400, "invalid username");
 
                 // client_ip honours X-Forwarded-For only when the direct peer is
                 // in rest_trusted_proxies; otherwise it is the socket peer.

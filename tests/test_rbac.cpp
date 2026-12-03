@@ -44,6 +44,20 @@ static std::vector<std::string> strays(const std::string& dir) {
     return out;
 }
 
+static std::vector<std::string> read_lines(const std::string& path) {
+    std::vector<std::string> out;
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) out.push_back(line);
+    return out;
+}
+
+static size_t count_char(const std::string& s, char c) {
+    size_t n = 0;
+    for (char x : s) if (x == c) ++n;
+    return n;
+}
+
 int main() {
     std::printf("test_rbac\n");
 
@@ -115,8 +129,48 @@ int main() {
         CHECK(strays(dir).empty());
     }
 
+    // ---- audit.log: one event, one record -----------------------------------
+    // The username of a failed login reached audit.log as received. It comes
+    // from the unauthenticated POST /api/auth/login body, where json_field()
+    // turns \n into a newline, so one request could append a well-formed
+    // "login ok" record of its choosing, and a '|' shifted the columns.
+    {
+        const std::string dir = fresh_dir("rbac_test_audit");
+        const auto rc = cfg_in(dir);
+        RbacManager rbac(rc);
+        const std::string forged =
+            "1796300000000|admin@example.test|default|login|ok|203.0.113.77|token issued";
+        CHECK(!rbac.login("nobody\n" + forged + "\n1796300000001|x\r", "p", "198.51.100.9").success);
+        rbac.audit("login", "a|b|c", "default", "198.51.100.9", false, "detail|with\nnewline");
+        rbac.audit("login", std::string(64 * 1024, 'A'), "", "198.51.100.9", false, "long name");
+        const auto lines = read_lines(rc.audit_log);
+        std::printf("    audit.log after three events: %zu line(s)\n", lines.size());
+        for (const auto& l : lines) std::printf("      | %.90s\n", l.c_str());
+        CHECK(lines.size() == 3u);
+        for (const auto& l : lines) {
+            CHECK(l.rfind("1796300000000|", 0) != 0);  // no record of the sender's making
+            CHECK(count_char(l, '|') == 6u);          // seven fields, as written
+            CHECK(l.size() < 2048u);                  // every field is capped
+        }
+    }
+    // ---- the field filter, and what the login endpoint accepts ----------------
+    CHECK(rbac_audit_field("a|b\nc\rd\te") == "a?b?c?d?e");
+    CHECK(rbac_audit_field(std::string("nul\0x", 5)) == "nul?x");
+    CHECK(rbac_audit_field(std::string(300, 'x')).size() == kRbacFieldMax);
+    CHECK(rbac_audit_field("caf\xc3\xa9@example.test") == "caf\xc3\xa9@example.test");  // UTF-8 kept
+    CHECK(rbac_username_acceptable("admin@example.test"));
+    CHECK(rbac_username_acceptable(std::string(kRbacFieldMax, 'a')));
+    CHECK(!rbac_username_acceptable(std::string(kRbacFieldMax + 1, 'a')));
+    CHECK(!rbac_username_acceptable(""));
+    CHECK(!rbac_username_acceptable("nobody\nadmin"));
+    CHECK(!rbac_username_acceptable("nobody\radmin"));
+    CHECK(!rbac_username_acceptable("tab\there"));
+    CHECK(!rbac_username_acceptable(std::string("nul\0byte", 8)));
+    CHECK(!rbac_username_acceptable("del\x7f"));
+
     std::error_code ec;
-    for (const char* d : {"rbac_test_store", "rbac_test_unwritable", "rbac_test_rename"})
+    for (const char* d : {"rbac_test_store", "rbac_test_unwritable", "rbac_test_rename",
+                          "rbac_test_audit"})
         fs::remove_all(d, ec);
     TEST_MAIN_RETURN();
 }

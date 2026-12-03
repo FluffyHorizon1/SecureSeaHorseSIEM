@@ -114,6 +114,34 @@ struct AuditEntry {
     bool        success = false;
 };
 
+// Longest audit.log field, and the longest username POST /api/auth/login
+// passes on (an e-mail address is at most 254 bytes).
+constexpr size_t kRbacFieldMax = 256;
+
+// One audit.log field. A record is one line of '|'-separated fields, and the
+// username comes from an unauthenticated request, so the separator and every
+// control byte (CR and LF included) become '?', and the value is cut at
+// kRbacFieldMax bytes: one event always writes exactly one record.
+inline std::string rbac_audit_field(const std::string& s) {
+    std::string out = s.substr(0, kRbacFieldMax);
+    for (char& c : out) {
+        const unsigned char b = static_cast<unsigned char>(c);
+        if (b < 0x20 || b == 0x7F || c == '|') c = '?';
+    }
+    return out;
+}
+
+// Usernames the login endpoint hands to RbacManager::login(): 1 to
+// kRbacFieldMax bytes, no control bytes. Anything else is answered 400.
+inline bool rbac_username_acceptable(const std::string& u) {
+    if (u.empty() || u.size() > kRbacFieldMax) return false;
+    for (char c : u) {
+        const unsigned char b = static_cast<unsigned char>(c);
+        if (b < 0x20 || b == 0x7F) return false;
+    }
+    return true;
+}
+
 // =============================================================================
 // JWT UTILITIES (HS256 only, hand-rolled so we don't pull in an external lib)
 // =============================================================================
@@ -518,11 +546,12 @@ private:
                       const std::string& tenant, const std::string& ip,
                       bool success, const std::string& detail)
     {
+        // Filtered before use, in the ring as in the file (rbac_audit_field).
         AuditEntry e;
         e.timestamp_ms = now_ms();
-        e.username = user; e.tenant_id = tenant;
-        e.action = action; e.source_ip = ip;
-        e.success = success; e.detail = detail;
+        e.username = rbac_audit_field(user); e.tenant_id = rbac_audit_field(tenant);
+        e.action = rbac_audit_field(action); e.source_ip = rbac_audit_field(ip);
+        e.success = success; e.detail = rbac_audit_field(detail);
 
         std::lock_guard<std::mutex> lock(mutex_);
         audit_ring_.push_back(e);
@@ -531,9 +560,9 @@ private:
         // Append to file
         std::ofstream f(config_.audit_log, std::ios::app);
         if (f.is_open()) {
-            f << e.timestamp_ms << "|" << user << "|" << tenant
-              << "|" << action << "|" << (success ? "ok" : "fail")
-              << "|" << ip << "|" << detail << "\n";
+            f << e.timestamp_ms << "|" << e.username << "|" << e.tenant_id
+              << "|" << e.action << "|" << (success ? "ok" : "fail")
+              << "|" << e.source_ip << "|" << e.detail << "\n";
         }
     }
 
