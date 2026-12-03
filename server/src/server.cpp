@@ -1773,7 +1773,6 @@ int main(int argc, char* argv[]) {
         cls_cfg.brute_standard_min     = conf.get_int("cls_brute_min_failures", 5);
         cls_cfg.exfil_outbound_z       = std::stod(conf.get("cls_exfil_outbound_z", "3.0"));
         cls_cfg.exfil_outbound_abs_bytes = std::stod(conf.get("cls_exfil_outbound_abs_bytes", "50000000"));
-        cls_cfg.c2_interval_jitter_max = std::stod(conf.get("cls_c2_jitter_max", "0.15"));
 
         BaselineTracker::Config bl_cfg;
         bl_cfg.alpha  = std::stod(conf.get("cls_baseline_alpha", "0.05"));

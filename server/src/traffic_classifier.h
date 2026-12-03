@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <iomanip>
 #include <algorithm>
 #include <cstdint>
 
@@ -80,11 +81,6 @@ struct ClassifierConfig {
     double exfil_outbound_z          = 3.0;  // Z-score for outbound spike
     double exfil_outbound_abs_bytes  = 50e6; // Absolute: 50MB/interval outbound
     double exfil_ratio_z             = 2.5;  // In/out ratio anomaly
-
-    // --- C2 Beaconing thresholds ---
-    double c2_interval_jitter_max    = 0.15; // Max CoV (coefficient of variation)
-                                              // of report intervals to flag beaconing
-    int    c2_min_samples            = 10;   // Min intervals before checking
 
     // --- Lateral Movement thresholds ---
     int    lateral_internal_scan_min = 5;    // Min internal scan indicators in logs
@@ -521,34 +517,11 @@ private:
                              int32_t dev, int64_t ts, const std::string& ip,
                              const DeviceBaseline& bl, const std::string& log)
     {
-        // --- Statistical: low-jitter periodic reporting (beaconing indicator) ---
-        // A legitimate host has variable report intervals.
-        // C2 beacons have very regular intervals (low coefficient of variation).
-        if (bl.report_interval_ms.is_ready() &&
-            bl.report_interval_ms.samples >= config_.c2_min_samples)
-        {
-            double mean = bl.report_interval_ms.mean;
-            double sd   = bl.report_interval_ms.stddev();
-
-            if (mean > 0) {
-                double cov = sd / mean;  // Coefficient of variation
-
-                if (cov < config_.c2_interval_jitter_max && cov > 0.001) {
-                    // Very regular intervals -- suspicious
-                    double conf = 0.4 + (config_.c2_interval_jitter_max - cov) / config_.c2_interval_jitter_max * 0.4;
-
-                    std::stringstream evidence;
-                    evidence << "interval_mean=" << std::fixed << std::setprecision(0) << mean
-                             << "ms stddev=" << std::setprecision(0) << sd
-                             << "ms CoV=" << std::setprecision(4) << cov;
-
-                    threats.push_back(make_threat(
-                        "c2_beaconing", "c2_periodic_beacon", "high", conf, dev, ts, ip,
-                        "Periodic callback pattern detected -- low jitter interval (possible C2 beacon)",
-                        evidence.str()));
-                }
-            }
-        }
+        (void)bl;  // baseline not used by this detector (kept for signature symmetry)
+        // Log signatures only. The time between telemetry reports is the
+        // agent's own fixed sleep (CLIENT_SLEEP_MS), not the host's outbound
+        // traffic, so its regularity says nothing about beaconing; spotting a
+        // beacon needs per-destination connection timing.
 
         // --- Log-based: Known C2 framework signatures ---
         if (count_matches(log, pat_.c2_cobalt_strike) > 0) {
