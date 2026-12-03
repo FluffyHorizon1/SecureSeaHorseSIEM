@@ -56,6 +56,11 @@ bytes.
 
 User rules in `server/config/rules.conf` (pipe-delimited
 `name|severity|category|pattern`) override a built-in of the same name.
+The pattern is everything after the third `|`, so it can contain `|`
+(alternation). A line that does not load (missing field, unknown severity,
+oversized pattern, or a pattern that does not compile) is skipped with a
+warning in the server log and is not counted as a user rule; a rule of the
+same name stays active.
 The shipped `rules.conf` is comments and examples only; no extra user rules
 are active unless an operator adds them.
 

@@ -1666,7 +1666,8 @@ int main(int argc, char* argv[]) {
     // -------------------------------------------------------------------------
     {
         std::string rules_path = conf.get("rules_file", "rules.conf");
-        regex_engine = std::make_unique<RegexEngine>(rules_path);
+        regex_engine = std::make_unique<RegexEngine>(rules_path,
+            [](const std::string& m) { logger->log(AsyncLogger::WARN, m); });
         logger->log(AsyncLogger::INFO, "Regex engine: "
             + std::to_string(regex_engine->builtin_count()) + " built-in, "
             + std::to_string(regex_engine->user_rules_loaded()) + " user rules");

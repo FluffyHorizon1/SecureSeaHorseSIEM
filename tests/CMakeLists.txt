@@ -38,6 +38,7 @@ set(SEAHORSE_TESTS
     test_wire_auth
     test_wire_auth_log
     test_syslog_listener
+    test_rules_conf
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -124,6 +125,12 @@ endif()
 
 if(TARGET test_socket_io AND WIN32)
     target_link_libraries(test_socket_io PRIVATE ws2_32)
+endif()
+
+# test_rules_conf loads the examples shipped in server/config/rules.conf.
+if(TARGET test_rules_conf)
+    target_compile_definitions(test_rules_conf PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
