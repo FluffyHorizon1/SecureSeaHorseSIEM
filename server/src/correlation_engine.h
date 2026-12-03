@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <deque>
 #include <mutex>
 #include <atomic>
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "event_names.h"
 #include "json_util.h"
 
 // =============================================================================
@@ -54,8 +56,8 @@ struct CorrelatedIncident {
 struct CorrEvent {
     int32_t     device_id    = 0;
     int64_t     timestamp_ms = 0;
-    std::string source;        // "traffic","ioc","fim","session","alert"
-    std::string category;      // "brute_force","c2_beacon","ioc_match", etc.
+    std::string source;        // seahorse::corr_source (event_names.h)
+    std::string category;      // seahorse::category, e.g. "bruteforce", "ioc_match"
     std::string severity;
     std::string machine_ip;
     std::string target_user;   // For auth events
@@ -200,6 +202,11 @@ public:
     size_t active_incidents() const    { std::lock_guard<std::mutex> lock(mutex_); size_t n=0; for(const auto& i:incidents_) if(i.is_active) n++; return n; }
     size_t window_size() const         { std::lock_guard<std::mutex> lock(mutex_); return event_window_.size(); }
     size_t rule_count() const          { std::lock_guard<std::mutex> lock(mutex_); return rules_.size(); }
+    std::vector<CorrelationRule> rules() const { std::lock_guard<std::mutex> lock(mutex_); return rules_; }
+    std::vector<CorrEvent> window_events() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::vector<CorrEvent>(event_window_.begin(), event_window_.end());
+    }
 
 private:
     mutable std::mutex mutex_;
@@ -339,6 +346,9 @@ private:
     // DEFAULT RULES
     // =========================================================================
     void init_default_rules() {
+        namespace src = seahorse::corr_source;
+        namespace cat = seahorse::category;
+
         // Rule 1: Brute force followed by successful login (lateral movement)
         {
             CorrelationRule r;
@@ -350,8 +360,8 @@ private:
             r.window_seconds = 600;
             r.min_events = 3;
             r.cross_device = true;
-            r.stages.push_back({"traffic", "brute_force", "high"});
-            r.stages.push_back({"session", "", "low"});
+            r.stages.push_back({src::kTraffic, cat::kBruteforce, "high"});
+            r.stages.push_back({src::kSession, "", "low"});
             rules_.push_back(std::move(r));
         }
 
@@ -366,8 +376,8 @@ private:
             r.window_seconds = 900;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"ioc", "", "medium"});
-            r.stages.push_back({"traffic", "data_exfiltration", "medium"});
+            r.stages.push_back({src::kIoc, "", "medium"});
+            r.stages.push_back({src::kTraffic, cat::kExfiltration, "medium"});
             rules_.push_back(std::move(r));
         }
 
@@ -382,8 +392,8 @@ private:
             r.window_seconds = 600;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"fim", "", "medium"});
-            r.stages.push_back({"traffic", "c2_beacon", "medium"});
+            r.stages.push_back({src::kFim, "", "medium"});
+            r.stages.push_back({src::kTraffic, cat::kC2Beaconing, "medium"});
             rules_.push_back(std::move(r));
         }
 
@@ -414,28 +424,15 @@ private:
             r.window_seconds = 300;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"session", "priv_escalation", "medium"});
-            r.stages.push_back({"process", "suspicious", "medium"});
+            r.stages.push_back({src::kSession, cat::kPrivEscalation, "medium"});
+            r.stages.push_back({src::kProcess, cat::kSuspiciousProcess, "medium"});
             rules_.push_back(std::move(r));
         }
 
-        // Rule 6: Port scan + exploitation attempt
-        {
-            CorrelationRule r;
-            r.name = "scan_then_exploit";
-            r.description = "Network reconnaissance followed by exploitation attempt";
-            r.severity = "high";
-            r.mitre_tactic = "Initial Access";
-            r.mitre_technique = "T1190";
-            r.window_seconds = 600;
-            r.min_events = 2;
-            r.cross_device = true;
-            r.stages.push_back({"traffic", "port_scan", "medium"});
-            r.stages.push_back({"traffic", "exploit_attempt", "medium"});
-            rules_.push_back(std::move(r));
-        }
+        // There is no port-scan-then-exploit rule: no detector emits an
+        // exploitation-attempt event for its second stage.
 
-        // Rule 7: DNS tunneling + data exfiltration
+        // Rule 6: DNS tunneling + data exfiltration
         {
             CorrelationRule r;
             r.name = "dns_tunnel_exfil";
@@ -446,14 +443,14 @@ private:
             r.window_seconds = 900;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"network_inspector", "dns_tunnel", "medium"});
-            r.stages.push_back({"traffic", "data_exfiltration", "medium"});
+            r.stages.push_back({src::kNetworkInspector, cat::kDnsTunnel, "medium"});
+            r.stages.push_back({src::kTraffic, cat::kExfiltration, "medium"});
             rules_.push_back(std::move(r));
         }
 
-        // Rule 8: Failed authentications from forwarded auth logs (auth.log,
+        // Rule 7: Failed authentications from forwarded auth logs (auth.log,
         // secure, or Windows 4625). Fires on 3 session/login_failed events
-        // in 60 seconds. Independent of the traffic-classifier brute_force
+        // in 60 seconds. Independent of the traffic-classifier bruteforce
         // stage used by brute_force_then_login.
         {
             CorrelationRule r;
@@ -465,7 +462,7 @@ private:
             r.window_seconds = 60;
             r.min_events = 3;
             r.cross_device = false;
-            r.stages.push_back({"session", "login_failed", "medium"});
+            r.stages.push_back({src::kSession, cat::kLoginFailed, "medium"});
             rules_.push_back(std::move(r));
         }
     }

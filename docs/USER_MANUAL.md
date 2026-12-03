@@ -717,8 +717,8 @@ The server-side correlation engine links events across multiple devices and time
 | `fim_and_c2` | File modification + C2 communication | Single device | 10min |
 | `multi_device_campaign` | Multiple high-severity events across devices | Cross-device | 5min |
 | `privesc_suspicious_proc` | Privilege escalation + suspicious process | Single device | 5min |
-| `scan_then_exploit` | Port scan followed by exploitation | Cross-device | 10min |
 | `dns_tunnel_exfil` | DNS tunneling + exfiltration | Single device | 15min |
+| `auth_brute_force` | 3 failed logons from forwarded auth logs | Single device | 1min |
 
 Correlated incidents are assigned IDs, tracked as active/resolved, and available via `/api/correlations`.
 

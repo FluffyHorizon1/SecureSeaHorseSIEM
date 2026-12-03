@@ -51,7 +51,7 @@ inline void emit_auth_events(int32_t device_id, const std::string& client_ip,
             CorrEvent ce;
             ce.device_id    = device_id;
             ce.timestamp_ms = a.timestamp_ms;
-            ce.source       = "session";
+            ce.source       = seahorse::corr_source::kSession;
             ce.category     = auth_event_str(a.type);
             ce.severity     = auth_event_severity(a.type);
             ce.machine_ip   = client_ip;

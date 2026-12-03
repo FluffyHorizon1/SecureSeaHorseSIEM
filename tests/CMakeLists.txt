@@ -38,6 +38,7 @@ set(SEAHORSE_TESTS
     test_wire_auth
     test_wire_auth_log
     test_syslog_listener
+    test_correlation_rules
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -155,6 +156,16 @@ if(TARGET test_chimera_ship_e2e)
     siem_require_openssl()
     target_link_libraries(test_chimera_ship_e2e PRIVATE OpenSSL::Crypto)
     target_compile_definitions(test_chimera_ship_e2e PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_correlation_rules runs the FIM monitor (fim_common.h includes OpenSSL)
+# and reads server.cpp to check the correlator feeds.
+if(TARGET test_correlation_rules)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_correlation_rules PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(test_correlation_rules PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
