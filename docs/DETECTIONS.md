@@ -123,7 +123,9 @@ Limits:
 - Auth parsing runs only on `MSG_LOG_BATCH` records. If the batch is not
   sent (HMAC/v2 off, older agent or server), `process_report` still runs
   only the regex pack over the 512-byte preview.
-- Parsers are `std::regex` with a 64 KiB input cap per record.
+- Parsers are plain string scans (no `std::regex`) over the first 64 KiB of
+  each record. User names and addresses are cut at 256 bytes and sudo
+  commands at 512 bytes; the event still fires.
 - Windows collection starts at the first run; earlier events are not
   imported. A first-run baseline also applies to Linux files.
 - Usernames and IPs are only as good as the log line. A host that writes the
