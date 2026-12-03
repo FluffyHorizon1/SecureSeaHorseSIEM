@@ -923,7 +923,7 @@ For large deployments (100+ agents):
 3. **Restrict REST API binding.** Set `rest_bind = 127.0.0.1` if the dashboard should only be accessed locally, or use a reverse proxy (nginx/Caddy) with HTTPS.
 4. **Firewall rules.** Only allow port 65432 from known agent subnets. Restrict port 8080 to admin networks.
 5. **PostgreSQL.** Use a dedicated database user with minimal privileges. Enable SSL for database connections.
-6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600.
+6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600. On Linux the server creates the RBAC store (`users.db`, `tenants.db`, `audit.log`) as mode 600, and a new `rbac/` directory as 700, owned by the account that writes them: run `--create-admin` as the account the server runs as (the installer's service user is `seahorse`), or `chown` the files to it afterwards. Files and directories an earlier version created keep their mode until they are rewritten; run `chmod 700 rbac && chmod 600 rbac/*` once after upgrading.
 7. **Service user.** Run the server as a dedicated non-root user (the Linux installer creates `seahorse`).
 8. **Audit the API token.** The token is transmitted in HTTP headers. Use HTTPS (via reverse proxy) for production dashboard access.
 9. **Device binding.** Leave `mtls_device_bind = enforce` (the shipped default). Set `warn` or `off` only while reissuing client certificates that have no device id, then return the key to `enforce`.

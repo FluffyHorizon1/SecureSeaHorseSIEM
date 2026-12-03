@@ -226,14 +226,6 @@ static std::string generate_strong_password(size_t len = 24) {
     return out;
 }
 
-// Phase 31: create the parent directory of a store file so first-run writes land.
-static void ensure_parent_dir(const std::string& file_path) {
-    try {
-        auto parent = std::filesystem::path(file_path).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
-    } catch (...) { /* best effort */ }
-}
-
 // Phase 31: RBAC gate for a route. With RBAC disabled the legacy bearer-token
 // check in RestServer already applies, so this returns true (no double gate).
 static bool rbac_require(const HttpRequest& req, Role need);  // defined after globals
@@ -1586,9 +1578,11 @@ int main(int argc, char* argv[]) {
 
         // --- Admin bootstrap: create the first admin and exit (review 4.5). ---
         if (!cli.create_admin_email.empty()) {
-            ensure_parent_dir(rc.users_file);
-            ensure_parent_dir(rc.tenants_file);
-            ensure_parent_dir(rc.audit_log);
+            // New directories are 0700 on POSIX (rbac.h); a failure shows up
+            // as create_user() returning false below.
+            rbac_ensure_parent_dir(rc.users_file);
+            rbac_ensure_parent_dir(rc.tenants_file);
+            rbac_ensure_parent_dir(rc.audit_log);
             rbac = std::make_unique<RbacManager>(rc);
             std::string tenant = conf.get("rbac_default_tenant", "default");
             rbac->create_tenant(tenant, "Default Tenant");   // no-op if it exists

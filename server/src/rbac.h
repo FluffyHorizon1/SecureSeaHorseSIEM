@@ -201,9 +201,10 @@ namespace rbac_store {
 // Replace `path` with `content`. The content goes to `tmp` (a new file in the
 // same directory), which is renamed over `path` only when every write -- and
 // on POSIX the fsync -- succeeded, so a reader sees the old file or the new
-// one, never a truncated mix. On POSIX the new file keeps the owner and mode
-// of the file it replaces, as the old in-place rewrite did. Returns false,
-// with `path` untouched and `tmp` removed, if any step fails.
+// one, never a truncated mix. On POSIX the new file is 0600 whatever the
+// umask (users.db holds every password hash) and keeps the owner of the file
+// it replaces. Returns false, with `path` untouched and `tmp` removed, if any
+// step fails.
 inline bool replace_file(const std::string& path, const std::string& tmp,
                          const std::string& content) {
     bool ok = true;
@@ -218,14 +219,12 @@ inline bool replace_file(const std::string& path, const std::string& tmp,
 #else
     struct stat old_st {};
     const bool had_old = ::stat(path.c_str(), &old_st) == 0;
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return false;
-    if (had_old) {
-        // Only root can give a file to another owner (--create-admin run as
-        // root on a store the service account owns); otherwise keep ours.
-        if (::fchown(fd, old_st.st_uid, old_st.st_gid) != 0) { /* not root */ }
-        ok = ::fchmod(fd, old_st.st_mode & 0777) == 0;
-    }
+    // Only root can give a file to another owner (--create-admin run as root
+    // on a store the service account owns); otherwise keep ours.
+    if (had_old && ::fchown(fd, old_st.st_uid, old_st.st_gid) != 0) { /* not root */ }
+    ok = ::fchmod(fd, 0600) == 0;                 // exactly 0600: the umask may have cut more
     size_t done = 0;
     while (ok && done < content.size()) {
         const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
@@ -245,7 +244,43 @@ inline bool replace_file(const std::string& path, const std::string& tmp,
     return ok;
 }
 
+// POSIX: make sure `path` exists as 0600 before a stream appends to it, so
+// the audit log is never created readable by others and one an earlier
+// version left world-readable is tightened. No-op on Windows.
+inline void make_private(const std::string& path) {
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;                           // the append below fails the same way
+    ::fchmod(fd, 0600);                           // fails only on another owner's file
+    ::close(fd);
+#else
+    (void)path;
+#endif
+}
+
 } // namespace rbac_store
+
+// Create the directory that will hold an RBAC store file. On POSIX every
+// directory created here is 0700 whatever the umask; one that already exists
+// keeps its mode. Returns false if the directory is still missing.
+inline bool rbac_ensure_parent_dir(const std::string& file_path) {
+    std::error_code ec;
+    const std::filesystem::path parent = std::filesystem::path(file_path).parent_path();
+    if (parent.empty() || std::filesystem::is_directory(parent, ec)) return true;
+    std::filesystem::path cur;
+    for (const auto& part : parent) {
+        cur /= part;
+        if (std::filesystem::is_directory(cur, ec)) continue;
+#ifdef _WIN32
+        const bool made = std::filesystem::create_directory(cur, ec);
+#else
+        const bool made = ::mkdir(cur.c_str(), 0700) == 0;
+        if (made) ::chmod(cur.c_str(), 0700);   // the umask may have cut owner bits
+#endif
+        if (!made && !std::filesystem::is_directory(cur, ec)) return false;
+    }
+    return true;
+}
 
 // =============================================================================
 // RBAC MANAGER
@@ -557,7 +592,8 @@ private:
         audit_ring_.push_back(e);
         while (audit_ring_.size() > config_.audit_ring_max) audit_ring_.pop_front();
 
-        // Append to file
+        // Append to file (0600 on POSIX: see rbac_store::make_private)
+        rbac_store::make_private(config_.audit_log);
         std::ofstream f(config_.audit_log, std::ios::app);
         if (f.is_open()) {
             f << e.timestamp_ms << "|" << e.username << "|" << e.tenant_id

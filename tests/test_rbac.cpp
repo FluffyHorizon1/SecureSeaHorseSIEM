@@ -13,6 +13,11 @@
 #include <system_error>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 namespace fs = std::filesystem;
 
 static RbacManager::Config cfg_in(const std::string& dir) {
@@ -57,6 +62,14 @@ static size_t count_char(const std::string& s, char c) {
     for (char x : s) if (x == c) ++n;
     return n;
 }
+
+#ifndef _WIN32
+static unsigned mode_of(const std::string& path) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return 07777u;   // missing: never a valid mode
+    return static_cast<unsigned>(st.st_mode & 07777);
+}
+#endif
 
 int main() {
     std::printf("test_rbac\n");
@@ -168,9 +181,50 @@ int main() {
     CHECK(!rbac_username_acceptable(std::string("nul\0byte", 8)));
     CHECK(!rbac_username_acceptable("del\x7f"));
 
+#ifndef _WIN32
+    // ---- the store is private to the account that writes it ------------------
+    // users.db holds every salt and PBKDF2 hash. The files were created with
+    // the umask (0644 under the usual 022) in a 0755 directory. With umask 0
+    // here, any mode wider than 0600/0700 can only have come from the code.
+    {
+        const mode_t saved_umask = ::umask(0);
+        const std::string dir = fresh_dir("rbac_test_modes");
+        const auto rc = cfg_in(dir + "/rbac/nested");
+        const unsigned parent_before = mode_of(dir);
+        CHECK(rbac_ensure_parent_dir(rc.users_file));
+        std::printf("    new store directories: %04o %04o\n",
+                    mode_of(dir + "/rbac"), mode_of(dir + "/rbac/nested"));
+        CHECK(mode_of(dir + "/rbac") == 0700u);
+        CHECK(mode_of(dir + "/rbac/nested") == 0700u);
+        CHECK(mode_of(dir) == parent_before);         // an existing directory is left alone
+        {
+            RbacManager rbac(rc);
+            CHECK(rbac.create_tenant("default", "Default"));
+            CHECK(rbac.create_user("admin@example.test", "admin-password", "default", Role::ADMIN));
+            CHECK(!rbac.login("nobody@example.test", "x", "198.51.100.9").success);   // audit.log
+            std::printf("    users.db %04o  tenants.db %04o  audit.log %04o\n",
+                        mode_of(rc.users_file), mode_of(rc.tenants_file), mode_of(rc.audit_log));
+            CHECK(mode_of(rc.users_file) == 0600u);
+            CHECK(mode_of(rc.tenants_file) == 0600u);
+            CHECK(mode_of(rc.audit_log) == 0600u);
+
+            // files an earlier version left world-readable are tightened when written
+            ::chmod(rc.users_file.c_str(), 0644);
+            ::chmod(rc.audit_log.c_str(), 0644);
+            CHECK(rbac.create_user("second@example.test", "second-password", "default", Role::VIEWER));
+            CHECK(!rbac.login("nobody@example.test", "x", "198.51.100.9").success);
+            std::printf("    after a rewrite: users.db %04o  audit.log %04o\n",
+                        mode_of(rc.users_file), mode_of(rc.audit_log));
+            CHECK(mode_of(rc.users_file) == 0600u);
+            CHECK(mode_of(rc.audit_log) == 0600u);
+        }
+        ::umask(saved_umask);
+    }
+#endif
+
     std::error_code ec;
     for (const char* d : {"rbac_test_store", "rbac_test_unwritable", "rbac_test_rename",
-                          "rbac_test_audit"})
+                          "rbac_test_audit", "rbac_test_modes"})
         fs::remove_all(d, ec);
     TEST_MAIN_RETURN();
 }
