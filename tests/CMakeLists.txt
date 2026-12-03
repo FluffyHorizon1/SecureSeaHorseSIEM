@@ -39,6 +39,7 @@ set(SEAHORSE_TESTS
     test_wire_auth_log
     test_syslog_listener
     test_rules_conf
+    test_threat_intel
 )
 
 foreach(t ${SEAHORSE_TESTS})

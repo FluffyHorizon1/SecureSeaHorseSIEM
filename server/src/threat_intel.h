@@ -154,6 +154,26 @@ inline CidrRange parse_cidr(const std::string& cidr_str, const IoCEntry& entry) 
 }
 
 // =============================================================================
+// DOMAIN MATCH KEYS -- The feed keys a host name can match
+// =============================================================================
+// A domain indicator matches that domain and every subdomain of it, so a
+// lowercased host name can only match the name itself or one of its parent
+// domains, most specific first:
+//   "a.evil.com" -> "a.evil.com", "evil.com", "com"
+// IoCStore::lookup_domain() probes exactly these keys: one hash lookup per
+// label, however many domains are loaded.
+// =============================================================================
+inline std::vector<std::string> domain_match_keys(const std::string& name) {
+    std::vector<std::string> keys;
+    if (name.empty()) return keys;
+    keys.push_back(name);
+    for (size_t dot = name.find('.'); dot != std::string::npos; dot = name.find('.', dot + 1)) {
+        if (dot + 1 < name.size()) keys.push_back(name.substr(dot + 1));
+    }
+    return keys;
+}
+
+// =============================================================================
 // FEED FILE TRACKER -- Monitors file modification time for auto-reload
 // =============================================================================
 struct FeedFile {
@@ -298,17 +318,11 @@ public:
     bool lookup_domain(const std::string& domain, IoCEntry& out) const {
         std::string lower = domain;
         std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
-        // Exact match
-        auto it = domain_map_.find(lower);
-        if (it != domain_map_.end()) { out = it->second; return true; }
-        // Subdomain match: check if any feed domain is a suffix
-        for (const auto& [key, val] : domain_map_) {
-            if (lower.size() > key.size() &&
-                lower.substr(lower.size() - key.size()) == key &&
-                lower[lower.size() - key.size() - 1] == '.') {
-                out = val;
-                return true;
-            }
+        // Exact match, then each parent domain (subdomain match). One hash
+        // lookup per label; the domain map is never scanned.
+        for (const auto& key : domain_match_keys(lower)) {
+            auto it = domain_map_.find(key);
+            if (it != domain_map_.end()) { out = it->second; return true; }
         }
         return false;
     }
