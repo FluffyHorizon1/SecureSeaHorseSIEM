@@ -182,6 +182,65 @@ static void c2_log_signatures_still_fire() {
     CHECK(has_sub(dns, "c2_dns_beacon"));
 }
 
+// One log chunk through a fresh classifier (no baseline involved).
+static std::vector<ThreatDetection> classify_log(const std::string& log) {
+    ClassifierConfig cc;
+    BaselineTracker::Config bc;
+    TrafficClassifier cls(cc, bc);
+    return cls.classify(1, 1000, "10.0.0.5", 1, 1, 1.0, 1.0, log, {});
+}
+
+// Keyword patterns match whole tokens, in the case the kernel and the tools
+// write them. Each of these benign lines used to raise a port-scan or SYN
+// flood detection: "RST" found inside "first", "burst" and "ServerStarted",
+// "nmap" inside "munmap" and "unmap", fprintd's "Fingerprint", the GDM
+// "gdm-fingerprint" PAM service, and the tcp_syncookies sysctl.
+static void benign_lines_do_not_match_keywords() {
+    const char* benign[] = {
+        ("app: first boot complete; first user created; worst case burst=8; ClusterState ok; "
+         "ServerStarted; understand request; firstboot.service: Succeeded; MasterState=up\n"),
+        "systemd[1]: Starting Fingerprint Authentication Daemon...\n",
+        "kernel: nvme0n1: munmap/unmap discard\n",
+        "nginx[2211]: munmap_chunk(): invalid pointer\n",
+        "sysctl[412]: net.ipv4.tcp_syncookies = 1\n",
+        "gdm-fingerprint][1863]: gkr-pam: unable to locate daemon control file\n",
+    };
+    for (const char* line : benign) {
+        auto t = classify_log(line);
+        const int hits = count_category(t, "portscan") + count_category(t, "ddos");
+        if (hits != 0) {
+            std::printf("    benign line matched: %s", line);
+            print_detections("  ", t);
+        }
+        CHECK(hits == 0);
+    }
+}
+
+// The attack lines the keywords are there for still match.
+static void attack_lines_still_match_keywords() {
+    std::string rst;
+    for (int i = 0; i < 8; ++i)
+        rst += "kernel: [UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.9 DST=10.0.0.5 LEN=40 PROTO=TCP "
+               "SPT=80 DPT=4431 WINDOW=0 RES=0x00 ACK RST URGP=0\n";
+    CHECK(has_sub(classify_log(rst), "portscan_stealth"));
+    CHECK(has_sub(classify_log("sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; "
+                               "COMMAND=/usr/bin/nmap -sS -p- 10.0.0.0/24\n"), "portscan_sequential"));
+    CHECK(has_sub(classify_log("Starting Nmap 7.94 ( https://nmap.org ) at 2026-12-03 10:00 UTC\n"),
+                  "portscan_sequential"));
+    CHECK(has_sub(classify_log("suricata[812]: ET SCAN NMAP -sS window 1024 {TCP} "
+                               "203.0.113.9:53122 -> 10.0.0.5:22\n"), "portscan_sequential"));
+    CHECK(has_sub(classify_log("sudo:    bob : TTY=pts/1 ; PWD=/root ; USER=root ; "
+                               "COMMAND=/usr/bin/masscan -p1-65535 10.0.0.0/8 --rate 10000\n"),
+                  "portscan_sequential"));
+    CHECK(has_sub(classify_log("snort[999]: SCAN nmap fingerprint attempt [Classification: Attempted "
+                               "Information Leak] {TCP} 203.0.113.9:4000 -> 10.0.0.5:22\n"),
+                  "portscan_service_enum"));
+    CHECK(has_sub(classify_log("OS fingerprint not ideal because: Missing a closed TCP port so "
+                               "results incomplete\n"), "portscan_service_enum"));
+    CHECK(has_sub(classify_log("kernel: TCP: request_sock_TCP: Possible SYN flooding on port 80. "
+                               "Sending cookies.  Check SNMP counters.\n"), "ddos_syn_flood"));
+}
+
 int main() {
     std::printf("test_traffic_classifier\n");
     agent_report_cadence_is_not_a_beacon();
@@ -191,5 +250,7 @@ int main() {
     second_gap_after_a_long_one_is_not_a_spike();
     counter_restart_is_not_exfiltration();
     spike_on_usual_cadence_is_still_reported();
+    benign_lines_do_not_match_keywords();
+    attack_lines_still_match_keywords();
     TEST_MAIN_RETURN();
 }
