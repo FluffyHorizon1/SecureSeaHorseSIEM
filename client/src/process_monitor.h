@@ -89,10 +89,18 @@ struct ProcessReport {
 // =============================================================================
 // PROCESS MONITOR CONFIG
 // =============================================================================
+// Row limits for deserialize_process_report(). The agent's scan() returns at
+// most max_processes entries (this constant), and diff() emits at most one
+// "new" and one "suspicious" change per current process and one "terminated"
+// change per process of the previous scan. A report with more rows did not
+// come from the agent and is rejected.
+inline constexpr uint32_t kProcessReportMaxEntries = 5000;
+inline constexpr uint32_t kProcessReportMaxChanges = 3 * kProcessReportMaxEntries;
+
 struct ProcessMonitorConfig {
     bool     enabled          = true;
     int      scan_interval_s  = 60;       // How often to scan (seconds)
-    uint32_t max_processes    = 5000;      // Safety cap
+    uint32_t max_processes    = kProcessReportMaxEntries;  // Safety cap
     bool     track_cmdline    = true;      // Capture command line args
     bool     detect_suspicious = true;     // Enable heuristic detection
     std::vector<std::string> suspicious_names;   // Names to flag
@@ -157,10 +165,12 @@ inline ProcessReport deserialize_process_report(const std::string& data) {
         if (std::getline(hdr, tok, '|')) r.timestamp_ms = seahorse::wire::to_i64(tok);
         if (std::getline(hdr, tok, '|')) r.total_count = seahorse::wire::to_u32(tok);
     }
+    if (r.total_count > kProcessReportMaxEntries) return ProcessReport{};
 
-    // Process entries
+    // Process entries. Empty and short lines use up a slot but add no row.
     for (uint32_t i = 0; i < r.total_count && std::getline(iss, line); i++) {
         if (line.substr(0, 12) == "PROC_CHANGES") break;
+        if (seahorse::wire::field_count(line) < 8) continue;
         ProcessEntry p;
         std::istringstream row(line);
         std::string tok;
@@ -182,8 +192,10 @@ inline ProcessReport deserialize_process_report(const std::string& data) {
             auto bar = line.find('|');
             if (bar != std::string::npos)
                 change_count = seahorse::wire::to_u32(line.substr(bar + 1));
+            if (change_count > kProcessReportMaxChanges) return ProcessReport{};
             for (uint32_t i = 0; i < change_count && std::getline(iss, line); i++) {
                 if (line == "PROC_END") break;
+                if (seahorse::wire::field_count(line) < 4) continue;
                 ProcessChange c;
                 std::istringstream crow(line);
                 std::string tok;

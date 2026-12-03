@@ -1343,7 +1343,7 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
 
             uint8_t msg_type = hdr.msg_type;
             uint32_t plen    = ntohl(hdr.payload_len);
-            if (plen > 1048576) { logger->log(AsyncLogger::WARN, "V2 payload too large."); break; }
+            if (plen > seahorse::wire::kMaxPayloadBytes) { logger->log(AsyncLogger::WARN, "V2 payload too large."); break; }
 
             const PacketAuth decision = authenticate_packet(
                 wire_auth, g_allow_protocol_v1, version, plen);

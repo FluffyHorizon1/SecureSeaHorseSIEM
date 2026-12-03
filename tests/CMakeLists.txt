@@ -19,6 +19,7 @@ set(SEAHORSE_TESTS
     test_config
     test_telemetry_text
     test_log_batch_concurrent
+    test_report_limits
     test_json_escape
     test_query_json
     test_hunt
@@ -98,6 +99,13 @@ endif()
 if(TARGET test_log_batch_concurrent)
     find_package(Threads REQUIRED)
     target_link_libraries(test_log_batch_concurrent PRIVATE Threads::Threads)
+endif()
+
+# test_report_limits includes fim_common.h (OpenSSL), as test_deserializers does.
+if(TARGET test_report_limits)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_report_limits PRIVATE OpenSSL::Crypto)
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.
