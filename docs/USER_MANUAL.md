@@ -31,6 +31,7 @@
    - 7.11 User Session & Auth Tracker (Phase 13)
    - 7.12 Software & Patch Inventory (Phase 14)
    - 7.13 Correlation Engine (Phase 15)
+   - 7.14 Chimera deception ingest (off by default)
 8. REST API Reference
 9. Web Dashboard Guide
 10. Database Setup (PostgreSQL)
@@ -689,6 +690,17 @@ The server-side correlation engine links events across multiple devices and time
 | `dns_tunnel_exfil` | DNS tunneling + exfiltration | Single device | 15min |
 
 Correlated incidents are assigned IDs, tracked as active/resolved, and available via `/api/correlations`.
+
+### 7.14 Chimera deception ingest (off by default)
+
+`chimera_ingest_enabled` defaults to false. While it is false, agent message `0x0D` is logged as an unknown message type and is not parsed. The record order, categories, and health behaviour are in `docs/CHIMERA_INGEST.md`.
+
+| Key | Default | Description |
+|---|---|---|
+| `chimera_ingest_enabled` | `false` | Parse `CHIMERA-DECEPTION/1` batches |
+| `chimera_enrolment_file` | empty | Lines: `tenant sensor_id pubkey_hex [retired]` |
+| `chimera_heartbeat_missed_periods` | `2` | Silence periods, 2..24. Override per tenant with `chimera_heartbeat_missed_periods_<tenant>` |
+| `chimera_retired_sensors` | empty | Comma-separated `tenant/sensor_id` values that stop silence notices |
 
 ---
 

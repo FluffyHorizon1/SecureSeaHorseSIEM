@@ -19,7 +19,10 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <sstream>
+#include <iomanip>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +30,10 @@
 namespace seahorse::chimera {
 
 inline constexpr int64_t kHealthMinIntervalMs = 60000;
+inline constexpr int64_t kHasshWindowMs = 86400000;
+inline constexpr int kHasshMinPrefixes = 10;
+inline constexpr size_t kHasshCap = 4096;
+inline constexpr int64_t kSilenceGraceMs = 300000;
 
 struct HealthView {
     std::string tenant;
@@ -49,6 +56,23 @@ struct HealthView {
     int64_t last_stored_ms = 0;
     bool have_stored = false;
     std::vector<std::string> ignored_members;
+    uint32_t heartbeat_interval_secs = 0;
+    bool heartbeat_known = false;
+    bool retired = false;
+    int64_t last_verified_ms = 0;
+    bool have_verified = false;
+    bool silence_open = false;
+    int64_t last_heartbeat_ms = 0;
+    bool have_heartbeat = false;
+};
+
+struct ChimeraNotice {
+    std::string name;
+    std::string severity;
+    std::string tenant;
+    std::string sensor_id;
+    std::string hassh;
+    bool feeds_correlation = false;
 };
 
 struct RecordOut {
@@ -80,6 +104,7 @@ struct IngestResult {
     bool batch_seq_resend = false;
     std::vector<RecordOut> records_out;
     std::vector<CorrEvent> for_correlation;
+    std::vector<ChimeraNotice> notices;
 };
 
 class Pipeline {
@@ -158,6 +183,66 @@ public:
 
     std::size_t enrolment_size() const { return store_.size(); }
 
+    void set_missed_periods(const std::string& tenant, int periods) {
+        int n = periods;
+        if (n < 2) n = 2;
+        if (n > 24) n = 24;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (tenant.empty()) missed_default_ = n;
+        else missed_periods_[tenant] = n;
+    }
+
+    void retire_sensor(const std::string& tenant, const std::string& sensor_id) {
+        std::lock_guard<std::mutex> lock(mu_);
+        HealthView& hv = health_[health_key(tenant, sensor_id)];
+        hv.tenant = tenant;
+        hv.sensor_id = sensor_id;
+        hv.retired = true;
+        hv.silence_open = false;
+    }
+
+    std::vector<ChimeraNotice> poll_silence(int64_t now_ms) {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<ChimeraNotice> out;
+        for (auto& kv : health_) {
+            HealthView& hv = kv.second;
+            if (!hv.heartbeat_known || hv.retired || hv.silence_open || !hv.have_verified) continue;
+            if (hv.heartbeat_interval_secs == 0) continue;
+            const int missed = missed_for_unlocked(hv.tenant);
+            const int64_t window = static_cast<int64_t>(missed) *
+                                       static_cast<int64_t>(hv.heartbeat_interval_secs) * 1000 +
+                                   kSilenceGraceMs;
+            if (now_ms - hv.last_verified_ms < window) continue;
+            hv.silence_open = true;
+            ChimeraNotice n;
+            n.name = "deception.sensor.silent";
+            n.severity = "low";
+            n.tenant = hv.tenant;
+            n.sensor_id = hv.sensor_id;
+            n.feeds_correlation = false;
+            out.push_back(std::move(n));
+        }
+        return out;
+    }
+
+    uint64_t hassh_overflow_count(const std::string& tenant) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = hassh_overflow_.find(tenant);
+        return it == hassh_overflow_.end() ? 0 : it->second;
+    }
+
+    // Fills the per-tenant hassh table up to `n` placeholder keys so tests can
+    // reach the 4096 cap without forging that many events.
+    void prefill_hassh_slots(const std::string& tenant, size_t n) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto& table = hassh_[tenant];
+        for (size_t i = table.size(); i < n && i < kHasshCap; ++i) {
+            std::ostringstream key;
+            key << std::hex << std::setw(32) << std::setfill('0') << i;
+            table.emplace(key.str(), HasshObs{});
+        }
+    }
+
 private:
     EnrolmentStore store_;
     mutable std::mutex mu_;
@@ -165,6 +250,111 @@ private:
     std::map<int32_t, int64_t> last_batch_seq_;
     std::map<int32_t, bool> have_batch_seq_;
     std::map<std::string, HealthView> health_;
+    std::map<std::string, int> missed_periods_;
+    int missed_default_ = 2;
+    std::set<std::string> handshake_sessions_;
+    struct HasshObs {
+        std::map<std::string, int64_t> prefix_ms;
+        std::set<std::string> sessions;
+        int64_t last_alert_ms = 0;
+        bool alerted = false;
+    };
+    std::map<std::string, std::map<std::string, HasshObs>> hassh_;
+    std::map<std::string, uint64_t> hassh_overflow_;
+
+    int missed_for_unlocked(const std::string& tenant) const {
+        const auto it = missed_periods_.find(tenant);
+        if (it == missed_periods_.end()) return missed_default_;
+        return it->second;
+    }
+
+    static std::string source_prefix(const std::string& ip) {
+        if (ip.find(':') == std::string::npos) return ip;
+        int groups[8] = {};
+        int n = 0;
+        int compress = -1;
+        size_t i = 0;
+        while (i < ip.size() && n < 8) {
+            if (ip[i] == ':') {
+                if (compress >= 0) break;
+                compress = n;
+                if (i + 1 < ip.size() && ip[i + 1] == ':') i += 2;
+                else ++i;
+                continue;
+            }
+            int val = 0;
+            int digits = 0;
+            while (i < ip.size() && event_detail::hex_nib(ip[i]) >= 0 && digits < 4) {
+                val = (val << 4) | event_detail::hex_nib(ip[i]);
+                ++i;
+                ++digits;
+            }
+            if (digits == 0) break;
+            groups[n++] = val;
+            if (i < ip.size() && ip[i] == ':') {
+                if (i + 1 < ip.size() && ip[i + 1] == ':') continue;
+                ++i;
+            }
+        }
+        if (compress >= 0) {
+            const int need = 8 - n;
+            if (need > 0) {
+                int tmp[8] = {};
+                const int after = n - compress;
+                for (int a = 0; a < compress; ++a) tmp[a] = groups[a];
+                for (int a = 0; a < after; ++a) tmp[8 - after + a] = groups[compress + a];
+                for (int a = 0; a < 8; ++a) groups[a] = tmp[a];
+            }
+        }
+        std::ostringstream o;
+        o << std::hex;
+        for (int g = 0; g < 4; ++g) {
+            if (g) o << ':';
+            o << groups[g];
+        }
+        return o.str();
+    }
+
+    void touch_verified_unlocked(const EventView& view, int64_t receive_ms) {
+        HealthView& hv = health_[health_key(view.tenant, view.sensor_id)];
+        hv.tenant = view.tenant;
+        hv.sensor_id = view.sensor_id;
+        hv.last_verified_ms = receive_ms > 0 ? receive_ms : view.ts_ms;
+        hv.have_verified = true;
+        hv.silence_open = false;
+    }
+
+    bool observe_hassh_unlocked(const EventView& view, int64_t event_ms, ChimeraNotice& notice) {
+        auto& by_tenant = hassh_[view.tenant];
+        auto it = by_tenant.find(view.hassh);
+        if (it == by_tenant.end()) {
+            if (by_tenant.size() >= kHasshCap) {
+                hassh_overflow_[view.tenant] += 1;
+                return false;
+            }
+            it = by_tenant.emplace(view.hassh, HasshObs{}).first;
+        }
+        HasshObs& obs = it->second;
+        if (!obs.sessions.insert(view.session_id).second) return false;
+        const std::string prefix = source_prefix(view.src_ip);
+        obs.prefix_ms[prefix] = event_ms;
+        for (auto pit = obs.prefix_ms.begin(); pit != obs.prefix_ms.end();) {
+            if (event_ms >= pit->second && event_ms - pit->second >= kHasshWindowMs) pit = obs.prefix_ms.erase(pit);
+            else ++pit;
+        }
+        if (static_cast<int>(obs.prefix_ms.size()) < kHasshMinPrefixes) return false;
+        if (obs.alerted && event_ms >= obs.last_alert_ms && event_ms - obs.last_alert_ms < kHasshWindowMs)
+            return false;
+        obs.alerted = true;
+        obs.last_alert_ms = event_ms;
+        notice.name = "deception.ssh.hassh";
+        notice.severity = "medium";
+        notice.tenant = view.tenant;
+        notice.sensor_id = view.sensor_id;
+        notice.hassh = view.hassh;
+        notice.feeds_correlation = false;
+        return true;
+    }
 
     static std::string dedup_key(const std::string& tenant, const std::string& event_id) {
         return tenant + "\n" + event_id;
@@ -197,6 +387,7 @@ private:
             if (rec.feeds_correlation) result.for_correlation.push_back(rec.event);
             result.records_out.push_back(std::move(rec));
         }
+        for (auto& n : poll_silence(receive_ms)) result.notices.push_back(std::move(n));
         return result;
     }
 
@@ -275,8 +466,57 @@ private:
             return;
         }
 
+        const int64_t event_ms = [&]() {
+            if (receive_ms > 0 && view.ts_ms > receive_ms) {
+                const int64_t limit = (receive_ms > INT64_MAX - kClockSkewMs)
+                                          ? INT64_MAX
+                                          : receive_ms + kClockSkewMs;
+                if (view.ts_ms > limit) return receive_ms;
+            }
+            return view.ts_ms;
+        }();
+
         {
             std::lock_guard<std::mutex> lock(mu_);
+            touch_verified_unlocked(view, receive_ms > 0 ? receive_ms : event_ms);
+            if (view.kind == "sensor.heartbeat") {
+                HealthView& hv = health_[health_key(view.tenant, view.sensor_id)];
+                const std::string dk = dedup_key(view.tenant, view.event_id);
+                if (seen_.find(dk) != seen_.end()) {
+                    rec.disposition = "duplicate";
+                    rec.reason = "duplicate";
+                    return;
+                }
+                if (hv.have_heartbeat && receive_ms >= 0 &&
+                    receive_ms - hv.last_heartbeat_ms < kHealthMinIntervalMs) {
+                    hv.excess += 1;
+                    hv.anomaly = true;
+                    seen_[dk] = true;
+                    rec.disposition = "health_suppressed";
+                    rec.reason = "health_rate";
+                    return;
+                }
+                hv.heartbeat_known = true;
+                hv.heartbeat_interval_secs = view.interval_secs;
+                hv.last_heartbeat_ms = receive_ms > 0 ? receive_ms : event_ms;
+                hv.have_heartbeat = true;
+                hv.environment = view.environment;
+                seen_[dk] = true;
+                ++result.health_updates;
+                rec.disposition = "accepted";
+                rec.reason = "heartbeat";
+                rec.has_event = false;
+                rec.feeds_correlation = false;
+                return;
+            }
+            if (view.kind == "ssh.handshake") {
+                const std::string sk = view.tenant + "\n" + view.sensor_id + "\n" + view.session_id;
+                if (!handshake_sessions_.insert(sk).second) {
+                    rec.disposition = "rejected";
+                    rec.reason = "session_kind_repeat";
+                    return;
+                }
+            }
             const std::string dk = dedup_key(view.tenant, view.event_id);
             if (seen_.find(dk) != seen_.end()) {
                 rec.disposition = "duplicate";
@@ -327,16 +567,27 @@ private:
         }
 
         MappedEvent mapped = map_event(view, device_id, receive_ms);
+        if (!mapped.mapped) {
+            rec.disposition = "rejected";
+            rec.reason = "unmapped_kind";
+            return;
+        }
         if (mapped.event.severity != "low" && mapped.event.severity != "medium") {
             rec.disposition = "rejected";
             rec.reason = "severity";
             return;
         }
+        if (view.kind == "ssh.handshake" && view.environment == "production" && !view.hassh.empty()) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ChimeraNotice notice;
+            if (observe_hassh_unlocked(view, event_ms, notice)) result.notices.push_back(std::move(notice));
+        }
         rec.has_event = true;
         rec.event = std::move(mapped.event);
         rec.disposition = "accepted";
         rec.reason = "ok";
-        // TODO(v5.2 item 3): do not feed alerts or response from this path.
+        // TODO(v5.2 item 3): HIGH-A/HIGH-B repeat rules, tenant on CorrEvent,
+        // response playbooks, and mTLS cert-to-device binding.
         rec.feeds_correlation = !mapped.health_only && view.environment == "production";
     }
 };
