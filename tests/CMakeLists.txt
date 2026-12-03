@@ -38,6 +38,7 @@ set(SEAHORSE_TESTS
     test_wire_auth
     test_wire_auth_log
     test_syslog_listener
+    test_rbac
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -156,6 +157,12 @@ if(TARGET test_chimera_ship_e2e)
     target_link_libraries(test_chimera_ship_e2e PRIVATE OpenSSL::Crypto)
     target_compile_definitions(test_chimera_ship_e2e PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_rbac drives RbacManager, which hashes with PBKDF2 and signs with HMAC.
+if(TARGET test_rbac)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(test_rbac PRIVATE OpenSSL::Crypto)
 endif()
 
 # Optional: full unread-key audit (lists every shipped key the code never

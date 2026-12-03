@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -34,7 +35,16 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 #include <iomanip>
 #include <openssl/evp.h>
@@ -156,6 +166,60 @@ inline std::string b64url_decode(const std::string& in) {
 } // namespace jwt_internal
 
 // =============================================================================
+// STORE FILES
+// =============================================================================
+namespace rbac_store {
+
+// Replace `path` with `content`. The content goes to `tmp` (a new file in the
+// same directory), which is renamed over `path` only when every write -- and
+// on POSIX the fsync -- succeeded, so a reader sees the old file or the new
+// one, never a truncated mix. On POSIX the new file keeps the owner and mode
+// of the file it replaces, as the old in-place rewrite did. Returns false,
+// with `path` untouched and `tmp` removed, if any step fails.
+inline bool replace_file(const std::string& path, const std::string& tmp,
+                         const std::string& content) {
+    bool ok = true;
+#ifdef _WIN32
+    {
+        std::ofstream f(tmp, std::ios::out | std::ios::trunc);
+        if (!f.is_open()) return false;
+        f << content;
+        f.close();
+        ok = !f.fail();
+    }
+#else
+    struct stat old_st {};
+    const bool had_old = ::stat(path.c_str(), &old_st) == 0;
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    if (had_old) {
+        // Only root can give a file to another owner (--create-admin run as
+        // root on a store the service account owns); otherwise keep ours.
+        if (::fchown(fd, old_st.st_uid, old_st.st_gid) != 0) { /* not root */ }
+        ok = ::fchmod(fd, old_st.st_mode & 0777) == 0;
+    }
+    size_t done = 0;
+    while (ok && done < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + done, content.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
+        done += static_cast<size_t>(n);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+#endif
+    std::error_code ec;
+    if (ok) {
+        std::filesystem::rename(tmp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) std::filesystem::remove(tmp, ec);
+    return ok;
+}
+
+} // namespace rbac_store
+
+// =============================================================================
 // RBAC MANAGER
 // =============================================================================
 class RbacManager {
@@ -176,6 +240,9 @@ public:
 
     // -------------------------------------------------------------------------
     // USER / TENANT MANAGEMENT
+    // Each change is kept only if it reached the disk: when the store cannot
+    // be written the change is undone and false returned, so --create-admin
+    // reports the failure instead of an account that will not exist.
     // -------------------------------------------------------------------------
     bool create_tenant(const std::string& id, const std::string& display) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -184,7 +251,10 @@ public:
         t.id = id; t.display_name = display;
         t.created_ms = now_ms();
         tenants_[id] = t;
-        save_tenants_locked();
+        if (!save_tenants_locked()) {
+            tenants_.erase(id);
+            return false;
+        }
         return true;
     }
 
@@ -202,7 +272,10 @@ public:
         u.pw_hash = hash_password(u.pw_salt, password);
         u.created_ms = now_ms();
         users_[username] = u;
-        save_users_locked();
+        if (!save_users_locked()) {
+            users_.erase(username);
+            return false;
+        }
         return true;
     }
 
@@ -210,9 +283,13 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = users_.find(username);
         if (it == users_.end()) return false;
+        const User before = it->second;
         it->second.pw_salt = random_hex(16);
         it->second.pw_hash = hash_password(it->second.pw_salt, new_password);
-        save_users_locked();
+        if (!save_users_locked()) {
+            it->second = before;
+            return false;
+        }
         return true;
     }
 
@@ -220,8 +297,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = users_.find(username);
         if (it == users_.end()) return false;
+        const bool was_disabled = it->second.disabled;
         it->second.disabled = true;
-        save_users_locked();
+        if (!save_users_locked()) {
+            it->second.disabled = was_disabled;
+            return false;
+        }
         return true;
     }
 
@@ -266,7 +347,10 @@ public:
         r.tenant_id = it->second.tenant_id;
         r.role = it->second.role;
         r.jwt = issue_token_locked(it->second);
-        save_users_locked();
+        // users.db is not written here. This process read it at start-up, and
+        // rewriting it from that copy deleted accounts created since
+        // (--create-admin) and re-enabled accounts disabled on disk. The login
+        // is recorded in the audit log below.
         lock.unlock();
         audit_locked("login", username, r.tenant_id, source_ip, true, "token issued");
         return r;
@@ -453,9 +537,10 @@ private:
         }
     }
 
-    void save_users_locked() {
-        std::ofstream f(config_.users_file, std::ios::trunc);
-        if (!f.is_open()) return;
+    // Both stores are replaced whole through rbac_store::replace_file(); false
+    // means the file on disk is unchanged.
+    bool save_users_locked() {
+        std::ostringstream f;
         f << "# username|tenant|role|salt|hash|disabled|created|last_login\n";
         for (const auto& kv : users_) {
             const User& u = kv.second;
@@ -464,16 +549,21 @@ private:
               << "|" << (u.disabled ? 1 : 0) << "|" << u.created_ms
               << "|" << u.last_login_ms << "\n";
         }
+        return rbac_store::replace_file(config_.users_file, temp_path(config_.users_file), f.str());
     }
-    void save_tenants_locked() {
-        std::ofstream f(config_.tenants_file, std::ios::trunc);
-        if (!f.is_open()) return;
+    bool save_tenants_locked() {
+        std::ostringstream f;
         f << "# id|display|created|enabled|device_limit\n";
         for (const auto& kv : tenants_) {
             const Tenant& t = kv.second;
             f << t.id << "|" << t.display_name << "|" << t.created_ms
               << "|" << (t.enabled ? 1 : 0) << "|" << t.device_limit << "\n";
         }
+        return rbac_store::replace_file(config_.tenants_file, temp_path(config_.tenants_file), f.str());
+    }
+    // A fresh name per write, in the directory of the file it will replace.
+    std::string temp_path(const std::string& path) const {
+        return path + ".tmp-" + random_hex(8);
     }
 
     void load() {

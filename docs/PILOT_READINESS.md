@@ -224,7 +224,9 @@ A fresh install with an empty `rest_api_token` and `rbac_enabled = false`
 will not start the dashboard/API on a non-loopback bind. That is intentional.
 For a managed pilot, either set a strong static token (single-tenant, RBAC
 off) or enable RBAC, create the first admin with `--create-admin`, and leave
-the static token unset.
+the static token unset. The server reads the users and tenants files only at
+start-up, so restart it after `--create-admin` (or after editing `users.db`)
+for the change to take effect.
 
 ---
 
