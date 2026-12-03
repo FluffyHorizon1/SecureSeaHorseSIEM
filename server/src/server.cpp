@@ -1102,6 +1102,15 @@ void process_deception_batch(const char* data, uint32_t len, AgentSession& sessi
                 " tenant=" + chimera_log_id(rec.tenant));
         }
         // TODO(v5.2 item 3): correlation rules and response actions.
+        for (const auto& note : result.notices) {
+            logger->log(AsyncLogger::INFO,
+                "[CHIMERA] notice=" + chimera_log_id(note.name) +
+                " severity=" + chimera_log_id(note.severity) +
+                " tenant=" + chimera_log_id(note.tenant) +
+                " sensor_id=" + chimera_log_id(note.sensor_id) +
+                " hassh=" + chimera_log_id(note.hassh));
+        }
+        // TODO(v5.2 item 3): HIGH-A/HIGH-B, tenant on CorrEvent, response playbooks.
         if (correlator) {
             for (const auto& ev : result.for_correlation) correlator->ingest(ev);
         }
@@ -1646,8 +1655,31 @@ int main(int argc, char* argv[]) {
     {
         g_chimera_enabled = conf.get_bool("chimera_ingest_enabled", false);
         const std::string enrol_path = conf.get("chimera_enrolment_file", "");
+        const int missed_default = conf.get_int("chimera_heartbeat_missed_periods", 2);
+        const std::string retired = conf.get("chimera_retired_sensors", "");
         if (g_chimera_enabled) {
             chimera_pipeline = std::make_unique<seahorse::chimera::Pipeline>();
+            chimera_pipeline->set_missed_periods("", missed_default);
+            for (const auto& kv : conf.data) {
+                const std::string pfx = "chimera_heartbeat_missed_periods_";
+                if (kv.first.rfind(pfx, 0) == 0 && kv.first.size() > pfx.size()) {
+                    chimera_pipeline->set_missed_periods(
+                        kv.first.substr(pfx.size()), conf.get_int(kv.first, missed_default));
+                }
+            }
+            std::string tok;
+            auto retire_tok = [&](std::string item) {
+                while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+                while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+                const auto slash = item.find('/');
+                if (slash == std::string::npos || slash == 0 || slash + 1 >= item.size()) return;
+                chimera_pipeline->retire_sensor(item.substr(0, slash), item.substr(slash + 1));
+            };
+            for (char c : retired) {
+                if (c == ',') { retire_tok(tok); tok.clear(); }
+                else tok.push_back(c);
+            }
+            retire_tok(tok);
             if (!enrol_path.empty()) {
                 std::string err;
                 const int loaded = chimera_pipeline->load_enrolment_file(enrol_path, err);
@@ -2335,6 +2367,15 @@ int main(int argc, char* argv[]) {
                 if (!g_running) break;
 
                 // Phase 5: Check for feed file updates
+                if (g_chimera_enabled && chimera_pipeline && logger) {
+                    for (const auto& note : chimera_pipeline->poll_silence(wall_clock_ms())) {
+                        logger->log(AsyncLogger::INFO,
+                            "[CHIMERA] notice=" + chimera_log_id(note.name) +
+                            " severity=" + chimera_log_id(note.severity) +
+                            " tenant=" + chimera_log_id(note.tenant) +
+                            " sensor_id=" + chimera_log_id(note.sensor_id));
+                    }
+                }
                 if (threat_intel) {
                     if (threat_intel->check_and_reload()) {
                         logger->log(AsyncLogger::INFO,

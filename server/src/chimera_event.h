@@ -73,6 +73,26 @@ struct EventView {
     uint64_t hq = 0, hd = 0, he = 0, ho = 0, hb = 0;
     bool has_hq = false, has_hd = false, has_he = false, has_ho = false, has_hb = false;
     std::vector<std::string> health_unknown;
+
+    std::string command_context;
+    uint64_t command_n = 0;
+    bool command_truncated = false;
+    bool urls_truncated = false;
+
+    std::string ssh_stage;
+    std::string hassh;
+    bool client_version_truncated = false;
+    bool hassh_algorithms_truncated = false;
+    bool server_host_key_algorithms_truncated = false;
+
+    bool has_kexinit = false;
+    uint64_t kexinit_bytes = 0;
+    bool has_publickey_offers = false;
+    uint64_t publickey_offers = 0;
+    std::string publickey_sha256_joined;
+    bool publickey_sha256_truncated = false;
+
+    uint32_t interval_secs = 0;
 };
 
 struct ValidateResult {
@@ -84,6 +104,7 @@ struct ValidateResult {
 struct MappedEvent {
     CorrEvent event;
     bool health_only = false;
+    bool mapped = true;
 };
 
 namespace event_detail {
@@ -467,6 +488,109 @@ inline std::string utf8_prefix(const std::string& s, size_t max_bytes) {
     return s.substr(0, end);
 }
 
+inline bool hex_n(const std::string& s, size_t n) {
+    if (s.size() != n) return false;
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+inline bool ascii_token(const std::string& s, size_t max_bytes) {
+    if (s.empty() || s.size() > max_bytes) return false;
+    for (unsigned char c : s) {
+        if (c < 0x21u || c > 0x7Eu) return false;
+    }
+    return true;
+}
+
+inline bool flag_true_only(const JVal* v) {
+    return v && v->type == JType::Bool && v->b;
+}
+
+inline size_t scheme_len_at(const std::string& s, size_t i) {
+    static const char* prefs[] = {"https://", "http://", "tftp://", "ftp://"};
+    for (const char* p : prefs) {
+        const size_t n = std::char_traits<char>::length(p);
+        if (i + n <= s.size() && s.compare(i, n, p) == 0) return n;
+    }
+    return 0;
+}
+
+inline std::string restrip_one_url(const std::string& url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string::npos) return url;
+    const size_t auth = scheme + 3;
+    size_t cut = url.size();
+    for (size_t i = auth; i < url.size(); ++i) {
+        if (url[i] == '?' || url[i] == '#') { cut = i; break; }
+    }
+    std::string head = url.substr(0, cut);
+    const auto slash = head.find('/', auth);
+    const size_t host_end = slash == std::string::npos ? head.size() : slash;
+    const auto at = head.find('@', auth);
+    if (at != std::string::npos && at < host_end) head.erase(auth, at + 1 - auth);
+    return head;
+}
+
+inline std::string restrip_urls_in_text(const std::string& line) {
+    std::string out;
+    for (size_t i = 0; i < line.size();) {
+        size_t hit = std::string::npos;
+        for (size_t j = i; j < line.size(); ++j) {
+            if (scheme_len_at(line, j) != 0) { hit = j; break; }
+        }
+        if (hit == std::string::npos) {
+            out.append(line, i, std::string::npos);
+            break;
+        }
+        out.append(line, i, hit - i);
+        size_t end = hit;
+        while (end < line.size()) {
+            const unsigned char c = static_cast<unsigned char>(line[end]);
+            if (c <= 0x20u || c == '"' || c == '\'' || c == '<' || c == '>') break;
+            ++end;
+        }
+        out += restrip_one_url(line.substr(hit, end - hit));
+        i = end;
+    }
+    return out;
+}
+
+inline bool absolute_decoy_url(const std::string& url) {
+    if (url.empty() || url.size() > 256) return false;
+    if (scheme_len_at(url, 0) == 0) return false;
+    if (url.find('?') != std::string::npos || url.find('#') != std::string::npos) return false;
+    const auto scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    const size_t auth = scheme + 3;
+    if (auth >= url.size()) return false;
+    const auto slash = url.find('/', auth);
+    const size_t host_end = slash == std::string::npos ? url.size() : slash;
+    if (host_end == auth) return false;
+    if (url.find('@', auth) < host_end) return false;
+    return restrip_one_url(url) == url;
+}
+
+inline std::string sanitise_client_version(const std::string& in) {
+    std::string out;
+    size_t i = 0;
+    while (i < in.size()) {
+        uint32_t cp = 0;
+        const size_t before = i;
+        if (!json_detail::decode_utf8(in, i, cp)) {
+            json_detail::append_utf8(out, 0xFFFDu);
+            if (i == before) ++i;
+            continue;
+        }
+        const bool ctrl = cp < 0x20u || cp == 0x7Fu || (cp >= 0x80u && cp <= 0x9Fu);
+        const bool bidi = cp == 0x61Cu || cp == 0x200Eu || cp == 0x200Fu ||
+                          (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2066u && cp <= 0x2069u);
+        json_detail::append_utf8(out, (ctrl || bidi) ? 0xFFFDu : cp);
+    }
+    return out;
+}
+
 inline std::string note_key(const std::string& k) {
     std::string o;
     for (unsigned char c : k) {
@@ -607,8 +731,8 @@ inline ValidateResult validate_event(const JVal& root) {
     r.view.session_id = session_id->str;
     r.view.tenant = tenant->str;
 
-    const bool health = r.view.kind == "sensor.health";
-    if (health) {
+    const bool sensor_wide = r.view.kind == "sensor.health" || r.view.kind == "sensor.heartbeat";
+    if (sensor_wide) {
         if (r.view.decoy != "sensor" || r.view.profile != "sensor" ||
             r.view.src_ip != "0.0.0.0" || r.view.src_port != 0 ||
             r.view.dst_ip != "0.0.0.0" || r.view.dst_port != 0) {
@@ -748,8 +872,8 @@ inline ValidateResult validate_event(const JVal& root) {
         r.view.has_password = true;
     } else if (r.view.kind == "session.end") {
         if (!j_keys_allowed(*data, {"reason", "duration_ms", "bytes_in", "bytes_out", "auth_attempts",
-                                    "raw_input", "telnet", "http", "events_dropped_oversized"})) {
-            r.error = "unknown_field";
+                                    "raw_input", "telnet", "http", "ssh", "events_dropped_oversized"})) {
+            r.error = "fields_outside_supported_revs";
             return r;
         }
         const JVal* reason = j_get(*data, "reason");
@@ -808,6 +932,65 @@ inline ValidateResult validate_event(const JVal& root) {
                 k->type != JType::String || !token_id(k->str, 1, 128)) {
                 r.error = "raw_input";
                 return r;
+            }
+        }
+        if (r.view.decoy == "ssh") {
+            if (!b64->str.empty() || capb != 0 || !sha->str.empty() || rh) {
+                r.error = "raw_input";
+                return r;
+            }
+        }
+        if (const JVal* ssh = j_get(*data, "ssh")) {
+            if (r.view.decoy != "ssh" || ssh->type != JType::Object ||
+                !j_keys_allowed(*ssh, {"kexinit_bytes", "publickey_offers", "publickey_sha256",
+                                       "publickey_sha256_truncated"})) {
+                r.error = "fields_outside_supported_revs";
+                return r;
+            }
+            uint64_t kex = 0;
+            if (!need_u(*ssh, "kexinit_bytes", kU32Max, kex, true) || kex < 1) {
+                r.error = "kexinit_bytes";
+                return r;
+            }
+            r.view.has_kexinit = true;
+            r.view.kexinit_bytes = kex;
+            if (const JVal* offers = j_get(*ssh, "publickey_offers")) {
+                uint64_t n = 0;
+                if (!j_u64(*offers, kU32Max, n) || n < 1) { r.error = "publickey_offers"; return r; }
+                r.view.has_publickey_offers = true;
+                r.view.publickey_offers = n;
+            }
+            if (const JVal* keys = j_get(*ssh, "publickey_sha256")) {
+                if (!r.view.has_publickey_offers || keys->type != JType::Array || keys->arr.empty() ||
+                    keys->arr.size() > 8) {
+                    r.error = "publickey_sha256";
+                    return r;
+                }
+                std::string prev;
+                std::string joined;
+                for (const JVal& item : keys->arr) {
+                    if (item.type != JType::String || !hex_n(item.str, 64) ||
+                        (!prev.empty() && item.str <= prev)) {
+                        r.error = "publickey_sha256";
+                        return r;
+                    }
+                    if (!joined.empty()) joined.push_back(',');
+                    joined += item.str;
+                    prev = item.str;
+                }
+                r.view.publickey_sha256_joined = std::move(joined);
+            }
+            if (const JVal* tr = j_get(*ssh, "publickey_sha256_truncated")) {
+                if (!flag_true_only(tr) || !r.view.has_publickey_offers) {
+                    r.error = "publickey_sha256_truncated";
+                    return r;
+                }
+                const JVal* keys = j_get(*ssh, "publickey_sha256");
+                if (!keys || keys->type != JType::Array || keys->arr.size() != 8) {
+                    r.error = "publickey_sha256_truncated";
+                    return r;
+                }
+                r.view.publickey_sha256_truncated = true;
             }
         }
         if (const JVal* tel = j_get(*data, "telnet")) {
@@ -914,7 +1097,7 @@ inline ValidateResult validate_event(const JVal& root) {
         if (const JVal* ht = j_get(*data, "headers_truncated")) {
             if (ht->type != JType::Bool) { r.error = "headers"; return r; }
         }
-    } else if (health) {
+    } else if (r.view.kind == "sensor.health") {
         static const char* counters[] = {
             "events_dropped_queue_full", "events_dropped_daily_cap", "events_dropped_error",
             "events_dropped_oversized_unreported", "events_dropped_budget"
@@ -941,6 +1124,106 @@ inline ValidateResult validate_event(const JVal& root) {
             else { r.view.hb = kv.second.uval; r.view.has_hb = true; }
         }
         if (known < 1) { r.error = "sensor_health_empty"; return r; }
+    } else if (r.view.kind == "sensor.heartbeat") {
+        if (data->obj.size() != 1 || !j_keys_allowed(*data, {"interval_secs"})) {
+            r.error = "fields_outside_supported_revs";
+            return r;
+        }
+        uint64_t interval = 0;
+        if (!need_u(*data, "interval_secs", 86400, interval, true) || interval < 300) {
+            r.error = "interval_secs";
+            return r;
+        }
+        r.view.interval_secs = static_cast<uint32_t>(interval);
+    } else if (r.view.kind == "command.attempt") {
+        if (r.view.decoy != "telnet" ||
+            !j_keys_allowed(*data, {"context", "command", "line", "truncated", "urls", "urls_truncated"})) {
+            r.error = "fields_outside_supported_revs";
+            return r;
+        }
+        const JVal* context = j_get(*data, "context");
+        const JVal* line = j_get(*data, "line");
+        uint64_t cmdn = 0;
+        if (!context || context->type != JType::String || context->str != "telnet_login") {
+            r.error = "context";
+            return r;
+        }
+        if (!need_u(*data, "command", kU32Max, cmdn, true) || cmdn < 1) { r.error = "command"; return r; }
+        if (!line || line->type != JType::String || line->str.size() > 1024) { r.error = "line"; return r; }
+        if (const JVal* tr = j_get(*data, "truncated")) {
+            if (!flag_true_only(tr)) { r.error = "truncated"; return r; }
+            r.view.command_truncated = true;
+        }
+        if (const JVal* urls = j_get(*data, "urls")) {
+            if (urls->type != JType::Array || urls->arr.empty() || urls->arr.size() > 8) {
+                r.error = "urls";
+                return r;
+            }
+            for (const JVal& u : urls->arr) {
+                if (u.type != JType::String || !absolute_decoy_url(u.str)) { r.error = "urls"; return r; }
+            }
+        }
+        if (const JVal* tr = j_get(*data, "urls_truncated")) {
+            if (!flag_true_only(tr)) { r.error = "urls_truncated"; return r; }
+            r.view.urls_truncated = true;
+        }
+        r.view.command_context = context->str;
+        r.view.command_n = cmdn;
+    } else if (r.view.kind == "ssh.handshake") {
+        if (r.view.decoy != "ssh" ||
+            !j_keys_allowed(*data, {"stage", "client_version", "client_version_truncated", "hassh",
+                                    "hassh_algorithms", "hassh_algorithms_truncated",
+                                    "server_host_key_algorithms", "server_host_key_algorithms_truncated"})) {
+            r.error = "fields_outside_supported_revs";
+            return r;
+        }
+        const JVal* stage = j_get(*data, "stage");
+        const JVal* ver = j_get(*data, "client_version");
+        if (!stage || stage->type != JType::String || (stage->str != "version" && stage->str != "kexinit")) {
+            r.error = "stage";
+            return r;
+        }
+        if (!ver || ver->type != JType::String) { r.error = "client_version"; return r; }
+        const std::string clean = sanitise_client_version(ver->str);
+        if (clean.size() > 255 || clean.rfind("SSH-", 0) != 0) { r.error = "client_version"; return r; }
+        r.view.ssh_stage = stage->str;
+        if (const JVal* tr = j_get(*data, "client_version_truncated")) {
+            if (!flag_true_only(tr)) { r.error = "client_version_truncated"; return r; }
+            r.view.client_version_truncated = true;
+        }
+        const bool kex = stage->str == "kexinit";
+        const JVal* hassh = j_get(*data, "hassh");
+        const JVal* algs = j_get(*data, "hassh_algorithms");
+        if (kex) {
+            if (!hassh || hassh->type != JType::String || !hex_n(hassh->str, 32) ||
+                !algs || algs->type != JType::String || !ascii_token(algs->str, 2048)) {
+                r.error = "hassh";
+                return r;
+            }
+            r.view.hassh = hassh->str;
+        } else if (hassh || algs || j_get(*data, "hassh_algorithms_truncated") ||
+                   j_get(*data, "server_host_key_algorithms") ||
+                   j_get(*data, "server_host_key_algorithms_truncated")) {
+            r.error = "fields_outside_supported_revs";
+            return r;
+        }
+        if (const JVal* tr = j_get(*data, "hassh_algorithms_truncated")) {
+            if (!kex || !algs || !flag_true_only(tr)) { r.error = "hassh_algorithms_truncated"; return r; }
+            r.view.hassh_algorithms_truncated = true;
+        }
+        if (const JVal* host = j_get(*data, "server_host_key_algorithms")) {
+            if (!kex || host->type != JType::String || !ascii_token(host->str, 1024)) {
+                r.error = "server_host_key_algorithms";
+                return r;
+            }
+        }
+        if (const JVal* tr = j_get(*data, "server_host_key_algorithms_truncated")) {
+            if (!j_get(*data, "server_host_key_algorithms") || !flag_true_only(tr)) {
+                r.error = "server_host_key_algorithms_truncated";
+                return r;
+            }
+            r.view.server_host_key_algorithms_truncated = true;
+        }
     } else {
         r.error = "unknown_kind";
         return r;
@@ -993,6 +1276,23 @@ inline void strip_event(JVal& root) {
             }
         }
     }
+    if (k == "command.attempt") {
+        if (JVal* line = j_get_mut(*data, "line")) {
+            if (line->type == JType::String) line->str = restrip_urls_in_text(line->str);
+        }
+        if (JVal* urls = j_get_mut(*data, "urls")) {
+            if (urls->type == JType::Array) {
+                for (JVal& u : urls->arr) {
+                    if (u.type == JType::String) u.str = restrip_one_url(u.str);
+                }
+            }
+        }
+    }
+    if (k == "ssh.handshake") {
+        if (JVal* ver = j_get_mut(*data, "client_version")) {
+            if (ver->type == JType::String) ver->str = sanitise_client_version(ver->str);
+        }
+    }
     if (k == "sensor.health") {
         std::vector<std::pair<std::string, JVal>> keep;
         for (auto& kv : data->obj) {
@@ -1020,6 +1320,10 @@ inline MappedEvent map_event(const EventView& v, int32_t device_id, int64_t rece
         if (v.ts_ms > limit) m.event.timestamp_ms = receive_ms;
     }
     m.health_only = v.kind == "sensor.health";
+    if (v.kind == "sensor.heartbeat") {
+        m.mapped = false;
+        return m;
+    }
     if (m.health_only) {
         m.event.category = "deception.sensor.health";
         m.event.severity = "low";
@@ -1030,19 +1334,29 @@ inline MappedEvent map_event(const EventView& v, int32_t device_id, int64_t rece
         m.event.category = "deception.session.rejected";
         m.event.severity = "low";
     } else if (v.kind == "auth.attempt") {
-        m.event.category = v.password_length > 0 ? "deception.auth.credential"
-                                                 : "deception.auth.attempt";
+        if (v.method == "ssh_password" || v.method == "ssh_keyboard_interactive") {
+            m.event.category = "deception.auth.attempt";
+        } else {
+            m.event.category = v.password_length > 0 ? "deception.auth.credential"
+                                                     : "deception.auth.attempt";
+        }
         m.event.severity = "medium";
         m.event.target_user = utf8_prefix(v.username, kUserMax);
     } else if (v.kind == "session.end") {
         m.event.category = "deception.session.end";
         m.event.severity = "low";
+    } else if (v.kind == "command.attempt") {
+        m.event.category = "deception.command.attempt";
+        m.event.severity = "medium";
+    } else if (v.kind == "ssh.handshake") {
+        m.event.category = "deception.ssh.handshake";
+        m.event.severity = "low";
     } else if (v.kind == "http.request") {
         m.event.category = "deception.http.request";
         m.event.severity = "low";
     } else {
-        m.event.category = "deception." + v.kind;
-        m.event.severity = "low";
+        m.mapped = false;
+        return m;
     }
     if (!m.health_only) {
         m.event.machine_ip = v.dst_ip;
@@ -1101,6 +1415,26 @@ inline MappedEvent map_event(const EventView& v, int32_t device_id, int64_t rece
         add_n("auth_attempts", v.auth_attempts);
         if (v.has_edo && v.events_dropped_oversized > 0)
             add_n("events_dropped_oversized", static_cast<int64_t>(v.events_dropped_oversized));
+        if (v.has_kexinit) add_n("kexinit_bytes", static_cast<int64_t>(v.kexinit_bytes));
+        if (v.has_publickey_offers)
+            add_n("publickey_offers", static_cast<int64_t>(v.publickey_offers));
+        if (!v.publickey_sha256_joined.empty())
+            add_s("publickey_sha256", v.publickey_sha256_joined, true);
+        if (v.publickey_sha256_truncated) add_s("publickey_sha256_truncated", "true", false);
+    }
+    if (v.kind == "command.attempt") {
+        add_s("context", v.command_context, false);
+        add_n("command", static_cast<int64_t>(v.command_n));
+        if (v.command_truncated) add_s("truncated", "true", false);
+        if (v.urls_truncated) add_s("urls_truncated", "true", false);
+    }
+    if (v.kind == "ssh.handshake") {
+        add_s("stage", v.ssh_stage, false);
+        if (!v.hassh.empty()) add_s("hassh", v.hassh, false);
+        if (v.client_version_truncated) add_s("client_version_truncated", "true", false);
+        if (v.hassh_algorithms_truncated) add_s("hassh_algorithms_truncated", "true", false);
+        if (v.server_host_key_algorithms_truncated)
+            add_s("server_host_key_algorithms_truncated", "true", false);
     }
     if (v.kind == "http.request") {
         add_s("method", v.method, true);

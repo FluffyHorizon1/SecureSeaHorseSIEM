@@ -696,6 +696,249 @@ int main() {
         CHECK(er.ok);
         CHECK(er.view.ts_ms == 0);
         (void)ms;
+        MappedEvent past = map_event(er.view, dev, 10000);
+        CHECK(past.event.timestamp_ms == 0);
+    }
+
+    // Follow-ups: command.attempt, ssh, heartbeat, explicit mapping.
+    {
+        auto bad_cmd = [](const char* data) {
+            return !must_parse(minimal("command.attempt", data)).ok;
+        };
+        CHECK(bad_cmd("{\"context\":\"shell\",\"command\":1,\"line\":\"id\"}"));
+        CHECK(bad_cmd("{\"context\":\"telnet_login\",\"command\":0,\"line\":\"id\"}"));
+        CHECK(bad_cmd("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"id\",\"truncated\":false}"));
+        CHECK(bad_cmd("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"id\",\"urls\":[\"file:///tmp/a\"]}"));
+        CHECK(bad_cmd("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"id\",\"urls\":[\"http://user@198.51.100.9/a\"]}"));
+        CHECK(bad_cmd("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"id\",\"extra\":1}"));
+        CHECK(must_parse(minimal("command.attempt",
+            "{\"context\":\"telnet_login\",\"command\":1,\"line\":\"id\",\"extra\":1}")).error ==
+              "fields_outside_supported_revs");
+        std::string long_line(1025, 'b');
+        CHECK(!must_parse(minimal("command.attempt",
+            ("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"" + long_line + "\"}").c_str())).ok);
+        std::string ok_line(1024, 'b');
+        CHECK(must_parse(minimal("command.attempt",
+            ("{\"context\":\"telnet_login\",\"command\":1,\"line\":\"" + ok_line + "\"}").c_str())).ok);
+
+        const std::string cmd = minimal(
+            "command.attempt",
+            "{\"context\":\"telnet_login\",\"command\":2,\"line\":\"wget http://user:pass@198.51.100.2/a?x=1#f\","
+            "\"truncated\":true,\"urls\":[\"http://198.51.100.2/a\"],\"urls_truncated\":true}");
+        ValidateResult cv = must_parse(cmd);
+        CHECK(cv.ok);
+        MappedEvent cm = map_event(cv.view, dev, 0);
+        CHECK(cm.mapped);
+        CHECK(cm.event.category == "deception.command.attempt");
+        CHECK(cm.event.severity == "medium");
+        CHECK(cm.event.severity != "high" && cm.event.severity != "critical");
+        CHECK(cm.event.detail.find("wget") == std::string::npos);
+        CHECK(cm.event.detail.find("\"line\"") == std::string::npos);
+        JsonParse cp = parse_json(cmd);
+        CHECK(cp.ok);
+        strip_event(cp.value);
+        const std::string stored = jcs(cp.value);
+        CHECK(stored.find("user:pass") == std::string::npos);
+        CHECK(stored.find("?x=1") == std::string::npos);
+        CHECK(stored.find("#f") == std::string::npos);
+        CHECK(stored.find("http://198.51.100.2/a") != std::string::npos);
+
+        EventView unmapped;
+        unmapped.kind = "not.a.kind";
+        unmapped.event_id = "01a22379-f97e-70d0-aba1-66dd2431755d";
+        unmapped.tenant = "scs";
+        unmapped.sensor_id = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
+        unmapped.session_id = "01a22379-f95c-710a-8918-45bbf10579c0";
+        MappedEvent um = map_event(unmapped, dev, 0);
+        CHECK(!um.mapped);
+        CHECK(must_parse(minimal("not.a.kind", "{}")).error == "unknown_kind");
+
+        ValidateResult ssh_pw = must_parse(minimal(
+            "auth.attempt",
+            "{\"attempt\":1,\"method\":\"ssh_password\",\"username\":{\"text\":\"root\"},"
+            "\"password\":{\"mode\":\"none\",\"length\":4},\"success\":false}",
+            "lab", "ssh", "openssh"));
+        CHECK(ssh_pw.ok);
+        MappedEvent sp = map_event(ssh_pw.view, dev, 0);
+        CHECK(sp.event.category == "deception.auth.attempt");
+        CHECK(sp.event.severity == "medium");
+        ValidateResult other = must_parse(minimal(
+            "auth.attempt",
+            "{\"attempt\":1,\"method\":\"custom_gate\",\"username\":{\"text\":\"root\"},"
+            "\"password\":{\"mode\":\"none\",\"length\":4},\"success\":false}"));
+        CHECK(other.ok);
+        MappedEvent op = map_event(other.view, dev, 0);
+        CHECK(op.event.category == "deception.auth.credential");
+        CHECK(op.event.severity == "medium");
+
+        const char* ssh_end =
+            "{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":8,\"sha256\":\"\"},"
+            "\"ssh\":{\"kexinit_bytes\":40}}";
+        CHECK(must_parse(minimal("session.end", ssh_end, "lab", "ssh", "openssh")).ok);
+        CHECK(!must_parse(minimal("session.end",
+            "{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":8,\"sha256\":\"\"},"
+            "\"ssh\":{\"kexinit_bytes\":0}}", "lab", "ssh", "openssh")).ok);
+        CHECK(!must_parse(minimal("session.end",
+            "{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"YQ==\",\"captured_bytes\":1,\"total_bytes\":8,\"sha256\":\"\"},"
+            "\"ssh\":{\"kexinit_bytes\":40}}", "lab", "ssh", "openssh")).ok);
+        CHECK(must_parse(minimal("session.end", ssh_end, "lab", "telnet", "generic-router")).error ==
+              "fields_outside_supported_revs");
+        CHECK(must_parse(minimal("session.end",
+            "{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":8,\"sha256\":\"\"},"
+            "\"ssh\":{\"kexinit_bytes\":40,\"publickey_offers\":2,"
+            "\"publickey_sha256\":[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+            "\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"]}}",
+            "lab", "ssh", "openssh")).ok);
+        CHECK(!must_parse(minimal("session.end",
+            "{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":8,\"sha256\":\"\"},"
+            "\"ssh\":{\"kexinit_bytes\":40,\"publickey_offers\":1,"
+            "\"publickey_sha256\":[\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+            "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]}}",
+            "lab", "ssh", "openssh")).ok);
+
+        uint8_t seed[32];
+        std::vector<uint8_t> seed_bytes;
+        const JVal* seed_hex = at(*at(fix, "test_key"), "seed_hex");
+        CHECK(seed_hex && from_hex(seed_hex->str, seed_bytes) && seed_bytes.size() == 32);
+        if (seed_bytes.size() == 32) std::memcpy(seed, seed_bytes.data(), 32);
+        auto sign_raw = [&](std::string raw) {
+            JsonParse body = parse_json(raw);
+            CHECK(body.ok);
+            uint8_t sig[64] = {};
+            if (body.ok) CHECK(sign_msg(seed, signing_input(body.value), sig));
+            return body.ok ? with_sig(body.value, "test-only-k1", sig) : std::string();
+        };
+        auto unique = [](std::string raw, unsigned n) {
+            char eid[40];
+            char sid[40];
+            std::snprintf(eid, sizeof eid, "01a22379-f97e-70d0-aba1-%012x", n);
+            std::snprintf(sid, sizeof sid, "01a22379-f95c-710a-8918-%012x", n);
+            const auto ep = raw.find("01a22379-f97e-70d0-aba1-66dd2431755d");
+            const auto sp = raw.find("01a22379-f95c-710a-8918-45bbf10579c0");
+            if (ep != std::string::npos) raw.replace(ep, 36, eid);
+            if (sp != std::string::npos) raw.replace(sp, 36, sid);
+            return raw;
+        };
+
+        Pipeline pipe;
+        CHECK(pipe.enrol_test_only_label("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+                                         "test-only-k1", kChimeraTestOnlyPubkey) == EnrolError::Ok);
+        int notices = 0;
+        for (int n = 1; n <= 10; ++n) {
+            char ip[32];
+            std::snprintf(ip, sizeof ip, "203.0.113.%d", n);
+            std::string raw = unique(minimal(
+                "ssh.handshake",
+                "{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\\u0001\","
+                "\"hassh\":\"0123456789abcdef0123456789abcdef\","
+                "\"hassh_algorithms\":\"curve25519;aes128-ctr;hmac-sha2;none\","
+                "\"client_version_truncated\":true}",
+                "production", "ssh", "openssh", ip, 22, "198.51.100.2", 22), static_cast<unsigned>(n));
+            IngestResult ir = pipe.ingest(batch_of(1988090721, n, 1000000, {sign_raw(raw)}), 1000000);
+            CHECK(ir.accepted == 1);
+            CHECK(ir.for_correlation.size() == 1);
+            CHECK(ir.for_correlation[0].severity == "low");
+            CHECK(ir.for_correlation[0].category == "deception.ssh.handshake");
+            CHECK(ir.for_correlation[0].detail.find("SSH-2.0") == std::string::npos);
+            CHECK(ir.records_out[0].stripped.find("\\u0001") == std::string::npos);
+            notices += static_cast<int>(ir.notices.size());
+            if (!ir.notices.empty()) {
+                CHECK(ir.notices[0].severity == "medium");
+                CHECK(ir.notices[0].name == "deception.ssh.hassh");
+                CHECK(!ir.notices[0].feeds_correlation);
+            }
+        }
+        CHECK(notices == 1);
+        std::string again = unique(minimal(
+            "ssh.handshake",
+            "{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\","
+            "\"hassh\":\"0123456789abcdef0123456789abcdef\","
+            "\"hassh_algorithms\":\"curve25519;aes128-ctr;hmac-sha2;none\"}",
+            "production", "ssh", "openssh", "203.0.113.11", 22, "198.51.100.2", 22), 11);
+        IngestResult more = pipe.ingest(batch_of(1988090721, 11, 1000000, {sign_raw(again)}), 1000000);
+        CHECK(more.notices.empty());
+        CHECK(more.for_correlation[0].severity != "critical");
+
+        std::string second = unique(minimal(
+            "ssh.handshake",
+            "{\"stage\":\"version\",\"client_version\":\"SSH-2.0-x\"}",
+            "production", "ssh", "openssh"), 1);
+        IngestResult rep = pipe.ingest(batch_of(1988090721, 12, 1000000, {sign_raw(second)}), 1000000);
+        CHECK(rep.records_out[0].reason == "session_kind_repeat");
+        CHECK(rep.for_correlation.empty());
+
+        pipe.prefill_hassh_slots("scs", 4096);
+        std::string overflow = unique(minimal(
+            "ssh.handshake",
+            "{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\","
+            "\"hassh\":\"ffffffffffffffffffffffffffffffff\","
+            "\"hassh_algorithms\":\"curve25519;aes128-ctr;hmac-sha2;none\"}",
+            "production", "ssh", "openssh", "203.0.113.20", 22, "198.51.100.2", 22), 20);
+        IngestResult ov = pipe.ingest(batch_of(1988090721, 13, 1000000, {sign_raw(overflow)}), 1000000);
+        CHECK(ov.accepted == 1);
+        CHECK(ov.notices.empty());
+        CHECK(pipe.hassh_overflow_count("scs") >= 1);
+
+        const std::string hb = sign_raw(unique(minimal(
+            "sensor.heartbeat", "{\"interval_secs\":300}", "production", "sensor", "sensor",
+            "0.0.0.0", 0, "0.0.0.0", 0), 30));
+        IngestResult h1 = pipe.ingest(batch_of(1988090721, 30, 1000000, {hb}), 1000000);
+        CHECK(h1.accepted == 1);
+        CHECK(!h1.records_out[0].has_event);
+        CHECK(h1.for_correlation.empty());
+        CHECK(h1.records_out[0].reason == "heartbeat");
+        HealthView hv;
+        CHECK(pipe.health("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93", hv));
+        CHECK(hv.heartbeat_known);
+        CHECK(hv.heartbeat_interval_secs == 300);
+        const std::string hb2 = sign_raw(unique(minimal(
+            "sensor.heartbeat", "{\"interval_secs\":300}", "production", "sensor", "sensor",
+            "0.0.0.0", 0, "0.0.0.0", 0), 31));
+        IngestResult h2 = pipe.ingest(batch_of(1988090721, 31, 1030000, {hb2}), 1030000);
+        CHECK(h2.health_suppressed == 1);
+        CHECK(pipe.poll_silence(1929999).empty());
+        auto silent = pipe.poll_silence(1930000);
+        CHECK(silent.size() == 1);
+        CHECK(silent[0].name == "deception.sensor.silent");
+        CHECK(silent[0].severity == "low");
+        CHECK(!silent[0].feeds_correlation);
+        CHECK(pipe.poll_silence(1930000).empty());
+        const std::string beat = sign_raw(unique(minimal(
+            "session.start", "{\"transport\":\"tcp\"}", "lab"), 40));
+        CHECK(pipe.ingest(batch_of(1988090721, 40, 2000000, {beat}), 2000000).accepted == 1);
+        CHECK(pipe.poll_silence(2000000).empty());
+
+        Pipeline quiet;
+        CHECK(quiet.poll_silence(999999999).empty());
+        const std::string unsigned_hb = unique(minimal(
+            "sensor.heartbeat", "{\"interval_secs\":300}", "production", "sensor", "sensor",
+            "0.0.0.0", 0, "0.0.0.0", 0), 50);
+        IngestResult uq = quiet.ingest(batch_of(1988090721, 1, 1, {unsigned_hb}), 1);
+        CHECK(uq.quarantined == 1);
+        CHECK(quiet.poll_silence(999999999).empty());
+
+        Pipeline retired;
+        CHECK(retired.enrol_test_only_label("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+                                            "test-only-k1", kChimeraTestOnlyPubkey) == EnrolError::Ok);
+        CHECK(retired.ingest(batch_of(1988090721, 1, 1000, {hb}), 1000).accepted == 1);
+        retired.retire_sensor("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93");
+        CHECK(retired.poll_silence(1000 + 900000).empty());
+
+        CHECK(!must_parse(minimal("sensor.heartbeat", "{\"interval_secs\":299}", "lab", "sensor",
+                                  "sensor", "0.0.0.0", 0, "0.0.0.0", 0)).ok);
+        CHECK(!must_parse(minimal("sensor.heartbeat", "{\"interval_secs\":300,\"extra\":1}", "lab",
+                                  "sensor", "sensor", "0.0.0.0", 0, "0.0.0.0", 0)).ok);
+        CHECK(!must_parse(minimal("ssh.handshake",
+                                  "{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\","
+                                  "\"hassh\":\"0123456789abcdef0123456789abcdef\","
+                                  "\"hassh_algorithms\":\"curve25519;aes128-ctr;hmac-sha2;none\","
+                                  "\"hassh_algorithms_truncated\":false}",
+                                  "lab", "ssh", "openssh")).ok);
     }
 
     TEST_MAIN_RETURN();
