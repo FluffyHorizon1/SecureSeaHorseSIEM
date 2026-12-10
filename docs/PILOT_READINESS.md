@@ -133,6 +133,22 @@ A typical lab install (from the User Manual) still applies for bringing the
 binary up; the difference here is that we own the server host, the certs, the
 database, and the proxy, and the partner only installs the agent we issue.
 
+**Installed unit and `server.conf` paths.** `installer/install_linux.sh`
+writes `seahorse-server.service` with `ProtectSystem=strict` and
+`ReadWritePaths` set to `/opt/seahorse/server/logs` and
+`/opt/seahorse/server/data` only. The process can write under those two
+directories. The working directory is `/opt/seahorse/server`, which is not
+writable. A deployment `server.conf` must use absolute paths for every file
+the server writes (`log_file`, `csv_output`, `alert_log`, and the RBAC store
+paths) so they sit under `logs/` or `data/`. For example
+`log_file = /opt/seahorse/server/logs/server.log` and
+`csv_output = /opt/seahorse/server/data/s_log.csv`. Certificate and rules
+paths are read-only and may stay relative.
+
+**Config values and `#`.** `load_config` keeps the text before the first `#`
+on each line and drops the rest. A `#` inside a token, password, or path
+truncates that value. Put comments on their own lines.
+
 ---
 
 ## 5. Security posture
@@ -170,14 +186,16 @@ These are open, documented limitations, not things to hand-wave in a partner
 conversation:
 
 - **Device id is bound to the client certificate; tenant id is not.**
-  `mtls_device_bind` defaults to `enforce`: the server derives `device_id`
-  from the peer cert (DNS SAN `device-<id>.agent.seahorse`, URI SAN
-  `urn:seahorse:device:<id>`, or CN `device-<id>` / `<id>`) and drops a
-  payload that claims another id. Certs minted as `CN=seahorse-client` are
-  refused until reissued or the key is set to `warn` (or `off`) for the
-  migration window. The certificate still has no `tenant_id`, and queries
-  are not tenant-filtered. Mitigation for a pilot: one partner per server
-  process, one client cert per host, CA kept private.
+  `mtls_device_bind` defaults to `enforce`, and the shipped `server.conf`
+  sets `enforce`. The server derives `device_id` from the peer cert (DNS SAN
+  `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`, or CN
+  `device-<id>` / `<id>`) and drops a payload that claims another id. Certs
+  minted as `CN=seahorse-client` are refused until reissued. `warn` and
+  `off` are explicit opt-outs for that reissue window: set one of those,
+  reissue, then set `enforce` again. The certificate still has no
+  `tenant_id`, and queries are not tenant-filtered. Mitigation for a pilot:
+  one partner per server process, one client cert per host, CA kept private,
+  and leave the key at `enforce`.
 - **Protocol v1 (CRC32) is rejected unless `allow_protocol_v1` is set.**
   The default is false: a v1 header drops the connection. v2 packets are
   HMAC-checked at every payload length, and a failed HMAC key derivation
@@ -329,6 +347,12 @@ checked and no **No-go** item is still open.
       least-privilege role.
 - [ ] Agent port 65432 is firewalled to the agreed range; HMAC is on; we
       issue unique client certs; the CA key is not on the partner site.
+- [ ] `mtls_device_bind` is `enforce` (the shipped default). Each client
+      certificate carries that agent's device id. `warn` or `off` is set
+      only as a documented opt-out while certificates are reissued.
+- [ ] Writable paths in the deployment `server.conf` are absolute and sit
+      under the unit's `logs/` and `data/` directories. No secret or path
+      value contains `#` (the parser truncates at the first `#`).
 - [ ] REST is loopback-bound and only reachable via an HTTPS reverse proxy
       from agreed operator / SOC addresses. CORS is not `*`.
 - [ ] Auth is fail-closed: either a strong unique `rest_api_token` (RBAC
@@ -371,3 +395,4 @@ checked and no **No-go** item is still open.
 | Date (Europe/London) | Notes |
 |---|---|
 | 2026-11-27 | First draft on `docs/pilot-readiness`, based on `v5.1.1-prep`, User Manual §§2 / 3.4 / 11 / 12, the 26 Nov hardening branches, and `docs/THREAT_MODEL.md` on `security/threat-model-v511`. No customer or pricing facts. SLA/support left **TBD**. |
+| 2026-12-10 | Shipped `mtls_device_bind` is `enforce`, with `warn` and `off` as explicit opt-outs. Deployment `server.conf` writable paths are absolute under the unit's `logs/` and `data/` directories. Config values are truncated at the first `#`. |
