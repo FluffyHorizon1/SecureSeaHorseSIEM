@@ -136,17 +136,41 @@ def main() -> int:
                 print(f"  {row}")
         return 1
 
-    # Shipped server.conf stays warn for the cert-reissue window. The code
-    # default when the key is absent is enforce; this assignment must not drift.
+    # Shipped server.conf is enforce. The code default when the key is absent
+    # is the same value. warn and off are explicit opt-outs and must not be
+    # the value a fresh install copies in.
     server_conf = root / "server" / "config" / "server.conf"
     bind = {k: v for k, v, _ in conf_assignments(server_conf)}.get("mtls_device_bind")
-    if bind != "warn":
-        print(f"\nFAIL: server/config/server.conf mtls_device_bind must be warn "
-              f"(cert-reissue window), got {bind!r}")
+    if bind != "enforce":
+        print(f"\nFAIL: server/config/server.conf mtls_device_bind must be enforce "
+              f"(shipped default), got {bind!r}")
+        return 1
+
+    # The Linux installer and the Windows package copy this file. They do not
+    # write their own mtls_device_bind assignment. The Linux unit allows
+    # writes only under logs/ and data/.
+    linux_installer = (root / "installer" / "install_linux.sh").read_text(errors="replace")
+    windows_installer = (root / "installer" / "installer_windows.nsi").read_text(errors="replace")
+    assign_rx = re.compile(r"(?m)^[ \t]*mtls_device_bind[ \t]*=")
+    if "server/config/server.conf" not in linux_installer:
+        print("\nFAIL: install_linux.sh must copy server/config/server.conf")
+        return 1
+    if assign_rx.search(linux_installer):
+        print("\nFAIL: install_linux.sh must not assign mtls_device_bind")
+        return 1
+    if "ReadWritePaths=$PREFIX/server/logs $PREFIX/server/data" not in linux_installer:
+        print("\nFAIL: install_linux.sh unit must allow writes only under logs/ and data/")
+        return 1
+    if "server\\config\\server.conf" not in windows_installer:
+        print("\nFAIL: installer_windows.nsi must package server\\config\\server.conf")
+        return 1
+    if assign_rx.search(windows_installer):
+        print("\nFAIL: installer_windows.nsi must not assign mtls_device_bind")
         return 1
 
     print("\nOK: no unread shipped key defaults to true (except documented hunt_enabled).")
-    print("OK: shipped mtls_device_bind = warn")
+    print("OK: shipped mtls_device_bind = enforce")
+    print("OK: installers copy that server.conf and do not override the key")
     print("OK: allow_protocol_v1 is read and shipped false.")
     return 0
 

@@ -93,6 +93,10 @@ struct ClaimDecision {
     std::string reason;   // match | mismatch | unbound | ambiguous | invalid | disabled
 };
 
+// Shipped server.conf and the value used when the key is absent.
+// warn and off are explicit opt-outs for a fleet still reissuing certs.
+inline constexpr const char* kMtlsDeviceBindDefault = "enforce";
+
 // Parse mtls_device_bind. Only the three spellings enforce, warn and off
 // are recognised. Anything else, including true/false/0/1, fails closed to
 // Enforce and sets *recognized to false. "false" must not mean off: an

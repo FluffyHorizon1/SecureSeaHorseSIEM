@@ -202,6 +202,21 @@ int main() {
         CHECK(d.action == ClaimAction::Reject);
         CHECK(d.reason == "mismatch");
     }
+    // The named default is enforce, and a mismatched device is rejected under it.
+    // warn remains an explicit opt-out: the same mismatch is flagged, not dropped.
+    {
+        bool ok = false;
+        const MtlsBindMode mode = parse_mtls_bind_mode(kMtlsDeviceBindDefault, &ok);
+        CHECK(ok);
+        CHECK(mode == MtlsBindMode::Enforce);
+        CHECK(std::string(kMtlsDeviceBindDefault) == "enforce");
+        auto rejected = evaluate_device_claim(mode, bound, 7002);
+        CHECK(rejected.action == ClaimAction::Reject);
+        CHECK(rejected.reason == "mismatch");
+        auto opted_out = evaluate_device_claim(MtlsBindMode::Warn, bound, 7002);
+        CHECK(opted_out.action == ClaimAction::Flag);
+        CHECK(opted_out.reason == "mismatch");
+    }
 
     // --- Config parser. Unknown fails closed. ---
     {

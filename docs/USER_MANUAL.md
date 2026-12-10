@@ -172,6 +172,27 @@ The installer creates:
 - Systemd service files for both components
 - A dedicated `seahorse` service user
 
+The server unit sets `ProtectSystem=strict` and `ReadWritePaths` to
+`/opt/seahorse/server/logs` and `/opt/seahorse/server/data` only. The process
+can write under those two directories. A deployment `server.conf` (the copy
+at `/opt/seahorse/server/config/server.conf`) must use absolute paths for
+every file the server writes, so those files sit under `logs/` or `data/`.
+Examples:
+
+```ini
+log_file      = /opt/seahorse/server/logs/server.log
+csv_output    = /opt/seahorse/server/data/s_log.csv
+alert_log     = /opt/seahorse/server/logs/alerts.log
+rbac_users_db = /opt/seahorse/server/data/users.db
+rbac_tenants_db = /opt/seahorse/server/data/tenants.db
+rbac_audit_log  = /opt/seahorse/server/logs/audit.log
+```
+
+The unit's working directory is `/opt/seahorse/server`. A relative path such
+as `server.log` is created there, and that directory is outside the two
+writable paths. Certificate and rules files are read-only and may stay
+relative (`certs/ca.crt`, `rules.conf`).
+
 **Start the services:**
 
 ```bash
@@ -280,7 +301,11 @@ Or use the automated installer: `sudo ./installer/install_linux.sh certs`
 
 ### 4.1 Server Configuration (server.conf)
 
-All settings use `key = value` format. Lines starting with `#` are comments.
+All settings use `key = value` format. The parser keeps the text before the
+first `#` on each line and drops the rest, so a `#` anywhere in a value
+truncates that value. A line whose first non-space character is `#` is a
+comment. Put a comment on its own line when a password, token, or path must
+contain a `#`.
 
 #### Network & TLS
 
@@ -290,7 +315,7 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
-| `mtls_device_bind` | `enforce` if the key is absent or unrecognised. The shipped `server.conf` sets `warn` for the cert-reissue window and will move to `enforce`. Only `enforce`, `warn` and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. |
+| `mtls_device_bind` | `enforce` (shipped value). The same value is used when the key is absent or unrecognised. Only `enforce`, `warn`, and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` are explicit opt-outs for a fleet that is still reissuing certificates: both log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. Set the key back to `enforce` after reissue. |
 
 #### Phase 3: Wire authentication
 
@@ -825,6 +850,13 @@ sudo systemctl start seahorse-server
 sudo journalctl -u seahorse-server -f     # View live logs
 ```
 
+The installed server unit allows writes only under `/opt/seahorse/server/logs`
+and `/opt/seahorse/server/data` (`ProtectSystem=strict` plus those two
+`ReadWritePaths`). Before starting the service, set absolute paths in
+`/opt/seahorse/server/config/server.conf` for `log_file`, `csv_output`,
+`alert_log`, and any RBAC store files so they land in those directories.
+See §3.2.
+
 **Windows:**
 
 ```cmd
@@ -834,7 +866,7 @@ sc start SeaHorseClient
 
 ### 11.2 Log Management
 
-Server logs are written to `logs/server.log` (or the configured `log_file` path). Logs rotate automatically. Use the `--verbose` flag for debug-level output.
+On a host installed by `install_linux.sh`, set `log_file` to an absolute path under `/opt/seahorse/server/logs` (for example `/opt/seahorse/server/logs/server.log`). The unit can write only under `logs/` and `data/`. Logs rotate automatically. Use the `--verbose` flag for debug-level output.
 
 ### 11.3 Backup and Recovery
 
@@ -866,6 +898,8 @@ For large deployments (100+ agents):
 6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600.
 7. **Service user.** Run the server as a dedicated non-root user (the Linux installer creates `seahorse`).
 8. **Audit the API token.** The token is transmitted in HTTP headers. Use HTTPS (via reverse proxy) for production dashboard access.
+9. **Device binding.** Leave `mtls_device_bind = enforce` (the shipped default). Set `warn` or `off` only while reissuing client certificates that have no device id, then return the key to `enforce`.
+10. **Writable paths and `#` in values.** Under the installed systemd unit, files the server writes need absolute paths under `logs/` or `data/` (§3.2). The config parser truncates each value at the first `#`, so a secret or path must not contain `#`.
 
 ---
 

@@ -79,6 +79,12 @@ if(TARGET test_conf_honest)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
+# test_config reads the shipped server.conf through load_config.
+if(TARGET test_config)
+    target_compile_definitions(test_config PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
 # Peer-certificate parsing needs OpenSSL. The superbuild already found it for
 # the server; require it here so a green CI run actually executes this test.
 if(TARGET test_mtls_x509)

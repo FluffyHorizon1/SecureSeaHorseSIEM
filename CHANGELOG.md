@@ -17,7 +17,8 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   or subject CN `device-<id>` / `<id>`. A missing `mtls_device_bind` key
   means `enforce`: sessions whose cert has no device id are closed, and
   payloads that claim a different id are dropped. The shipped `server.conf`
-  sets `warn` for the cert-reissue window (it will move to `enforce`).
+  sets `enforce`. `warn` and `off` remain explicit opt-outs while a fleet
+  reissues certificates.
   In `warn` or `off`, startup logs at WARN that binding is not enforced.
   A certificate that is not bound is logged at WARN as soon as the
   connection is up (CN and peer address), and one `security_events` row is

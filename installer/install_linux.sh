@@ -136,6 +136,9 @@ LimitNOFILE=65535
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+# Writes are allowed only under logs/ and data/. server.conf paths for
+# log_file, csv_output, alert_log, and the RBAC store files must be absolute
+# paths under those two directories.
 ReadWritePaths=$PREFIX/server/logs $PREFIX/server/data
 PrivateTmp=true
 

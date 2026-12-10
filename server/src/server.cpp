@@ -1486,7 +1486,7 @@ int main(int argc, char* argv[]) {
         // Missing key defaults to enforce (secure for a new install). An
         // upgraded fleet whose certs are still CN=seahorse-client must set
         // mtls_device_bind=warn (or off) or every agent session is closed.
-        const std::string raw = conf.get("mtls_device_bind", "enforce");
+        const std::string raw = conf.get("mtls_device_bind", kMtlsDeviceBindDefault);
         bool recognized = false;
         g_mtls_bind_mode = parse_mtls_bind_mode(raw, &recognized);
         if (!recognized) {
