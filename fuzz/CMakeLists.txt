@@ -9,7 +9,10 @@ if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         "Reconfigure with -DCMAKE_CXX_COMPILER=clang++.")
 endif()
 
+include("${CMAKE_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
+
 find_package(OpenSSL REQUIRED)
+siem_require_openssl()
 
 add_executable(fuzz_ingest fuzz_ingest.cpp)
 target_compile_features(fuzz_ingest PRIVATE cxx_std_17)

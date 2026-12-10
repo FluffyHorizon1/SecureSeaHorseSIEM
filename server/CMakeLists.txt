@@ -16,10 +16,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set(CONFIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/config")
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/siem_dependency_versions.cmake")
+
 # ==============================================================================
 # Dependencies: OpenSSL (required), PostgreSQL client (required for server)
 # ==============================================================================
 find_package(OpenSSL REQUIRED)
+siem_require_openssl()
 
 find_package(libpq CONFIG QUIET)
 if(libpq_FOUND)
@@ -42,6 +45,8 @@ if(NOT PG_INCLUDES)
         set(PG_INCLUDES ${PG_INCLUDE_DIR})
     endif()
 endif()
+
+siem_require_libpq()
 
 # ==============================================================================
 # Compiler flags

@@ -5,6 +5,13 @@ name: CI
 # /W4 /WX. There is one sanitizer job (ASan+UBSan). The libFuzzer job is a
 # bounded extra pass over the network ingest parsers, not a second sanitizer
 # build of the test suite.
+#
+# ci-pass is the aggregate status. It needs every other job in this workflow
+# and passes only when each needs.*.result is success. Add a new required
+# job to that needs list in the same change. dependency-versions prints the
+# OpenSSL and libpq versions and applies the floors in
+# cmake/siem_dependency_versions.cmake. A weekly rerun of that comparison
+# lives in dependency-versions.yml.
 
 on:
   push:
@@ -191,3 +198,96 @@ jobs:
       - name: Test
         shell: pwsh
         run: ctest --test-dir build -C Release --output-on-failure
+
+  dependency-versions:
+    name: Dependency versions (OpenSSL, libpq)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install OpenSSL and libpq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libpq-dev
+
+      - name: Print versions and compare to floors
+        run: python3 scripts/check_dependency_versions.py
+
+  # Runs even when a needed job failed, was cancelled, or was skipped, then
+  # exits non-zero unless every needs.*.result is success. That makes a skip
+  # (a job whose if: was false, or a job GitHub did not run) fail the gate
+  # instead of looking green. This job is the one a branch ruleset can require.
+  ci-pass:
+    name: ci-pass
+    needs:
+      - linux
+      - linux-clang
+      - linux-sanitizers
+      - linux-fuzz
+      - windows
+      - dependency-versions
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require success from every other job
+        env:
+          RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+          HAS_FAILURE: ${{ contains(needs.*.result, 'failure') }}
+          HAS_CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+          HAS_SKIPPED: ${{ contains(needs.*.result, 'skipped') }}
+          RESULT_LINUX: ${{ needs.linux.result }}
+          RESULT_LINUX_CLANG: ${{ needs.linux-clang.result }}
+          RESULT_LINUX_SANITIZERS: ${{ needs.linux-sanitizers.result }}
+          RESULT_LINUX_FUZZ: ${{ needs.linux-fuzz.result }}
+          RESULT_WINDOWS: ${{ needs.windows.result }}
+          RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
+        run: |
+          set -eu
+          echo "needs.*.result=${RESULTS_JSON}"
+          echo "contains failure=${HAS_FAILURE} cancelled=${HAS_CANCELLED} skipped=${HAS_SKIPPED}"
+          fail=0
+          check() {
+            name="$1"
+            result="$2"
+            printf '%s: %s\n' "${name}" "${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error title=ci-pass::${name} is '${result}' (expected success). A failure, cancellation, or skip fails this gate."
+              fail=1
+            fi
+          }
+          check linux "${RESULT_LINUX}"
+          check linux-clang "${RESULT_LINUX_CLANG}"
+          check linux-sanitizers "${RESULT_LINUX_SANITIZERS}"
+          check linux-fuzz "${RESULT_LINUX_FUZZ}"
+          check windows "${RESULT_WINDOWS}"
+          check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
+          if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
+            echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
+            fail=1
+          fi
+          # needs.*.result is a JSON array of the six job results. Anything other
+          # than six "success" values is a failure, cancellation, or skip.
+          if ! python3 - "${RESULTS_JSON}" <<'PY'
+          import json, sys
+          raw = sys.argv[1]
+          try:
+              data = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
+              sys.exit(1)
+          if not isinstance(data, list) or len(data) != 6 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 6 success results in needs.*.result, got {data!r}")
+              sys.exit(1)
+          print("needs.*.result: 6 success")
+          PY
+          then
+            fail=1
+          fi
+          if [ "${fail}" -ne 0 ]; then
+            echo "ci-pass failed: a required job failed, was cancelled, or was skipped."
+            exit 1
+          fi
+          echo "ci-pass: every required job succeeded."

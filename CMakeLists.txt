@@ -32,6 +32,11 @@ option(SIEM_FUZZ "Build the libFuzzer ingest target (Clang, ASan+UBSan)" OFF)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_warnings.cmake")
 siem_apply_warning_flags()
 
+# OpenSSL >= 3.0.0 and libpq >= 14. Floors and the failure text live in
+# cmake/siem_dependency_versions.cmake. Server and client call the checks
+# after they find the libraries; standalone configures include the same file.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
+
 if(BUILD_SERVER)
     add_subdirectory(server)
 endif()

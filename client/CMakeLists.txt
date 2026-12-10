@@ -17,7 +17,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set(CONFIG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/config")
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/siem_dependency_versions.cmake")
+
 find_package(OpenSSL REQUIRED)
+siem_require_openssl()
 
 # Standalone configure (cmake -S client) does not see the superbuild's
 # option() call. -DSIEM_WERROR=ON still works; default stays lenient.
