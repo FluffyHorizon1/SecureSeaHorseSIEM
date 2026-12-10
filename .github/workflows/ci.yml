@@ -14,7 +14,9 @@ name: CI
 # lives in dependency-versions.yml. coverage publishes a gcov line percentage
 # and an HTML/XML report. e2e-smoke starts PostgreSQL for that job only and
 # runs one agent session with certificates and an admin password created
-# during the job.
+# during the job. workflow-lint checks the workflow files, including the
+# tag-only release workflow, which does not run on branch pushes or pull
+# requests.
 
 on:
   push:
@@ -321,6 +323,29 @@ jobs:
       - name: Smoke (agent, database, dashboard)
         run: bash .github/scripts/e2e_smoke.sh
 
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          curl -sSfL -o actionlint.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c -
+          tar -xzf actionlint.tgz actionlint
+          sudo install -m 0755 actionlint /usr/local/bin/actionlint
+          actionlint -version
+
+      - name: Lint workflows
+        run: actionlint
+
   # Runs even when a needed job failed, was cancelled, or was skipped, then
   # exits non-zero unless every needs.*.result is success. That makes a skip
   # (a job whose if: was false, or a job GitHub did not run) fail the gate
@@ -336,6 +361,7 @@ jobs:
       - dependency-versions
       - coverage
       - e2e-smoke
+      - workflow-lint
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -355,6 +381,7 @@ jobs:
           RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
           RESULT_COVERAGE: ${{ needs.coverage.result }}
           RESULT_E2E: ${{ needs.e2e-smoke.result }}
+          RESULT_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
         run: |
           set -eu
           echo "needs.*.result=${RESULTS_JSON}"
@@ -377,12 +404,13 @@ jobs:
           check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
           check coverage "${RESULT_COVERAGE}"
           check e2e-smoke "${RESULT_E2E}"
+          check workflow-lint "${RESULT_WORKFLOW_LINT}"
           if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
             echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
             fail=1
           fi
-          # needs.*.result is a JSON array of the eight job results. Anything other
-          # than eight "success" values is a failure, cancellation, or skip.
+          # needs.*.result is a JSON array of the nine job results. Anything other
+          # than nine "success" values is a failure, cancellation, or skip.
           if ! python3 - "${RESULTS_JSON}" <<'PY'
           import json, sys
           raw = sys.argv[1]
@@ -391,10 +419,10 @@ jobs:
           except json.JSONDecodeError as exc:
               print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
               sys.exit(1)
-          if not isinstance(data, list) or len(data) != 8 or any(item != "success" for item in data):
-              print(f"::error title=ci-pass::expected 8 success results in needs.*.result, got {data!r}")
+          if not isinstance(data, list) or len(data) != 9 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 9 success results in needs.*.result, got {data!r}")
               sys.exit(1)
-          print("needs.*.result: 8 success")
+          print("needs.*.result: 9 success")
           PY
           then
             fail=1

@@ -1,0 +1,305 @@
+name: Release
+
+# Tag push (v*.*.*): build Linux server and agent, the Windows agent, an SPDX
+# SBOM, SHA-256 checksums, keyless cosign signatures, and SLSA provenance.
+# The publish job is the only one that creates a GitHub Release. It runs in
+# the environment named release so reviewers can gate it. This file does not
+# create that environment. See docs/RELEASING.md.
+#
+# workflow_dispatch is a dry run: the same build, SBOM, signatures, and
+# provenance, and no Release. Branch pushes and pull requests do not run this
+# workflow. ci.yml lints it.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  linux-release:
+    name: Linux release build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DBUILD_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Package server and agent
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            ver="${GITHUB_REF_NAME#v}"
+          else
+            ver="$(tr -d '[:space:]' < VERSION)-dryrun"
+          fi
+          echo "packaging Linux artifacts for ${ver}"
+          test -x build/server/SeaHorseServer
+          test -x build/client/SeaHorseClient
+          ./build/server/SeaHorseServer --version
+          ./build/client/SeaHorseClient --version
+          stage="dist/stage"
+          mkdir -p "${stage}/seahorse-server-linux-x86_64" "${stage}/seahorse-agent-linux-x86_64" dist
+          cp build/server/SeaHorseServer "${stage}/seahorse-server-linux-x86_64/"
+          cp build/client/SeaHorseClient "${stage}/seahorse-agent-linux-x86_64/"
+          tar -C "${stage}" -czf "dist/seahorse-server-${ver}-linux-x86_64.tar.gz" seahorse-server-linux-x86_64
+          tar -C "${stage}" -czf "dist/seahorse-agent-${ver}-linux-x86_64.tar.gz" seahorse-agent-linux-x86_64
+          rm -rf "${stage}"
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-agent:
+    name: Windows agent release build
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OpenSSL (vcpkg)
+        shell: pwsh
+        run: |
+          $baseline = git -C $env:VCPKG_INSTALLATION_ROOT rev-parse HEAD
+          Write-Host "vcpkg baseline (image): $baseline"
+          vcpkg install openssl:x64-windows
+
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake -S . -B build
+          -DSIEM_WERROR=ON
+          -DBUILD_SERVER=OFF
+          -DBUILD_TESTS=OFF
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows
+
+      - name: Build agent
+        shell: pwsh
+        run: cmake --build build --config Release --target SeaHorseClient
+
+      - name: Package agent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME -replace '^v',''
+          } else {
+            $ver = ((Get-Content -Raw VERSION).Trim()) + "-dryrun"
+          }
+          Write-Host "packaging Windows agent for $ver"
+          $built = "build/client/Release"
+          if (-not (Test-Path "$built/SeaHorseClient.exe")) {
+            throw "SeaHorseClient.exe was not produced"
+          }
+          $dest = "dist/seahorse-agent-$ver-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item "$built/SeaHorseClient.exe" $dest
+          $dlls = @(Get-ChildItem $built -Filter *.dll -ErrorAction SilentlyContinue)
+          if (-not $dlls) {
+            $bin = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows/bin"
+            Copy-Item (Join-Path $bin "libssl*.dll") $dest
+            Copy-Item (Join-Path $bin "libcrypto*.dll") $dest
+            $dlls = @(Get-ChildItem $dest -Filter *.dll)
+          } else {
+            Copy-Item $dlls.FullName $dest
+          }
+          if (-not $dlls) {
+            throw "OpenSSL DLLs were not found next to SeaHorseClient.exe"
+          }
+          & "$dest/SeaHorseClient.exe" --version
+          Compress-Archive -Path $dest -DestinationPath "dist/seahorse-agent-$ver-windows-x64.zip" -Force
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-windows
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  sbom:
+    name: SBOM
+    needs:
+      - linux-release
+      - windows-agent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Unpack archives for the SBOM scan
+        run: |
+          set -euo pipefail
+          mkdir -p dist/scan
+          shopt -s nullglob
+          for archive in dist/*.tar.gz; do
+            tar -xzf "$archive" -C dist/scan
+          done
+          for archive in dist/*.zip; do
+            unzip -q "$archive" -d dist/scan
+          done
+          find dist/scan -type f -print
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: dist/scan
+          format: spdx-json
+          output-file: dist/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-sbom
+          path: dist/sbom.spdx.json
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    name: Checksums, sign, and attest
+    needs: sbom
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t files < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'sbom.spdx.json' \) -printf '%P\n' | LC_ALL=C sort)
+          if [ "${#files[@]}" -lt 3 ]; then
+            echo "expected the Linux archives, the Windows archive, and the SBOM"
+            find . -maxdepth 1 -type f -print
+            exit 1
+          fi
+          sha256sum -- "${files[@]}" | tee SHA256SUMS
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+          install-dir: /usr/local/bin
+          use-sudo: "true"
+
+      - name: Sign archives, SBOM, and checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          mapfile -t files < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name 'sbom.spdx.json' -o -name 'SHA256SUMS' \) -printf '%P\n' | LC_ALL=C sort)
+          for file in "${files[@]}"; do
+            # No --key: cosign uses the job's GitHub OIDC token. Nothing is stored.
+            cosign sign-blob --yes --bundle "${file}.sigstore.json" "${file}"
+          done
+
+      - name: SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/sbom.spdx.json
+            dist/SHA256SUMS
+          push-to-registry: false
+
+      - name: Upload signed release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: sign
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Refuse anything that is not a tag push
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "refusing to publish: this job only runs for a v*.*.* tag push"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create the release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          find dist -maxdepth 1 -type f -print
+          cat > release-notes.md <<EOF
+          SecureSeaHorse ${tag}
+
+          The Linux server, the Linux agent, and the Windows agent are attached, with SHA256SUMS, an SPDX SBOM, and cosign signature bundles. SLSA build provenance for this run is recorded with the workflow.
+          EOF
+          gh release create "${tag}" dist/* \
+            --title "SecureSeaHorse ${tag}" \
+            --notes-file release-notes.md
