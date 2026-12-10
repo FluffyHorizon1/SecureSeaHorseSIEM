@@ -11,7 +11,10 @@ name: CI
 # job to that needs list in the same change. dependency-versions prints the
 # OpenSSL and libpq versions and applies the floors in
 # cmake/siem_dependency_versions.cmake. A weekly rerun of that comparison
-# lives in dependency-versions.yml.
+# lives in dependency-versions.yml. coverage publishes a gcov line percentage
+# and an HTML/XML report. e2e-smoke starts PostgreSQL for that job only and
+# runs one agent session with certificates and an admin password created
+# during the job.
 
 on:
   push:
@@ -214,6 +217,110 @@ jobs:
       - name: Print versions and compare to floors
         run: python3 scripts/check_dependency_versions.py
 
+  coverage:
+    name: Coverage (gcov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake gcovr libssl-dev libpq-dev
+
+      - name: Configure (gcc coverage)
+        run: >
+          cmake -S . -B build-cov
+          -DCMAKE_BUILD_TYPE=Debug
+          -DSIEM_WERROR=ON
+          -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_EXE_LINKER_FLAGS=--coverage
+
+      - name: Build
+        run: cmake --build build-cov -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build-cov --output-on-failure
+
+      - name: Report line coverage
+        run: |
+          mkdir -p coverage-report
+          gcovr --root . \
+            --filter 'server/src/' \
+            --filter 'client/src/' \
+            --txt coverage-report/summary.txt \
+            --xml coverage-report/coverage.xml \
+            --html coverage-report/coverage.html \
+            --json-summary coverage-report/summary.json \
+            --print-summary
+          python3 - <<'PY'
+          import json, os
+          data = json.load(open("coverage-report/summary.json"))
+          pct = float(data["line_percent"])
+          covered = int(data["line_covered"])
+          total = int(data["line_total"])
+          line = f"coverage_line_percent={pct:.2f} ({covered}/{total} lines)"
+          print(line)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(f"Line coverage of server/src and client/src: **{pct:.2f}%** ({covered}/{total}).\n")
+          PY
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report
+          path: coverage-report/
+          if-no-files-found: error
+
+  e2e-smoke:
+    name: End-to-end smoke (PostgreSQL + mTLS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: seahorse
+          POSTGRES_DB: seahorse
+          # This database exists only for the job. No password is stored.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U seahorse -d seahorse"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev postgresql-client
+
+      - name: Configure (server + client)
+        run: >
+          cmake -S . -B build-e2e
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DBUILD_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build-e2e -j"$(nproc)"
+
+      - name: Smoke (agent, database, dashboard)
+        run: bash .github/scripts/e2e_smoke.sh
+
   # Runs even when a needed job failed, was cancelled, or was skipped, then
   # exits non-zero unless every needs.*.result is success. That makes a skip
   # (a job whose if: was false, or a job GitHub did not run) fail the gate
@@ -227,6 +334,8 @@ jobs:
       - linux-fuzz
       - windows
       - dependency-versions
+      - coverage
+      - e2e-smoke
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -244,6 +353,8 @@ jobs:
           RESULT_LINUX_FUZZ: ${{ needs.linux-fuzz.result }}
           RESULT_WINDOWS: ${{ needs.windows.result }}
           RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
+          RESULT_COVERAGE: ${{ needs.coverage.result }}
+          RESULT_E2E: ${{ needs.e2e-smoke.result }}
         run: |
           set -eu
           echo "needs.*.result=${RESULTS_JSON}"
@@ -264,12 +375,14 @@ jobs:
           check linux-fuzz "${RESULT_LINUX_FUZZ}"
           check windows "${RESULT_WINDOWS}"
           check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
+          check coverage "${RESULT_COVERAGE}"
+          check e2e-smoke "${RESULT_E2E}"
           if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
             echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
             fail=1
           fi
-          # needs.*.result is a JSON array of the six job results. Anything other
-          # than six "success" values is a failure, cancellation, or skip.
+          # needs.*.result is a JSON array of the eight job results. Anything other
+          # than eight "success" values is a failure, cancellation, or skip.
           if ! python3 - "${RESULTS_JSON}" <<'PY'
           import json, sys
           raw = sys.argv[1]
@@ -278,10 +391,10 @@ jobs:
           except json.JSONDecodeError as exc:
               print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
               sys.exit(1)
-          if not isinstance(data, list) or len(data) != 6 or any(item != "success" for item in data):
-              print(f"::error title=ci-pass::expected 6 success results in needs.*.result, got {data!r}")
+          if not isinstance(data, list) or len(data) != 8 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 8 success results in needs.*.result, got {data!r}")
               sys.exit(1)
-          print("needs.*.result: 6 success")
+          print("needs.*.result: 8 success")
           PY
           then
             fail=1
