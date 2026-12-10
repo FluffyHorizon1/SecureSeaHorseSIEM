@@ -66,9 +66,12 @@ build applies the floor while it configures the vcpkg libraries.
 A version that compares older than the floor stops configure, and stops the
 `dependency-versions` job, with the library name, the version that was
 found, and the floor. Newer releases are accepted. The job log records the
-exact versions for that run. The numeric floors live in
-`cmake/siem_dependency_versions.cmake`; CI reads those lines so the workflow
-and the build cannot drift apart.
+exact versions for that run. For libpq, that version is `PG_VERSION_NUM` in
+the `pg_config.h` next to the libpq pkg-config module — the header CMake
+compiles against. A `pg_config` from another PostgreSQL client earlier on
+`PATH` is printed and is not the version compared to the floor. The numeric
+floors live in `cmake/siem_dependency_versions.cmake`; CI reads those lines
+so the workflow and the build cannot drift apart.
 
 ## Certificates
 

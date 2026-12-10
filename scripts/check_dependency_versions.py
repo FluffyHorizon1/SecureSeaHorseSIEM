@@ -90,15 +90,62 @@ def first_version(text: str | None, pattern: str) -> str | None:
     return match.group(1)
 
 
-def require_same(label: str, primary: str, secondary: str | None, secondary_label: str) -> None:
-    if secondary is None:
-        return
-    if is_older(primary, secondary) or is_older(secondary, primary):
-        raise SystemExit(
-            f"ERROR: {label} version mismatch. "
-            f"pkg-config reports {primary}, {secondary_label} reports {secondary}. "
-            "Refusing to compare a floor against two different versions."
-        )
+def versions_differ(left: str, right: str) -> bool:
+    return is_older(left, right) or is_older(right, left)
+
+
+def pg_version_num_to_string(num: int) -> str:
+    """Format PG_VERSION_NUM the same way CMake's FindPostgreSQL does."""
+    if num < 100000:
+        major, rem = divmod(num, 10000)
+        minor, patch = divmod(rem, 100)
+        return f"{major}.{minor}.{patch}"
+    major, minor = divmod(num, 10000)
+    return f"{major}.{minor}"
+
+
+def version_from_pg_config_header(path: Path) -> str | None:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^\s*#\s*define\s+PG_VERSION_NUM\s+(\d+)", text, re.MULTILINE)
+    if not match:
+        return None
+    return pg_version_num_to_string(int(match.group(1)))
+
+
+def libpq_header() -> tuple[str | None, Path | None]:
+    """pg_config.h next to the libpq pkg-config module.
+
+    That header is what CMake reads. A pg_config binary earlier on PATH can
+    belong to a different PostgreSQL client and is not this library.
+    """
+    include_dirs: list[Path] = []
+    includedir = run_capture(["pkg-config", "--variable=includedir", "libpq"])
+    if includedir:
+        include_dirs.append(Path(includedir))
+    cflags = run_capture(["pkg-config", "--cflags-only-I", "libpq"]) or ""
+    for raw in re.findall(r"-I(\S+)", cflags):
+        include_dirs.append(Path(raw))
+    seen: set[Path] = set()
+    found: list[tuple[str, Path]] = []
+    for directory in include_dirs:
+        for candidate in (directory / "pg_config.h", directory / "postgresql" / "pg_config.h"):
+            if candidate in seen or not candidate.is_file():
+                continue
+            seen.add(candidate)
+            version = version_from_pg_config_header(candidate)
+            if version:
+                found.append((version, candidate))
+    if not found:
+        return None, None
+    first = found[0][0]
+    for version, path in found[1:]:
+        if versions_differ(first, version):
+            raise SystemExit(
+                "ERROR: libpq headers disagree. "
+                f"{found[0][1]} is {first}, {path} is {version}. "
+                "Refusing to compare a floor against two different libpq headers."
+            )
+    return found[0]
 
 
 def check_one(label: str, found: str, floor: str, detail: str) -> bool:
@@ -133,7 +180,20 @@ def self_test() -> None:
         ("16.16", "14.0.0", False),
         ("14.10", "14.9", False),
         ("18.4", "14.0.0", False),
+        ("19.0", "14.0.0", False),
     ]
+    encoded = [
+        (160016, "16.16"),
+        (190000, "19.0"),
+        (140000, "14.0"),
+        (90600, "9.6.0"),
+    ]
+    for num, text in encoded:
+        got = pg_version_num_to_string(num)
+        if got != text:
+            raise SystemExit(
+                f"ERROR: PG_VERSION_NUM {num} formatted as {got}, expected {text}"
+            )
     for found, floor, older in cases:
         got = is_older(found, floor)
         if got != older:
@@ -165,9 +225,10 @@ def main() -> int:
     libpq_deb = run_capture(["dpkg-query", "-W", "-f", "${Version}", "libpq-dev"])
 
     openssl_found = first_version(openssl_pc, r"(\d+(?:\.\d+)*)")
-    libpq_found = first_version(libpq_pc, r"(\d+(?:\.\d+)*)")
+    libpq_pc_ver = first_version(libpq_pc, r"(\d+(?:\.\d+)*)")
     openssl_cli_ver = first_version(openssl_cli, r"OpenSSL (\d+(?:\.\d+)*)")
     libpq_cli_ver = first_version(pg_config, r"PostgreSQL (\d+(?:\.\d+)*)")
+    libpq_header_ver, libpq_header_path = libpq_header()
 
     if openssl_deb:
         print(f"libssl-dev package: {openssl_deb}")
@@ -176,7 +237,9 @@ def main() -> int:
     if openssl_cli:
         print(f"openssl version: {openssl_cli}")
     if pg_config:
-        print(f"pg_config --version: {pg_config}")
+        print(f"pg_config on PATH: {pg_config}")
+    if libpq_header_path is not None:
+        print(f"libpq header: {libpq_header_path} ({libpq_header_ver})")
 
     if not openssl_found:
         print(
@@ -185,25 +248,43 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if libpq_header_ver and libpq_pc_ver and versions_differ(libpq_header_ver, libpq_pc_ver):
+        print(
+            "ERROR: libpq headers and pkg-config disagree. "
+            f"{libpq_header_path} reports {libpq_header_ver}, "
+            f"pkg-config --modversion libpq reports {libpq_pc_ver}. "
+            "CMake compiles against those headers, so they must match the module.",
+            file=sys.stderr,
+        )
+        return 1
+    libpq_found = libpq_header_ver or libpq_pc_ver
     if not libpq_found:
         print(
-            "ERROR: could not read a libpq version from pkg-config. "
+            "ERROR: could not read a libpq version from its headers or pkg-config. "
             "Install libpq-dev (pkg-config module 'libpq').",
             file=sys.stderr,
         )
         return 1
+    if libpq_cli_ver and versions_differ(libpq_cli_ver, libpq_found):
+        print(
+            "note: pg_config on PATH reports PostgreSQL "
+            f"{libpq_cli_ver}; the libpq headers CMake compiles against "
+            f"report {libpq_found}. The floor is applied to those headers."
+        )
 
-    require_same("OpenSSL", openssl_found, openssl_cli_ver, "`openssl version`")
-    require_same("libpq", libpq_found, libpq_cli_ver, "`pg_config --version`")
+    if openssl_cli_ver and versions_differ(openssl_found, openssl_cli_ver):
+        print(
+            "ERROR: OpenSSL version mismatch. "
+            f"pkg-config reports {openssl_found}, `openssl version` reports {openssl_cli_ver}. "
+            "Refusing to compare a floor against two different OpenSSL builds.",
+            file=sys.stderr,
+        )
+        return 1
 
     ok = True
     ok = check_one("OpenSSL", openssl_found, openssl_floor, openssl_cli or "") and ok
-    ok = check_one(
-        "libpq",
-        libpq_found,
-        libpq_floor,
-        pg_config or "",
-    ) and ok
+    libpq_detail = libpq_header_path.as_posix() if libpq_header_path is not None else (pg_config or "")
+    ok = check_one("libpq", libpq_found, libpq_floor, libpq_detail) and ok
     if not ok:
         return 1
     print("dependency versions meet the configured floors")
