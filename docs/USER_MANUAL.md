@@ -70,7 +70,7 @@ Key capabilities include real-time traffic classification, threat intelligence f
 | Disk | 10 GB | 50 GB (with DB) |
 | Compiler | GCC 9+ or MSVC 2019+ | GCC 13+ or MSVC 2022 |
 | CMake | 3.15+ | 3.25+ |
-| OpenSSL | 1.1.1+ | 3.0+ |
+| OpenSSL | 3.0+ | 3.0+ |
 | PostgreSQL | 14+ (optional) | 16+ |
 
 ### Client Agent

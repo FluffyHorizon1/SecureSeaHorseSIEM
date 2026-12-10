@@ -18,7 +18,7 @@ exist as headers and are not yet wired into `client.cpp`.
 ## Dependencies
 
 * C++17 compiler (MSVC 2019+, GCC 9+, Clang 7+)
-* OpenSSL 3.0+
+* OpenSSL 3.0.0+ (CMake rejects anything older)
 * CMake 3.15+
 
 ## Build

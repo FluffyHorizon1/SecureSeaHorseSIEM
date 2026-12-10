@@ -1,0 +1,35 @@
+name: Dependency versions
+
+# Weekly repeat of the OpenSSL and libpq floor check from ci.yml. Push and
+# pull_request coverage is the dependency-versions job there, which ci-pass
+# requires. This workflow runs when no code has changed so a runner image
+# whose packages fall below cmake/siem_dependency_versions.cmake still fails
+# a job. It is not the aggregate status check.
+
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-versions:
+    name: Dependency versions (OpenSSL, libpq)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install OpenSSL and libpq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libpq-dev
+
+      - name: Print versions and compare to floors
+        run: python3 scripts/check_dependency_versions.py

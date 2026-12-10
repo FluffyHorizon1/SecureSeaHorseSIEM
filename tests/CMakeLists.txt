@@ -7,6 +7,8 @@
 # add tests without editing the same lines of this file, so they merge in any
 # order. Add new tests to the list below.
 # =============================================================================
+include("${CMAKE_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
+
 set(SERVER_SRC "${CMAKE_SOURCE_DIR}/server/src")
 
 set(CLIENT_SRC "${CMAKE_SOURCE_DIR}/client/src")
@@ -64,6 +66,7 @@ endforeach()
 # on Windows does not put those headers on the default search path).
 if(TARGET test_deserializers)
     find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
     target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
 endif()
 
@@ -89,6 +92,7 @@ endif()
 # the server; require it here so a green CI run actually executes this test.
 if(TARGET test_mtls_x509)
     find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
     target_link_libraries(test_mtls_x509 PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 endif()
 
@@ -104,6 +108,7 @@ endif()
 
 if(TARGET test_chimera_ingest)
     find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
     target_link_libraries(test_chimera_ingest PRIVATE OpenSSL::Crypto)
     target_compile_definitions(test_chimera_ingest PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")

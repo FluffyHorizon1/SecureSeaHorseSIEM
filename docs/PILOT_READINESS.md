@@ -68,7 +68,7 @@ recommended). For a managed pilot also require:
 - Ubuntu 22.04 or 24.04 LTS (or an equivalent Linux we already operate).
   Windows Server is supported by the product; Linux is the operator default
   until stated otherwise.
-- OpenSSL 1.1.1+ (3.x preferred) and CMake 3.15+ if we build from source.
+- OpenSSL 3.0+ (the build rejects older releases) and CMake 3.15+ if we build from source.
 - **PostgreSQL 14+ (16 recommended), required for a managed pilot** even
   though the binary can run with the CSV fallback. The CSV path is a
   development convenience, not a hosted-service store.
