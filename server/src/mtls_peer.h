@@ -21,11 +21,14 @@
 #include <winsock2.h>
 #endif
 
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
 #include <string>
+
+#include "wire_auth_log.h"
 
 inline std::string asn1_ia5_to_string(const ASN1_STRING* s) {
     if (!s) return {};
@@ -82,6 +85,21 @@ inline X509* seahorse_get_peer_cert(const SSL* ssl) {
 #else
     return SSL_get_peer_certificate(const_cast<SSL*>(ssl));
 #endif
+}
+
+// SHA-256 of the peer certificate, colon-separated uppercase hex, the same
+// spelling verify_cert_pin compares. Empty when no certificate is present
+// or the digest fails. Call only after a completed handshake.
+inline std::string peer_cert_sha256_fingerprint(const SSL* ssl) {
+    if (!ssl) return {};
+    X509* cert = seahorse_get_peer_cert(ssl);
+    if (!cert) return {};
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    const int rc = X509_digest(cert, EVP_sha256(), md, &md_len);
+    X509_free(cert);
+    if (rc != 1) return {};
+    return format_sha256_fingerprint(md, md_len);
 }
 
 // Peer certificate from a completed handshake. Empty names if verification

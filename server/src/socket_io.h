@@ -25,6 +25,7 @@
 #include <unistd.h>
 #endif
 
+#include <cstdint>
 #include <csignal>
 #include <cstring>
 #include <string>
@@ -59,27 +60,53 @@ inline void ignore_sigpipe() {
 #endif
 }
 
-// Address returned by getpeername. "unknown" if the socket has no peer or
-// the family is neither IPv4 nor IPv6. This is the kernel's view of the
-// peer, not the machine_ip field inside an agent payload.
-inline std::string socket_peer_ip(SOCKET sock) {
+// getpeername result. ok is false when the socket has no peer, the call
+// fails, or the family is neither IPv4 nor IPv6. address has no port.
+// port is host order. This is the kernel's view of the peer, not an
+// address taken from an agent payload.
+struct SocketPeer {
+    bool ok = false;
+    bool ipv6 = false;
+    std::string address;
+    uint16_t port = 0;
+};
+
+inline SocketPeer socket_peer(SOCKET sock) {
+    SocketPeer peer;
     sockaddr_storage ss;
     std::memset(&ss, 0, sizeof(ss));
     socklen_t len = static_cast<socklen_t>(sizeof(ss));
     if (getpeername(sock, reinterpret_cast<sockaddr*>(&ss), &len) != 0)
-        return "unknown";
+        return peer;
     char buf[INET6_ADDRSTRLEN] = {};
     if (ss.ss_family == AF_INET) {
         const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
-        if (!inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf))) return "unknown";
-    } else if (ss.ss_family == AF_INET6) {
-        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&ss);
-        if (!inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf))) return "unknown";
-    } else {
-        return "unknown";
+        if (!inet_ntop(AF_INET, &in->sin_addr, buf, sizeof(buf)) || buf[0] == '\0')
+            return peer;
+        peer.ok = true;
+        peer.address = buf;
+        peer.port = ntohs(in->sin_port);
+        return peer;
     }
-    if (buf[0] == '\0') return "unknown";
-    return std::string(buf);
+    if (ss.ss_family == AF_INET6) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+        if (!inet_ntop(AF_INET6, &in6->sin6_addr, buf, sizeof(buf)) || buf[0] == '\0')
+            return peer;
+        peer.ok = true;
+        peer.ipv6 = true;
+        peer.address = buf;
+        peer.port = ntohs(in6->sin6_port);
+        return peer;
+    }
+    return peer;
+}
+
+// Address only. "unknown" when socket_peer has no address. Telemetry and
+// other report handlers keep using this; the port stays off this string.
+inline std::string socket_peer_ip(SOCKET sock) {
+    const SocketPeer peer = socket_peer(sock);
+    if (!peer.ok || peer.address.empty()) return "unknown";
+    return peer.address;
 }
 
 #endif
