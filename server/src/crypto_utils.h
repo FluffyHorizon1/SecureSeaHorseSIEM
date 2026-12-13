@@ -22,6 +22,8 @@
 #include <vector>
 #include <iostream>
 
+#include "wire_auth_log.h"
+
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -327,16 +329,7 @@ inline bool verify_cert_pin(SSL* ssl, const std::string& expected_pin_hex) {
     }
     X509_free(cert);
 
-    // Convert to hex string for comparison
-    std::string actual_hex;
-    actual_hex.reserve(md_len * 3);
-    for (unsigned int i = 0; i < md_len; i++) {
-        char buf[4];
-        snprintf(buf, sizeof(buf), "%02X", md[i]);
-        if (i > 0) actual_hex += ':';
-        actual_hex += buf;
-    }
-
+    const std::string actual_hex = format_sha256_fingerprint(md, md_len);
     return (actual_hex == expected_pin_hex);
 }
 

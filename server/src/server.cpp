@@ -60,6 +60,7 @@ using SOCKET = int;
 #include "server_protocol.h" 
 #include "crypto_utils.h"         // Phase 3: HMAC, CRL, OCSP, heartbeat
 #include "wire_auth.h"            // v2 HMAC coverage and v1 acceptance policy
+#include "wire_auth_log.h"        // peer / cert / device_id on auth-failure lines
 #include "regex_engine.h"         // Phase 2: Regex-based log analysis
 #include "alert_engine.h"         // Phase 2: Log-based threshold alerting
 #include "db_layer.h"             // Phase 2+4+5+6+7: PostgreSQL persistence
@@ -139,6 +140,9 @@ struct AgentSession {
     MtlsBindMode bind_mode = MtlsBindMode::Enforce;
     bool noted_identity_gap = false;  // ambiguous/invalid logged once per connection
     bool recorded_mismatch = false;   // one security_events row per connection
+    // Filled after the handshake. device_id stays unknown until an
+    // authenticated message on this connection is accepted.
+    WireAuthLogContext wire_log;
 };
 
 static int64_t wall_clock_ms() {
@@ -170,6 +174,10 @@ static std::string mtls_claim_message(const char* what, const AgentSession& sess
 // per connection.
 static bool gate_claimed_device(AgentSession& session, int32_t claimed, const char* what) {
     const ClaimDecision d = evaluate_device_claim(session.bind_mode, session.cert, claimed);
+    // Only an accepted authenticated message supplies device_id. A rejected
+    // claim is not stored, and a missing id (0) is not one.
+    if (d.action != ClaimAction::Reject && claimed != 0)
+        session.wire_log.remember_device(claimed);
     if (d.action == ClaimAction::Accept) return true;
 
     if (d.reason == "unbound" && session.bind_mode == MtlsBindMode::Warn) {
@@ -1078,6 +1086,8 @@ void process_deception_batch(const char* data, uint32_t len, AgentSession& sessi
                 " peer_ip=" + seahorse::json_escape(session.peer_ip));
             return;
         }
+        if (result.device_id != 0)
+            session.wire_log.remember_device(result.device_id);
         logger->log(AsyncLogger::INFO,
             "[CHIMERA] device_id=" + std::to_string(result.device_id) +
             " batch_seq=" + std::to_string(result.batch_seq) +
@@ -1157,9 +1167,35 @@ bool send_heartbeat_pong(SSL* ssl, const HeartbeatPayload& ping, const uint8_t* 
 // =============================================================================
 // CLIENT HANDLER -- v2 HMAC required; v1 only when allow_protocol_v1 is set
 // =============================================================================
+static int64_t steady_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// One process-wide limit, keyed on the peer address. The message is appended
+// as data. Key bytes, the MAC, and the payload are not written.
+static void log_wire_auth_failure(AsyncLogger::Level level, const char* message,
+                                  const WireAuthLogContext& ctx) {
+    if (!logger || !message) return;
+    static WireAuthFailureLogLimit limit;
+    const WireAuthLogDecision decision = limit.observe(ctx.peer_address, steady_clock_ms());
+    if (!decision.emit) return;
+    logger->log(level, wire_auth_failure_line(message, ctx, decision));
+}
+
 void handle_client_ssl(SSL* ssl, SOCKET sock) {
+    // TCP is already accepted, so the peer is known even when the handshake
+    // does not finish. The address is getpeername, never a payload field.
+    const SocketPeer peer = socket_peer(sock);
+    const std::string peer_endpoint =
+        format_peer_endpoint(peer.ok, peer.ipv6, peer.address, peer.port);
+    const std::string peer_address =
+        (peer.ok && !peer.address.empty()) ? peer.address : std::string("unknown");
+
     if (SSL_accept(ssl) <= 0) {
-        logger->log(AsyncLogger::WARN, "TLS handshake failed (Mutual Auth required).");
+        log_wire_auth_failure(AsyncLogger::WARN,
+            "TLS handshake failed (Mutual Auth required).",
+            wire_auth_log_pre_handshake(peer_endpoint, peer_address));
         SSL_free(ssl);
         closesocket(sock);
         return;
@@ -1171,16 +1207,21 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
     // the payload. peer_ip is the socket address, kept beside machine_ip.
     AgentSession session;
     session.bind_mode = g_mtls_bind_mode;
-    session.peer_ip = socket_peer_ip(sock);
+    session.peer_ip = peer_address;
     {
         CertNames peer_names = cert_names_from_ssl(ssl);
         session.cert = derive_device_identity(peer_names);
-        std::string cn = peer_names.common_names.empty() ? std::string("-")
-                                                         : peer_names.common_names.front();
+        const std::string raw_cn = peer_names.common_names.empty()
+            ? std::string()
+            : peer_names.common_names.front();
+        std::string cn = raw_cn.empty() ? std::string("-") : raw_cn;
         for (char& c : cn) {
             if (c == '\0' || static_cast<unsigned char>(c) < 32) c = '?';
         }
         session.subject_cn = cn;
+        session.wire_log = wire_auth_log_post_handshake(
+            peer_endpoint, peer_address,
+            peer_cert_sha256_fingerprint(ssl), raw_cn);
         const std::string peer_line =
             std::string("mTLS peer status=") + cert_identity_status_str(session.cert.status)
             + " device_id=" + (session.cert.status == CertIdentityStatus::Bound
@@ -1240,8 +1281,9 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
     }
     const SessionAuth wire_auth = session_auth_after_derive(g_hmac_enabled, derive_ok);
     if (wire_auth == SessionAuth::DropConnection) {
-        logger->log(AsyncLogger::ERROR_LOG,
-            "HMAC key derivation failed. Dropping connection.");
+        log_wire_auth_failure(AsyncLogger::ERROR_LOG,
+            "HMAC key derivation failed. Dropping connection.",
+            session.wire_log);
         session_open = false;
     }
 
@@ -1288,8 +1330,9 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             const PacketAuth decision = authenticate_packet(
                 wire_auth, g_allow_protocol_v1, version, plen);
             if (decision == PacketAuth::DropConnection) {
-                logger->log(AsyncLogger::WARN,
-                    "Protocol v2 requires a valid HMAC and no session key is available. Dropping connection.");
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "Protocol v2 requires a valid HMAC and no session key is available. Dropping connection.",
+                    session.wire_log);
                 break;
             }
 
@@ -1313,7 +1356,11 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
                 break;
             }
             if (!v2_hmac_satisfied(decision, hmac_ok)) {
-                logger->log(AsyncLogger::WARN, "HMAC verification FAILED. Dropping packet.");
+                // device_id is whatever an earlier accepted message stored.
+                // This payload failed the MAC and is not parsed.
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "HMAC verification FAILED. Dropping packet.",
+                    session.wire_log);
                 continue;
             }
 
@@ -1383,8 +1430,10 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             const PacketAuth decision = authenticate_packet(
                 wire_auth, g_allow_protocol_v1, version, 0);
             if (decision != PacketAuth::AcceptV1) {
-                logger->log(AsyncLogger::WARN,
-                    "Protocol v1 (CRC-only) rejected. Set allow_protocol_v1 = true to accept legacy clients. Dropping connection.");
+                // The v1 body is not read, so it cannot supply a device_id.
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "Protocol v1 (CRC-only) rejected. Set allow_protocol_v1 = true to accept legacy clients. Dropping connection.",
+                    session.wire_log);
                 break;
             }
             uint8_t rest[8];

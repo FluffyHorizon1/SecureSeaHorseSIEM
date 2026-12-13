@@ -35,6 +35,7 @@ set(SEAHORSE_TESTS
     test_socket_io
     test_mtls_x509
     test_wire_auth
+    test_wire_auth_log
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -74,6 +75,16 @@ endif()
 if(TARGET test_wire_auth)
     target_compile_definitions(test_wire_auth PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_wire_auth_log reads server.cpp and exercises getpeername.
+if(TARGET test_wire_auth_log)
+    target_compile_definitions(test_wire_auth_log PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+if(TARGET test_wire_auth_log AND WIN32)
+    target_link_libraries(test_wire_auth_log PRIVATE ws2_32)
 endif()
 
 # test_conf_honest opens the shipped conf files from the source tree.
