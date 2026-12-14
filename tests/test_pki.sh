@@ -161,6 +161,16 @@ crl_path = $crl
 EOF
 }
 
+# stdbuf preloads libstdbuf ahead of libasan, and ASan aborts with
+# "runtime does not come first". Keep line buffering; disable that check.
+run_logged() {
+    if [ -n "${ASAN_OPTIONS:-}" ]; then
+        ASAN_OPTIONS="${ASAN_OPTIONS}:verify_asan_link_order=0" stdbuf -oL -eL "$@"
+    else
+        stdbuf -oL -eL "$@"
+    fi
+}
+
 require_bins() {
     [ -n "$SERVER" ] && [ -x "$SERVER" ] || fail "server binary missing: $SERVER"
     [ -n "$CLIENT" ] && [ -x "$CLIENT" ] || fail "client binary missing: $CLIENT"
@@ -168,7 +178,7 @@ require_bins() {
 
 start_server() {
     local conf="$1" out="$2"
-    stdbuf -oL -eL "$SERVER" --config "$conf" >"$out" 2>&1 &
+    run_logged "$SERVER" --config "$conf" >"$out" 2>&1 &
     PIDS+=("$!")
     if ! wait_for "$out" "Secure mTLS Server started" 25; then
         echo "----- server output -----" >&2
@@ -179,7 +189,7 @@ start_server() {
 
 start_client() {
     local bin="$1" conf="$2" out="$3"
-    stdbuf -oL -eL "$bin" --config "$conf" >"$out" 2>&1 &
+    run_logged "$bin" --config "$conf" >"$out" 2>&1 &
     PIDS+=("$!")
 }
 
@@ -315,7 +325,7 @@ ok "empty crl_path still starts the server"
 
 write_server_conf "$rt" "$(free_port)" "$certs" "$rt/missing.pem"
 set +e
-timeout 25 stdbuf -oL -eL "$SERVER" --config "$rt/server.conf" >"$rt/missing.out" 2>&1
+timeout 25 run_logged "$SERVER" --config "$rt/server.conf" >"$rt/missing.out" 2>&1
 miss_rc=$?
 set -e
 [ "$miss_rc" -ne 0 ] && [ "$miss_rc" -ne 124 ] || fail "missing CRL exited $miss_rc"
@@ -325,7 +335,7 @@ ok "missing CRL fails closed"
 echo "not a crl" > "$rt/bad.pem"
 write_server_conf "$rt" "$(free_port)" "$certs" "$rt/bad.pem"
 set +e
-timeout 25 stdbuf -oL -eL "$SERVER" --config "$rt/server.conf" >"$rt/bad.out" 2>&1
+timeout 25 run_logged "$SERVER" --config "$rt/server.conf" >"$rt/bad.out" 2>&1
 bad_rc=$?
 set -e
 [ "$bad_rc" -ne 0 ] && [ "$bad_rc" -ne 124 ] || fail "corrupt CRL exited $bad_rc"
@@ -334,7 +344,7 @@ ok "unreadable CRL fails closed"
 
 write_client_conf "$rt" 1 "$certs" "$certs/client.crt" "$certs/client.key" "$rt/missing.pem"
 set +e
-timeout 25 stdbuf -oL -eL "$CLIENT" --config "$rt/client.conf" >"$rt/client-missing.out" 2>&1
+timeout 25 run_logged "$CLIENT" --config "$rt/client.conf" >"$rt/client-missing.out" 2>&1
 cmiss_rc=$?
 set -e
 [ "$cmiss_rc" -ne 0 ] && [ "$cmiss_rc" -ne 124 ] || fail "client missing CRL exited $cmiss_rc"
