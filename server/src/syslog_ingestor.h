@@ -23,6 +23,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <cerrno>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/select.h>
@@ -92,6 +93,7 @@ struct SyslogCounters {
     uint64_t accepted = 0;
     uint64_t rejected_handshake = 0;
     uint64_t frame_too_large = 0;
+    uint64_t frames_malformed = 0;
     uint64_t rate_limited = 0;
     uint64_t parse_failures = 0;
     uint64_t refused_connections = 0;
@@ -174,6 +176,8 @@ private:
     mutable std::mutex          listeners_mu_;
     std::mutex                  admit_mu_;
     int                         active_ = 0;
+    std::mutex                  conn_mu_;
+    std::vector<std::thread>    conn_threads_;
     mutable std::mutex          counter_mu_;
     SyslogCounters              counters_{};
 };
@@ -615,6 +619,7 @@ inline void SyslogIngestor::accept_loop(LiveListener* live) {
 #else
         int rc = select(static_cast<int>(live->fd) + 1, &rfds, nullptr, nullptr, &tv);
 #endif
+        if (!running_) break;
         if (rc <= 0) continue;
         sockaddr_in peer{};
         socklen_t plen = sizeof(peer);
@@ -630,13 +635,24 @@ inline void SyslogIngestor::accept_loop(LiveListener* live) {
             syslog_close_socket(client);
             continue;
         }
+        if (!running_) {
+            syslog_close_socket(client);
+            release_slot();
+            break;
+        }
         ListenerConfig cfg = live->cfg;
         auto task = [this, client, cfg]() {
             serve_connection(client, cfg);
             release_slot();
         };
-        if (runner_) runner_(std::move(task));
-        else task();
+        // Own threads, capped by max_connections. The agent pool is not
+        // used, so a handshake cannot take an agent worker.
+        if (runner_) {
+            runner_(std::move(task));
+        } else {
+            std::lock_guard<std::mutex> lock(conn_mu_);
+            conn_threads_.emplace_back(std::move(task));
+        }
     }
 }
 
@@ -671,7 +687,10 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
         acc = SSL_accept(ssl);
         if (acc == 1) break;
         const int err = SSL_get_error(ssl, acc);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
         break;
     }
     X509* peer_cert = (acc == 1) ? seahorse_get_peer_cert(ssl) : nullptr;
@@ -685,12 +704,31 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
         return;
     }
     bump(&SyslogCounters::accepted);
-    syslog_set_timeouts(fd, cfg.idle_timeout_s > 0 ? cfg.idle_timeout_s : 120);
+    const int idle_s = cfg.idle_timeout_s > 0 ? cfg.idle_timeout_s : 120;
+    const auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(idle_s);
+    // Slice the read so stop() returns without waiting out the idle timeout.
+    syslog_set_timeouts(fd, 1);
 
     int32_t device_id = cfg.device_id;
     CertNames names = cert_names_from_ssl(ssl);
     CertIdentity ident = derive_device_identity(names);
-    if (ident.status == CertIdentityStatus::Bound) device_id = ident.device_id;
+    switch (ident.status) {
+        case CertIdentityStatus::Bound:
+            device_id = ident.device_id;
+            break;
+        case CertIdentityStatus::Absent:
+            device_id = cfg.device_id;
+            break;
+        case CertIdentityStatus::Ambiguous:
+        case CertIdentityStatus::Invalid:
+            bump(&SyslogCounters::rejected_handshake);
+            log_line("syslog: rejected certificate status="
+                     + std::string(cert_identity_status_str(ident.status))
+                     + " from " + peer);
+            SSL_free(ssl);
+            syslog_close_socket(fd);
+            return;
+    }
 
     const size_t max_msg = cfg.max_message_bytes > 0
         ? static_cast<size_t>(cfg.max_message_bytes)
@@ -702,7 +740,7 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
     auto window_start = std::chrono::steady_clock::now();
     const int eps = cfg.max_events_per_sec > 0 ? cfg.max_events_per_sec : 500;
     bool drop = false;
-    while (running_ && !drop) {
+    while (running_ && !drop && std::chrono::steady_clock::now() < idle_deadline) {
         FrameTake frame = take_syslog_frame(buf, max_msg);
         if (frame.kind == FrameKind::NeedMore) {
             if (buf.size() >= buf_cap) {
@@ -713,7 +751,17 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
             }
             char tmp[4096];
             const int n = SSL_read(ssl, tmp, sizeof(tmp));
-            if (n <= 0) break;
+            if (n <= 0) {
+                if (!running_ || std::chrono::steady_clock::now() >= idle_deadline) break;
+                const int err = SSL_get_error(ssl, n);
+                if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+#ifdef _WIN32
+                if (err == SSL_ERROR_SYSCALL && WSAGetLastError() == WSAETIMEDOUT) continue;
+#else
+                if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+#endif
+                break;
+            }
             if (buf.size() + static_cast<size_t>(n) > buf_cap) {
                 bump(&SyslogCounters::frame_too_large);
                 log_line("syslog: frame too large from " + peer);
@@ -723,7 +771,13 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
             buf.append(tmp, static_cast<size_t>(n));
             continue;
         }
-        if (frame.kind == FrameKind::TooLarge || frame.kind == FrameKind::Bad) {
+        if (frame.kind == FrameKind::Bad) {
+            bump(&SyslogCounters::frames_malformed);
+            log_line("syslog: malformed frame from " + peer);
+            drop = true;
+            break;
+        }
+        if (frame.kind == FrameKind::TooLarge) {
             bump(&SyslogCounters::frame_too_large);
             log_line("syslog: frame too large from " + peer);
             drop = true;
@@ -757,18 +811,34 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
 
 inline void SyslogIngestor::stop() {
     running_ = false;
+    std::vector<std::thread> accept_threads;
+    {
+        std::lock_guard<std::mutex> lock(listeners_mu_);
+        for (auto& live : live_) {
+            if (live.accept_thread.joinable())
+                accept_threads.push_back(std::move(live.accept_thread));
+        }
+    }
+    for (auto& t : accept_threads) t.join();
     {
         std::lock_guard<std::mutex> lock(listeners_mu_);
         for (auto& live : live_) {
             if (live.fd != kInvalidSyslogSocket) {
                 syslog_close_socket(live.fd);
+                live.fd = kInvalidSyslogSocket;
             }
         }
+        live_.clear();
     }
-    for (auto& live : live_) {
-        if (live.accept_thread.joinable()) live.accept_thread.join();
+    std::vector<std::thread> conns;
+    {
+        std::lock_guard<std::mutex> lock(conn_mu_);
+        conns.swap(conn_threads_);
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (auto& t : conns) {
+        if (t.joinable()) t.join();
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (std::chrono::steady_clock::now() < deadline) {
         int active = 0;
         {
@@ -778,9 +848,11 @@ inline void SyslogIngestor::stop() {
         if (active == 0) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    std::lock_guard<std::mutex> lock(listeners_mu_);
-    for (auto& live : live_) live.fd = kInvalidSyslogSocket;
-    live_.clear();
+}
+
+inline bool start_syslog_listener(SyslogIngestor& in, bool enabled) {
+    if (!enabled) return false;
+    return in.start();
 }
 
 inline void SyslogForwarder::configure(const UpstreamConfig& cfg) { cfg_ = cfg; }

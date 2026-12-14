@@ -2121,8 +2121,10 @@ int main(int argc, char* argv[]) {
                     j.kv_int("syslog_accepted", static_cast<int64_t>(sc.accepted));
                     j.kv_int("syslog_rejected_handshake", static_cast<int64_t>(sc.rejected_handshake));
                     j.kv_int("syslog_frame_too_large", static_cast<int64_t>(sc.frame_too_large));
+                    j.kv_int("syslog_frames_malformed", static_cast<int64_t>(sc.frames_malformed));
                     j.kv_int("syslog_rate_limited", static_cast<int64_t>(sc.rate_limited));
                     j.kv_int("syslog_parse_failures", static_cast<int64_t>(sc.parse_failures));
+                    j.kv_int("syslog_refused_connections", static_cast<int64_t>(sc.refused_connections));
                 }
                 j.end_object();
                 return HttpResponse::json(j.str());
@@ -2526,9 +2528,6 @@ int main(int argc, char* argv[]) {
                         g_syslog->set_logger([](const std::string& line) {
                             if (logger) logger->log(AsyncLogger::WARN, line);
                         });
-                        g_syslog->set_runner([&pool](std::function<void()> fn) {
-                            pool.enqueue(std::move(fn));
-                        });
                         seahorse::syslog::SyslogIngestor::ListenerConfig lcfg;
                         lcfg.transport = seahorse::syslog::Transport::TcpTls;
                         lcfg.port = syslog_port;
@@ -2539,7 +2538,7 @@ int main(int argc, char* argv[]) {
                         lcfg.device_id = syslog_dev;
                         lcfg.tls_ctx = g_syslog_ctx;
                         g_syslog->add_listener(lcfg);
-                        if (!g_syslog->start()) {
+                        if (!seahorse::syslog::start_syslog_listener(*g_syslog, syslog_on)) {
                             logger->log(AsyncLogger::ERROR_LOG, "syslog: listener did not start");
                             g_syslog->stop();
                             g_syslog.reset();

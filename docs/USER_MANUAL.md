@@ -731,7 +731,7 @@ Correlated incidents are assigned IDs, tracked as active/resolved, and available
 
 `syslog_listener_enabled` defaults to false. While it is false the server does not open TCP 6514. When it is true, the server accepts RFC 5424 on that port with mutual TLS (TLS 1.2 or newer, a client certificate from `ca_path`). The bind address defaults to `127.0.0.1`. A different address is refused unless `syslog_allow_remote` is true. Frames are RFC 6587 octet counting, with a newline-terminated frame accepted as a fallback. A frame over 64 KiB closes the connection. Each connection is limited to `syslog_max_events_per_sec` (default 500) and to `syslog_max_connections` (default 16).
 
-The device id is taken from the collector certificate (`device-<id>.agent.seahorse`, `urn:seahorse:device:<id>`, or CN `device-<id>`). `syslog_device_id` (default 9000) is used only when the certificate has no device id. The hostname and app-name in the syslog header are stored as message fields and are not the device identity.
+The device id is taken from the collector certificate (`device-<id>.agent.seahorse`, `urn:seahorse:device:<id>`, or CN `device-<id>`). `syslog_device_id` (default 9000) is used only when that certificate has no device id. A certificate with an ambiguous or invalid device id is rejected. The hostname and app-name in the syslog header are stored as message fields and are not the device identity. Collector connections run on their own threads, capped by `syslog_max_connections`, and a handshake that does not finish is closed after 10 seconds. They do not use the agent thread pool.
 
 UDP 514 and the CEF/LEEF forwarder are not started.
 
@@ -745,7 +745,7 @@ UDP 514 and the CEF/LEEF forwarder are not started.
 | `syslog_tls_key` | `certs/syslog.key` | Listener private key |
 | `syslog_max_connections` | `16` | Simultaneous collectors |
 | `syslog_max_events_per_sec` | `500` | Per connection; extra messages are counted and dropped |
-| `syslog_device_id` | `9000` | Fallback device id |
+| `syslog_device_id` | `9000` | Fallback only when the certificate has no device id |
 
 `/api/stats` includes `syslog_accepted`, `syslog_rejected_handshake`, `syslog_frame_too_large`, `syslog_rate_limited`, and `syslog_parse_failures`.
 

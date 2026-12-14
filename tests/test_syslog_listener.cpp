@@ -85,7 +85,8 @@ bool add_uri_san(X509* cert, const std::string& uri) {
 }
 
 X509* make_cert(EVP_PKEY* subject_key, X509* issuer, EVP_PKEY* issuer_key,
-                const char* cn, int serial, bool is_ca, const char* uri) {
+                const char* cn, int serial, bool is_ca, const char* uri,
+                const char* san_conf = nullptr) {
     X509* cert = X509_new();
     if (!cert) return nullptr;
     X509_set_version(cert, 2);
@@ -106,6 +107,11 @@ X509* make_cert(EVP_PKEY* subject_key, X509* issuer, EVP_PKEY* issuer_key,
     if (is_ca) {
         if (!add_ext(cert, NID_basic_constraints, "critical,CA:TRUE")
             || !add_ext(cert, NID_key_usage, "critical,keyCertSign,cRLSign")) {
+            X509_free(cert);
+            return nullptr;
+        }
+    } else if (san_conf) {
+        if (!add_ext(cert, NID_subject_alt_name, san_conf)) {
             X509_free(cert);
             return nullptr;
         }
@@ -269,6 +275,16 @@ int main() {
         CHECK(big.kind == FrameKind::TooLarge);
         auto partial = take_syslog_frame("5 <14", 100);
         CHECK(partial.kind == FrameKind::NeedMore);
+        auto bad_sep = take_syslog_frame("5x<14>x", 100);
+        CHECK(bad_sep.kind == FrameKind::Bad);
+        auto zero = take_syslog_frame("0 ", 100);
+        CHECK(zero.kind == FrameKind::Bad);
+        auto digits = take_syslog_frame("12345678901 ", 100);
+        CHECK(digits.kind == FrameKind::TooLarge);
+        std::string huge(80, 'B');
+        huge.push_back('\n');
+        auto lf_big = take_syslog_frame(huge, 64);
+        CHECK(lf_big.kind == FrameKind::TooLarge);
     }
 #ifndef _WIN32
 
@@ -284,13 +300,23 @@ int main() {
     const auto other_crt = g_dir / "other.crt";
     const auto other_key_path = g_dir / "other.key";
     const auto other_ca = g_dir / "other-ca.crt";
+    const auto absent_crt = g_dir / "absent.crt";
+    const auto absent_key_path = g_dir / "absent.key";
+    const auto amb_crt = g_dir / "ambiguous.crt";
+    const auto amb_key_path = g_dir / "ambiguous.key";
+    const auto bad_crt = g_dir / "invalid.crt";
+    const auto bad_key_path = g_dir / "invalid.key";
 
     OwnedKey ca_key{make_key()};
     OwnedKey srv_key{make_key()};
     OwnedKey cli_key{make_key()};
     OwnedKey other_ca_key{make_key()};
     OwnedKey other_cli_key{make_key()};
+    OwnedKey absent_key{make_key()};
+    OwnedKey amb_key{make_key()};
+    OwnedKey bad_key{make_key()};
     CHECK(ca_key.key && srv_key.key && cli_key.key && other_ca_key.key && other_cli_key.key);
+    CHECK(absent_key.key && amb_key.key && bad_key.key);
 
     OwnedCert ca{make_cert(ca_key.key, nullptr, ca_key.key, "SeaHorse-Test-CA", 1, true, nullptr)};
     OwnedCert server{make_cert(srv_key.key, ca.cert, ca_key.key, "seahorse-syslog", 2, false, nullptr)};
@@ -299,7 +325,13 @@ int main() {
     OwnedCert other_ca_cert{make_cert(other_ca_key.key, nullptr, other_ca_key.key, "Other-CA", 1, true, nullptr)};
     OwnedCert other_client{make_cert(other_cli_key.key, other_ca_cert.cert, other_ca_key.key,
                                      "device-9", 2, false, "urn:seahorse:device:9")};
+    OwnedCert absent{make_cert(absent_key.key, ca.cert, ca_key.key, "collector", 4, false, nullptr)};
+    OwnedCert ambiguous{make_cert(amb_key.key, ca.cert, ca_key.key, "collector", 5, false, nullptr,
+                                  "DNS:device-1.agent.seahorse,DNS:device-2.agent.seahorse")};
+    OwnedCert invalid_id{make_cert(bad_key.key, ca.cert, ca_key.key, "collector", 6, false, nullptr,
+                                   "DNS:device-007.agent.seahorse")};
     CHECK(ca.cert && server.cert && client.cert && other_ca_cert.cert && other_client.cert);
+    CHECK(absent.cert && ambiguous.cert && invalid_id.cert);
     CHECK(write_key(ca_key_path, ca_key.key));
     CHECK(write_cert(ca_crt, ca.cert));
     CHECK(write_key(srv_key_path, srv_key.key));
@@ -309,6 +341,12 @@ int main() {
     CHECK(write_cert(other_ca, other_ca_cert.cert));
     CHECK(write_key(other_key_path, other_cli_key.key));
     CHECK(write_cert(other_crt, other_client.cert));
+    CHECK(write_key(absent_key_path, absent_key.key));
+    CHECK(write_cert(absent_crt, absent.cert));
+    CHECK(write_key(amb_key_path, amb_key.key));
+    CHECK(write_cert(amb_crt, ambiguous.cert));
+    CHECK(write_key(bad_key_path, bad_key.key));
+    CHECK(write_cert(bad_crt, invalid_id.cert));
 
     SSL_CTX* ctx = create_syslog_tls_context(srv_crt.string(), srv_key_path.string(), ca_crt.string());
     CHECK(ctx != nullptr);
@@ -369,8 +407,14 @@ int main() {
         TlsClient big;
         CHECK(client_handshake(big, port, cli_crt.string().c_str(), cli_key_path.string().c_str(),
                                ca_crt.string().c_str()));
+        const auto before_big = ingestor.counters().frame_too_large;
+        const size_t before_sink = sink.snapshot().size();
         (void)send_all(big.ssl, "200 " + std::string(200, 'A'));
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK(ingestor.counters().frame_too_large == before_big + 1);
+        CHECK(sink.snapshot().size() == before_sink);
+        char scratch = 0;
+        CHECK(SSL_read(big.ssl, &scratch, 1) <= 0);
         big.close_all();
     }
 
@@ -381,12 +425,37 @@ int main() {
         CHECK(client_handshake(fast, port, cli_crt.string().c_str(), cli_key_path.string().c_str(),
                                ca_crt.string().c_str()));
         const size_t before = sink.snapshot().size();
+        const auto limited_before = ingestor.counters().rate_limited;
         for (int i = 0; i < 6; ++i) CHECK(send_all(fast.ssl, frame));
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
         const size_t added = sink.snapshot().size() - before;
-        CHECK(added <= 3);
-        CHECK(ingestor.counters().rate_limited >= 1);
+        CHECK(added == 3);
+        CHECK(ingestor.counters().rate_limited == limited_before + 3);
         fast.close_all();
+    }
+
+    {
+        TlsClient none;
+        CHECK(client_handshake(none, port, absent_crt.string().c_str(), absent_key_path.string().c_str(),
+                               ca_crt.string().c_str()));
+        const std::string msg = rfc5424("no device id");
+        CHECK(send_all(none.ssl, std::to_string(msg.size()) + " " + msg));
+        CHECK(wait_for(sink, sink.snapshot().size() + 1, 3000));
+        CHECK(sink.snapshot().back().device_id == 9000);
+        none.close_all();
+    }
+    {
+        const auto rejected = ingestor.counters().rejected_handshake;
+        TlsClient amb;
+        CHECK(!client_handshake(amb, port, amb_crt.string().c_str(), amb_key_path.string().c_str(),
+                                ca_crt.string().c_str(), true));
+        amb.close_all();
+        TlsClient bad;
+        CHECK(!client_handshake(bad, port, bad_crt.string().c_str(), bad_key_path.string().c_str(),
+                                ca_crt.string().c_str(), true));
+        bad.close_all();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(ingestor.counters().rejected_handshake >= rejected + 2);
     }
 
     ingestor.stop();
@@ -459,6 +528,14 @@ int main() {
     CHECK(closed.add_listener(remote));
     CHECK(!closed.start());
     CHECK(closed.bound_port() == 0);
+
+    SyslogIngestor disabled([&](const SyslogEvent&) {});
+    SyslogIngestor::ListenerConfig off = cfg;
+    off.tls_ctx = ctx;
+    off.port = 0;
+    CHECK(disabled.add_listener(off));
+    CHECK(!seahorse::syslog::start_syslog_listener(disabled, false));
+    CHECK(disabled.bound_port() == 0);
 
     SSL_CTX_free(ctx);
     SSL_CTX_free(ctx2);
