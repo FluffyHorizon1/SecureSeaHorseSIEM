@@ -439,11 +439,15 @@ void process_report(RawTelemetry& current, AgentSession& session) {
     std::shared_ptr<DeviceState> state;
     {
         std::lock_guard<std::mutex> lock(registry_mutex);
-        if (device_registry.find(current.device_id) == device_registry.end()) {
-            device_registry[current.device_id] = std::make_shared<DeviceState>();
-            logger->log(AsyncLogger::INFO, "New Device Registered: " + std::to_string(current.device_id));
+        // RawTelemetry is packed, so device_id is not aligned. std::map binds
+        // a const reference to the key and UBSan rejects that address.
+        int32_t device_id = 0;
+        std::memcpy(&device_id, &current.device_id, sizeof(device_id));
+        if (device_registry.find(device_id) == device_registry.end()) {
+            device_registry[device_id] = std::make_shared<DeviceState>();
+            logger->log(AsyncLogger::INFO, "New Device Registered: " + std::to_string(device_id));
         }
-        state = device_registry[current.device_id];
+        state = device_registry[device_id];
     }
 
     {
