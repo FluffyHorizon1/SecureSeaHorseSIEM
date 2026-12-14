@@ -36,6 +36,7 @@ set(SEAHORSE_TESTS
     test_mtls_x509
     test_wire_auth
     test_wire_auth_log
+    test_syslog_listener
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -65,10 +66,23 @@ endforeach()
 # test_deserializers pulls in fim_common.h, which includes OpenSSL for the
 # file hasher. Linking the imported target supplies the include path (vcpkg
 # on Windows does not put those headers on the default search path).
-if(TARGET test_deserializers)
+# test_parsers and test_syslog_listener include syslog_ingestor.h, which
+# includes OpenSSL for the TLS listener.
+if(TARGET test_deserializers OR TARGET test_parsers OR TARGET test_syslog_listener)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
+endif()
+if(TARGET test_deserializers)
     target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
+endif()
+if(TARGET test_parsers)
+    target_link_libraries(test_parsers PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+if(TARGET test_syslog_listener)
+    target_link_libraries(test_syslog_listener PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(test_syslog_listener PRIVATE ws2_32)
+    endif()
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.

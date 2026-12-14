@@ -7,15 +7,57 @@
 // upstream SIEM (Splunk, QRadar, Sentinel) using the same wire format those
 // products already understand.
 //
-// Supports UDP 514 and TCP 6514 (TLS). Both listeners feed the same parser
-// and hand off events to the regex + sigma engines exactly like agent-sourced
-// telemetry — they become first-class security_events.
+// TCP 6514 with mTLS is implemented (off unless syslog_listener_enabled).
+// UDP 514 and plain TCP are not. Parsed events are handed to the sink the
+// server wires to the regex engine, the correlator, and security_events.
 // =============================================================================
 #pragma once
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#ifdef _WIN32
+using SyslogSocket = SOCKET;
+constexpr SyslogSocket kInvalidSyslogSocket = INVALID_SOCKET;
+#else
+using SyslogSocket = int;
+constexpr SyslogSocket kInvalidSyslogSocket = -1;
+#endif
+
+inline void syslog_close_socket(SyslogSocket fd) {
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    ::close(fd);
+#endif
+}
+
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#include "mtls_identity.h"
+#include "mtls_peer.h"
+
 #include <atomic>
+#include <csignal>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <sstream>
@@ -39,7 +81,34 @@ struct SyslogEvent {
     std::string msgid;
     std::string message;               // the free-text payload
     std::string raw;                   // untouched, for audit
+    // Filled by the TLS listener. parse() leaves both at their defaults.
+    // device_id comes from the client certificate, or syslog_device_id.
+    // peer_ip is the TCP peer. hostname above is not an identity.
+    int32_t     device_id = 0;
+    std::string peer_ip;
 };
+
+struct SyslogCounters {
+    uint64_t accepted = 0;
+    uint64_t rejected_handshake = 0;
+    uint64_t frame_too_large = 0;
+    uint64_t rate_limited = 0;
+    uint64_t parse_failures = 0;
+    uint64_t refused_connections = 0;
+};
+
+enum class FrameKind { NeedMore, Ok, TooLarge, Bad };
+
+struct FrameTake {
+    FrameKind kind = FrameKind::NeedMore;
+    size_t consumed = 0;
+    std::string message;
+};
+
+// RFC 6587: a leading digit is octet counting (`<len> <msg>`). Anything else
+// is non-transparent framing ended by LF. A frame over max_message is
+// TooLarge and the caller drops the connection.
+inline FrameTake take_syslog_frame(const std::string& buf, size_t max_message);
 
 using SyslogSink = std::function<void(const SyslogEvent&)>;
 
@@ -51,24 +120,62 @@ public:
         std::string bind = "0.0.0.0";
         std::string tls_cert_path;      // TcpTls only
         std::string tls_key_path;
+        std::string tls_ca_path;
         int         max_message_bytes = 64 * 1024;
+        bool        allow_remote = false;
+        int         max_connections = 16;
+        int         max_events_per_sec = 500;
+        int         device_id = 9000;
+        int         handshake_timeout_s = 10;
+        int         idle_timeout_s = 120;
+        SSL_CTX*    tls_ctx = nullptr;   // not owned; required for TcpTls
     };
+
+    using Runner = std::function<void(std::function<void()>)>;
+    using LogFn = std::function<void(const std::string&)>;
 
     explicit SyslogIngestor(SyslogSink sink) : sink_(std::move(sink)) {}
 
     bool add_listener(const ListenerConfig& cfg);
-    void start();
+    // Runs TcpTls listeners. Udp and plain Tcp are ignored.
+    // False when a listener was refused (non-loopback without
+    // allow_remote, or no TLS context).
+    bool start();
     void stop();
+
+    void set_runner(Runner runner) { runner_ = std::move(runner); }
+    void set_logger(LogFn logger) { logger_ = std::move(logger); }
+    SyslogCounters counters() const;
+    int bound_port() const;
 
     // Parser — exposed for unit tests and for replay from the DB.
     static SyslogEvent parse(const std::string& raw);
 
 private:
+    struct LiveListener {
+        ListenerConfig cfg;
+        SyslogSocket fd = kInvalidSyslogSocket;
+        int port = 0;
+        std::thread accept_thread;
+    };
+
+    void accept_loop(LiveListener* live);
+    void serve_connection(SyslogSocket fd, const ListenerConfig& cfg);
+    void log_line(const std::string& line);
+    bool admit(int max_connections);
+    void release_slot();
+
     SyslogSink                  sink_;
+    Runner                      runner_;
+    LogFn                       logger_;
     std::vector<ListenerConfig> listeners_;
-    std::vector<std::thread>    threads_;
+    std::vector<LiveListener>   live_;
     std::atomic<bool>           running_{false};
-    std::mutex                  listeners_mu_;
+    mutable std::mutex          listeners_mu_;
+    std::mutex                  admit_mu_;
+    int                         active_ = 0;
+    mutable std::mutex          counter_mu_;
+    SyslogCounters              counters_{};
 };
 
 class SyslogForwarder {
@@ -102,10 +209,9 @@ private:
 
 
 // -----------------------------------------------------------------------------
-// RFC 5424 / RFC 3164 parser and CEF/LEEF serializers (header-only).
-// Live UDP/TCP listeners are not implemented here: add_listener stores the
-// config, start()/stop() only flip the running flag, and send() is a no-op.
-// Unit tests cover parse() / to_cef() / to_leef().
+// RFC 5424 / RFC 3164 parser, CEF/LEEF serializers, and the TLS listener.
+// parse() is unchanged. UDP and plain TCP are not opened. The forwarder
+// send() stays a no-op.
 // -----------------------------------------------------------------------------
 
 namespace detail_syslog {
@@ -288,14 +394,394 @@ inline SyslogEvent SyslogIngestor::parse(const std::string& raw_in) {
     return ev;
 }
 
+inline FrameTake take_syslog_frame(const std::string& buf, size_t max_message) {
+    FrameTake out;
+    if (buf.empty()) return out;
+    const size_t cap = max_message == 0 ? detail_syslog::kMaxMessage : max_message;
+    auto too_big = [&]() {
+        out.kind = FrameKind::TooLarge;
+        return out;
+    };
+    auto bad = [&]() {
+        out.kind = FrameKind::Bad;
+        return out;
+    };
+    if (detail_syslog::is_digit(buf[0])) {
+        size_t i = 0;
+        unsigned long long len = 0;
+        while (i < buf.size() && detail_syslog::is_digit(buf[i])) {
+            if (i >= 10) return too_big();
+            len = len * 10ull + static_cast<unsigned>(buf[i] - '0');
+            if (len > cap) return too_big();
+            ++i;
+        }
+        if (i == buf.size()) return out;
+        if (buf[i] != ' ') return bad();
+        if (len == 0) return bad();
+        const size_t need = i + 1 + static_cast<size_t>(len);
+        if (buf.size() < need) return out;
+        out.kind = FrameKind::Ok;
+        out.consumed = need;
+        out.message.assign(buf, i + 1, static_cast<size_t>(len));
+        return out;
+    }
+    const size_t nl = buf.find('\n');
+    if (nl == std::string::npos) {
+        if (buf.size() > cap) return too_big();
+        return out;
+    }
+    size_t msg_len = nl;
+    if (msg_len > 0 && buf[msg_len - 1] == '\r') --msg_len;
+    if (msg_len > cap) return too_big();
+    out.kind = FrameKind::Ok;
+    out.consumed = nl + 1;
+    out.message.assign(buf, 0, msg_len);
+    return out;
+}
+
+inline bool syslog_bind_is_loopback(const std::string& bind_addr) {
+    return bind_addr == "127.0.0.1" || bind_addr == "localhost";
+}
+
+inline SSL_CTX* create_syslog_tls_context(const std::string& cert_path,
+                                          const std::string& key_path,
+                                          const std::string& ca_path) {
+    SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return nullptr;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3
+                          | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1
+                          | SSL_OP_NO_COMPRESSION
+                          | SSL_OP_CIPHER_SERVER_PREFERENCE
+                          | SSL_OP_NO_RENEGOTIATION);
+    SSL_CTX_set_cipher_list(ctx,
+        "ECDHE-ECDSA-AES256-GCM-SHA384:"
+        "ECDHE-RSA-AES256-GCM-SHA384:"
+        "ECDHE-ECDSA-CHACHA20-POLY1305:"
+        "ECDHE-RSA-CHACHA20-POLY1305:"
+        "ECDHE-ECDSA-AES128-GCM-SHA256:"
+        "ECDHE-RSA-AES128-GCM-SHA256");
+    if (SSL_CTX_use_certificate_file(ctx, cert_path.c_str(), SSL_FILETYPE_PEM) <= 0
+        || SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) <= 0
+        || SSL_CTX_check_private_key(ctx) != 1
+        || SSL_CTX_load_verify_locations(ctx, ca_path.c_str(), nullptr) <= 0) {
+        SSL_CTX_free(ctx);
+        return nullptr;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    return ctx;
+}
+
+inline void syslog_set_timeouts(SyslogSocket fd, int seconds) {
+    if (seconds < 1) seconds = 1;
+#ifdef _WIN32
+    DWORD ms = static_cast<DWORD>(seconds) * 1000u;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+    timeval tv;
+    tv.tv_sec = seconds;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+inline std::string syslog_peer_ip(SyslogSocket fd) {
+    sockaddr_in peer{};
+    socklen_t len = sizeof(peer);
+    if (getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &len) != 0) return "unknown";
+    char buf[INET_ADDRSTRLEN];
+    if (!inet_ntop(AF_INET, &peer.sin_addr, buf, sizeof(buf))) return "unknown";
+    return std::string(buf);
+}
+
+inline void SyslogIngestor::log_line(const std::string& line) {
+    if (logger_) logger_(line);
+}
+
+inline bool SyslogIngestor::admit(int max_connections) {
+    if (max_connections < 1) max_connections = 1;
+    std::lock_guard<std::mutex> lock(admit_mu_);
+    if (active_ >= max_connections) return false;
+    ++active_;
+    return true;
+}
+
+inline void SyslogIngestor::release_slot() {
+    std::lock_guard<std::mutex> lock(admit_mu_);
+    if (active_ > 0) --active_;
+}
+
+inline SyslogCounters SyslogIngestor::counters() const {
+    std::lock_guard<std::mutex> lock(counter_mu_);
+    return counters_;
+}
+
+inline int SyslogIngestor::bound_port() const {
+    std::lock_guard<std::mutex> lock(listeners_mu_);
+    for (const auto& live : live_) {
+        if (live.port > 0) return live.port;
+    }
+    return 0;
+}
+
 inline bool SyslogIngestor::add_listener(const ListenerConfig& cfg) {
     std::lock_guard<std::mutex> lock(listeners_mu_);
+    if (running_) return false;
     listeners_.push_back(cfg);
     return true;
 }
 
-inline void SyslogIngestor::start() { running_ = true; }
-inline void SyslogIngestor::stop()  { running_ = false; }
+inline bool SyslogIngestor::start() {
+#ifndef _WIN32
+    // A collector that vanishes mid-write must not kill the process.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    std::lock_guard<std::mutex> lock(listeners_mu_);
+    if (running_) return true;
+    bool any = false;
+    bool refused = false;
+    for (const auto& cfg : listeners_) {
+        if (cfg.transport != Transport::TcpTls) continue;
+        if (!syslog_bind_is_loopback(cfg.bind) && !cfg.allow_remote) {
+            log_line("syslog: refusing non-loopback bind " + cfg.bind
+                     + " (set syslog_allow_remote=true to allow it)");
+            refused = true;
+            continue;
+        }
+        if (!cfg.tls_ctx) {
+            log_line("syslog: TLS context missing; listener not started");
+            refused = true;
+            continue;
+        }
+        SyslogSocket fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd == kInvalidSyslogSocket) {
+            log_line("syslog: socket() failed");
+            refused = true;
+            continue;
+        }
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(cfg.port < 0 ? 0 : cfg.port));
+        const std::string host = (cfg.bind == "localhost") ? "127.0.0.1" : cfg.bind;
+        if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+            log_line("syslog: bind address is not IPv4: " + cfg.bind);
+            syslog_close_socket(fd);
+            refused = true;
+            continue;
+        }
+        if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0
+            || listen(fd, 16) != 0) {
+            log_line("syslog: bind/listen failed on " + host);
+            syslog_close_socket(fd);
+            refused = true;
+            continue;
+        }
+        sockaddr_in bound{};
+        socklen_t blen = sizeof(bound);
+        int port = cfg.port;
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &blen) == 0)
+            port = ntohs(bound.sin_port);
+        live_.push_back(LiveListener{});
+        LiveListener& live = live_.back();
+        live.cfg = cfg;
+        live.fd = fd;
+        live.port = port;
+        any = true;
+    }
+    if (!any) return !refused;
+    running_ = true;
+    for (auto& live : live_) {
+        if (live.fd == kInvalidSyslogSocket) continue;
+        LiveListener* raw = &live;
+        live.accept_thread = std::thread([this, raw]() { accept_loop(raw); });
+    }
+    return true;
+}
+
+inline void SyslogIngestor::accept_loop(LiveListener* live) {
+    while (running_) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(live->fd, &rfds);
+        timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+#ifdef _WIN32
+        int rc = select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        int rc = select(static_cast<int>(live->fd) + 1, &rfds, nullptr, nullptr, &tv);
+#endif
+        if (rc <= 0) continue;
+        sockaddr_in peer{};
+        socklen_t plen = sizeof(peer);
+        SyslogSocket client = accept(live->fd, reinterpret_cast<sockaddr*>(&peer), &plen);
+        if (client == kInvalidSyslogSocket) continue;
+        if (!admit(live->cfg.max_connections)) {
+            {
+                std::lock_guard<std::mutex> lock(counter_mu_);
+                counters_.refused_connections++;
+            }
+            log_line("syslog: refused connection from " + syslog_peer_ip(client)
+                     + " (connection limit)");
+            syslog_close_socket(client);
+            continue;
+        }
+        ListenerConfig cfg = live->cfg;
+        auto task = [this, client, cfg]() {
+            serve_connection(client, cfg);
+            release_slot();
+        };
+        if (runner_) runner_(std::move(task));
+        else task();
+    }
+}
+
+inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConfig& cfg) {
+    const std::string peer = syslog_peer_ip(fd);
+    auto bump = [&](uint64_t SyslogCounters::*field) {
+        std::lock_guard<std::mutex> lock(counter_mu_);
+        counters_.*field += 1;
+    };
+    auto reject = [&]() {
+        bump(&SyslogCounters::rejected_handshake);
+        log_line("syslog: rejected handshake from " + peer);
+    };
+    if (!cfg.tls_ctx) {
+        reject();
+        syslog_close_socket(fd);
+        return;
+    }
+    syslog_set_timeouts(fd, cfg.handshake_timeout_s > 0 ? cfg.handshake_timeout_s : 10);
+    SSL* ssl = SSL_new(cfg.tls_ctx);
+    if (!ssl) {
+        reject();
+        syslog_close_socket(fd);
+        return;
+    }
+    SSL_set_fd(ssl, static_cast<int>(fd));
+    SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::seconds(cfg.handshake_timeout_s > 0 ? cfg.handshake_timeout_s : 10);
+    int acc = -1;
+    while (running_ && std::chrono::steady_clock::now() < deadline) {
+        acc = SSL_accept(ssl);
+        if (acc == 1) break;
+        const int err = SSL_get_error(ssl, acc);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
+        break;
+    }
+    X509* peer_cert = (acc == 1) ? seahorse_get_peer_cert(ssl) : nullptr;
+    const bool peer_ok = acc == 1 && peer_cert != nullptr
+        && SSL_get_verify_result(ssl) == X509_V_OK;
+    if (peer_cert) X509_free(peer_cert);
+    if (!peer_ok) {
+        reject();
+        SSL_free(ssl);
+        syslog_close_socket(fd);
+        return;
+    }
+    bump(&SyslogCounters::accepted);
+    syslog_set_timeouts(fd, cfg.idle_timeout_s > 0 ? cfg.idle_timeout_s : 120);
+
+    int32_t device_id = cfg.device_id;
+    CertNames names = cert_names_from_ssl(ssl);
+    CertIdentity ident = derive_device_identity(names);
+    if (ident.status == CertIdentityStatus::Bound) device_id = ident.device_id;
+
+    const size_t max_msg = cfg.max_message_bytes > 0
+        ? static_cast<size_t>(cfg.max_message_bytes)
+        : detail_syslog::kMaxMessage;
+    const size_t buf_cap = max_msg + 16;
+    std::string buf;
+    buf.reserve(buf_cap);
+    int in_window = 0;
+    auto window_start = std::chrono::steady_clock::now();
+    const int eps = cfg.max_events_per_sec > 0 ? cfg.max_events_per_sec : 500;
+    bool drop = false;
+    while (running_ && !drop) {
+        FrameTake frame = take_syslog_frame(buf, max_msg);
+        if (frame.kind == FrameKind::NeedMore) {
+            if (buf.size() >= buf_cap) {
+                bump(&SyslogCounters::frame_too_large);
+                log_line("syslog: frame too large from " + peer);
+                drop = true;
+                break;
+            }
+            char tmp[4096];
+            const int n = SSL_read(ssl, tmp, sizeof(tmp));
+            if (n <= 0) break;
+            if (buf.size() + static_cast<size_t>(n) > buf_cap) {
+                bump(&SyslogCounters::frame_too_large);
+                log_line("syslog: frame too large from " + peer);
+                drop = true;
+                break;
+            }
+            buf.append(tmp, static_cast<size_t>(n));
+            continue;
+        }
+        if (frame.kind == FrameKind::TooLarge || frame.kind == FrameKind::Bad) {
+            bump(&SyslogCounters::frame_too_large);
+            log_line("syslog: frame too large from " + peer);
+            drop = true;
+            break;
+        }
+        if (frame.consumed > buf.size()) break;
+        buf.erase(0, frame.consumed);
+        if (frame.message.empty() || frame.message[0] != '<') {
+            bump(&SyslogCounters::parse_failures);
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - window_start >= std::chrono::seconds(1)) {
+            window_start = now;
+            in_window = 0;
+        }
+        if (in_window >= eps) {
+            bump(&SyslogCounters::rate_limited);
+            continue;
+        }
+        ++in_window;
+        SyslogEvent ev = parse(frame.message);
+        ev.device_id = device_id;
+        ev.peer_ip = peer;
+        if (sink_) sink_(ev);
+    }
+    SSL_shutdown(ssl);
+    SSL_free(ssl);
+    syslog_close_socket(fd);
+}
+
+inline void SyslogIngestor::stop() {
+    running_ = false;
+    {
+        std::lock_guard<std::mutex> lock(listeners_mu_);
+        for (auto& live : live_) {
+            if (live.fd != kInvalidSyslogSocket) {
+                syslog_close_socket(live.fd);
+            }
+        }
+    }
+    for (auto& live : live_) {
+        if (live.accept_thread.joinable()) live.accept_thread.join();
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        int active = 0;
+        {
+            std::lock_guard<std::mutex> lock(admit_mu_);
+            active = active_;
+        }
+        if (active == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::lock_guard<std::mutex> lock(listeners_mu_);
+    for (auto& live : live_) live.fd = kInvalidSyslogSocket;
+    live_.clear();
+}
 
 inline void SyslogForwarder::configure(const UpstreamConfig& cfg) { cfg_ = cfg; }
 

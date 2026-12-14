@@ -11,6 +11,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
+### Added
+- **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set. RFC 6587 octet counting, with newline framing as a fallback. Device id comes from the collector certificate; `syslog_device_id` is the fallback. UDP 514 and the CEF/LEEF forwarder are still unwired.
+
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
   DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
