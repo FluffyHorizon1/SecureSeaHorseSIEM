@@ -1,0 +1,52 @@
+# SOC 2 Type I readiness map
+
+This is a map from control areas to evidence that already exists in this
+repository, and to gaps that do not. It is the control pack described in
+`docs/roadmap-v6.md`. It is not a SOC 2 report, not an attestation, and not
+a request to hire an auditor. Type I would describe the design of controls
+at a point in time. Nothing here says those controls have operated over a
+period.
+
+Written against `main` at v5.1.1 plus the unreleased commits on that branch.
+`docs/PILOT_READINESS.md` is a 26 November 2026 snapshot. Where it disagrees
+with this file, this file follows the code and the workflows.
+
+## How a change becomes a release
+
+| Control design | Evidence | Gap |
+|---|---|---|
+| Code changes are proposed as pull requests and built by CI | `.github/workflows/ci.yml`. The `ci-pass` job fails unless every other job in that workflow succeeded. | Required reviewers and branch protection are repository settings. They are not set by a pull request. A green `ci-pass` is not, by itself, an approval. |
+| A release is a `v*.*.*` tag, and only that tag publishes | `.github/workflows/release.yml` and `docs/RELEASING.md`. Branch pushes and pull requests do not run the release workflow. `publish` runs only for a tag push, in the GitHub Environment named `release`. | The `release` environment, and any required reviewers on it, have to be created in repository settings before the first tag. The workflow does not create them. No tag has been pushed since this workflow landed. v5.1.1 predates it. |
+| The public tree does not hold private keys | `secret-scan.yml` (gitleaks). Tests generate certificates when they run. | A baseline file records historical placeholder lines. A new occurrence still fails the scan. |
+
+## Build and dependency integrity
+
+| Control design | Evidence | Gap |
+|---|---|---|
+| Third-party Actions are pinned to a commit | `ci.yml`, `release.yml`, `codeql.yml`, `secret-scan.yml` | A pin is not a lock of every package the runner image already contains. |
+| OpenSSL 3.0+ and libpq 14+ are the minimum | `cmake/siem_dependency_versions.cmake`, the `dependency-versions` job, and the weekly run in `dependency-versions.yml` | The floor rejects older libraries. It does not pin one patch release. |
+| Sanitizers and a bounded fuzzer run in CI | `Linux (ASan + UBSan)` and `Linux libFuzzer (ASan+UBSan)` in `ci.yml` | The fuzzer is a 60 second pass over ingest parsers, not a continuous fuzzing service. |
+| A tagged build produces an SBOM, checksums, keyless signatures, and SLSA provenance | `release.yml` jobs `sbom` and `sign`. Cosign uses the job's GitHub OIDC token. `actions/attest-build-provenance` records provenance. Nothing stores a signing key in the repo. | Those artifacts exist only after the workflow runs. It has not run for a release after v5.1.1. A GitHub-hosted runner is not an isolated builder. This is not an SLSA level 3 claim. |
+| Static analysis | CodeQL workflow for C/C++ and for Actions | CodeQL is not a penetration test. |
+
+## Product controls an operator can point at
+
+These describe the shipped defaults on `main`. Optional features stay off until an operator sets them.
+
+| Control design | Evidence | Gap |
+|---|---|---|
+| Agents must present a client certificate | `create_server_context` sets `SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`. TLS 1.2 is the minimum. | The agent does not, by default, enforce the server hostname. `docs/THREAT_MODEL.md` records that. |
+| The device id comes from that certificate | `mtls_device_bind` defaults to `enforce`, including when the key is absent. DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`, or CN `device-<id>`. A mismatch is dropped. | The certificate does not carry a tenant id. REST, Hunt, and the database are not filtered by tenant. |
+| The REST API does not start without a credential | Empty token and the old shipped default token are refused. Loopback with `rest_allow_noauth` is an explicit opt-in. Login failures are throttled. | RBAC is off unless `rbac_enabled` is set. OIDC keys are not read. |
+| Chimera ingest and syslog collection are off | `chimera_ingest_enabled = false`. With it false, message `0x0D` is not parsed. There is no syslog listener in the tree this file describes. | An operator can turn chimera on. A TLS syslog listener is a separate unmerged change and is specified to ship off. |
+| Secrets in config are not logged as the feature | `docs/THREAT_MODEL.md` and the gitleaks rules for `rest_api_token`, `rbac_jwt_secret`, and `db_pass` | Application logs are files on the host. This repo does not ship a log pipeline for those files. |
+
+## Gaps with no control in this repository
+
+- No backup scheduler and no retention job. `docs/PILOT_READINESS.md` already says the product does not ship either.
+- No company incident-response runbook. The product has an incident-response engine for detections. That is not the operator's own incident process.
+- No subprocessor register. The build uses GitHub Actions, Ubuntu runner images, vcpkg on Windows, OpenSSL, PostgreSQL client libraries, and the pinned Actions named in the workflows. A legal vendor list is not in this tree.
+- No evidence that the `release` environment has required reviewers. That is a repository setting.
+- No evidence here of who can push a tag. Tagging is a release.
+
+An auditor engagement, a penetration test, and any change to repository settings are decisions for Mort. This map does not make them.

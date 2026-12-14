@@ -300,5 +300,6 @@ listeners), “we collect every Windows event channel,” “we import historica
 logs” (collection starts when the agent starts), “Sigma is on” (off by
 default, preview-only, small subset), “we ship community Sigma coverage,”
 “USB device control is on,” “JSON IoC feeds come pre-loaded,” “PDF reporting
-is on,” “client certificates are bound to a device id,” or any claim that
-macOS agents are supported.
+is on,” “the client certificate carries a tenant id” (it carries a device
+id; `mtls_device_bind` defaults to `enforce`), or any claim that macOS
+agents are supported.
