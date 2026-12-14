@@ -29,11 +29,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Cancel a superseded push on a branch or pull request. A push to main
+  # keeps the run that is already going.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-# linux-server-fetch builds the pinned private server when
-# SEAHORSE_SERVER_READ_TOKEN is set. An empty token skips the steps and the
-# job still succeeds, so fork pull requests stay green.
+# linux-server-fetch builds the pinned private server. Fork pull requests
+# do not receive SEAHORSE_SERVER_READ_TOKEN and skip. A same-repository
+# push or pull request with an empty token fails, so ci-pass does not go
+# green without the fetch.
 jobs:
   linux:
     name: Linux (build + test)
@@ -208,8 +211,8 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
   # Builds the analysis server from the private SecureSeaHorseServer pin
-  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests do not receive
-  # SEAHORSE_SERVER_READ_TOKEN; the steps then skip and the job stays green.
+  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests skip. Every other run
+  # needs SEAHORSE_SERVER_READ_TOKEN.
   linux-server-fetch:
     name: Linux (server fetch)
     runs-on: ubuntu-24.04
@@ -219,25 +222,30 @@ jobs:
         id: token
         env:
           SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+          IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
-          if [ -z "${SEAHORSE_SERVER_READ_TOKEN}" ]; then
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=Fetch-mode server build skipped::SEAHORSE_SERVER_READ_TOKEN is empty, so this job will not fetch the private SecureSeaHorseServer repository. Fork pull requests do not receive this secret."
-          else
-            echo "present=true" >> "$GITHUB_OUTPUT"
+          if [ "${IS_FORK}" = "true" ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Fetch-mode server build skipped::Fork pull requests do not receive SEAHORSE_SERVER_READ_TOKEN."
+            exit 0
           fi
+          if [ -z "${SEAHORSE_SERVER_READ_TOKEN}" ]; then
+            echo "SEAHORSE_SERVER_READ_TOKEN is empty. Same-repository pushes and pull requests must fetch the pinned server."
+            exit 1
+          fi
+          echo "mode=fetch" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
 
       - name: Install dependencies
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Authenticate git for SecureSeaHorseServer
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         env:
           SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
         run: |
@@ -246,7 +254,7 @@ jobs:
           git config --global url."https://x-access-token:${SEAHORSE_SERVER_READ_TOKEN}@github.com/FluffyHorizon1/SecureSeaHorseServer".insteadOf "https://github.com/FluffyHorizon1/SecureSeaHorseServer"
 
       - name: Configure (fetch server)
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
@@ -256,15 +264,15 @@ jobs:
           -DBUILD_CLIENT=OFF
 
       - name: Build
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         run: cmake --build build -j"$(nproc)"
 
       - name: Test
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         run: ctest --test-dir build --output-on-failure
 
       - name: Version
-        if: steps.token.outputs.present == 'true'
+        if: steps.token.outputs.mode == 'fetch'
         run: |
           src_ver="build/_deps/seahorseserver-src/VERSION"
           bin="build/_deps/seahorseserver-build/SeaHorseServer"
@@ -274,6 +282,14 @@ jobs:
           echo "Pinned server VERSION: $VER"
           "$bin" --version | grep -q "v$VER" \
             || { echo "fetched SeaHorseServer --version does not match pinned VERSION ($VER)"; exit 1; }
+
+      - name: Remove SecureSeaHorseServer git credentials
+        if: always() && steps.token.outputs.mode == 'fetch'
+        env:
+          SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+        run: |
+          key="url.https://x-access-token:${SEAHORSE_SERVER_READ_TOKEN}@github.com/FluffyHorizon1/SecureSeaHorseServer.insteadof"
+          git config --global --unset-all "$key" || true
 
   dependency-versions:
     name: Dependency versions (OpenSSL, libpq)
