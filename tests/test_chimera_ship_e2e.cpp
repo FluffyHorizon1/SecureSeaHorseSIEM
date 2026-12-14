@@ -2,17 +2,19 @@
 //
 // The bytes are a CHIMERA-DECEPTION/1 batch, the body a sensor puts in
 // message 0x0D. The shipped server.conf leaves chimera_ingest_enabled false,
-// and this test checks that. With the flag on, the batch takes the same two
-// steps server.cpp uses: Pipeline::ingest, then CorrelationEngine::ingest.
-// The signing key is the published test-only vector. No customer data.
+// read with the same get_bool the server uses. The off and on paths both
+// call apply_deception_batch, which is the gate process_deception_batch
+// calls. The signing key is the published test-only vector. No customer data.
 #include "test_util.h"
 #include "chimera_ingest.h"
 #include "correlation_engine.h"
+#include "server_protocol.h"
 
 #include <openssl/evp.h>
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -66,44 +68,35 @@ static std::string with_sig(JVal body, const uint8_t sig[64]) {
     return jcs(body);
 }
 
-static bool conf_flag_false(const std::string& path, const std::string& key) {
-    std::ifstream in(path);
-    if (!in) return false;
-    std::string line;
-    while (std::getline(in, line)) {
-        const auto hash = line.find('#');
-        if (hash != std::string::npos) line = line.substr(0, hash);
-        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.erase(line.begin());
-        if (line.rfind(key, 0) != 0) continue;
-        const auto eq = line.find('=');
-        if (eq == std::string::npos) return false;
-        std::string val = line.substr(eq + 1);
-        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
-        while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) val.pop_back();
-        return val == "false";
-    }
-    return false;
-}
-
-// Mirrors process_deception_batch: the flag gates the pipeline, and only
-// for_correlation is handed to the correlator.
-static size_t ingest_ship(bool enabled, const std::string& payload, CorrelationEngine& eng) {
-    if (!enabled) return eng.total_events();
-    Pipeline pipe;
-    if (pipe.enrol_test_only_label("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
-                                   "test-only-k1", kChimeraTestOnlyPubkey) != EnrolError::Ok) {
-        return static_cast<size_t>(-1);
-    }
-    IngestResult result = pipe.ingest(payload, 14);
-    if (result.accepted != 1 || result.for_correlation.size() != 1) return static_cast<size_t>(-1);
-    for (const auto& ev : result.for_correlation) eng.ingest(ev);
-    return eng.total_events();
+static bool enrol(Pipeline& pipe) {
+    return pipe.enrol_test_only_label("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+                                      "test-only-k1", kChimeraTestOnlyPubkey) == EnrolError::Ok;
 }
 
 int main() {
     std::printf("test_chimera_ship_e2e\n");
     const std::string root = SEAHORSE_SOURCE_DIR;
-    CHECK(conf_flag_false(root + "/server/config/server.conf", "chimera_ingest_enabled"));
+    // Same parser the server uses. The default argument is true so a missing
+    // key fails this check instead of looking like the shipped false.
+    const AppConfig shipped = load_config(root + "/server/config/server.conf");
+    CHECK(shipped.data.count("chimera_ingest_enabled") == 1);
+    CHECK(!shipped.get_bool("chimera_ingest_enabled", true));
+
+    const auto look_dir = std::filesystem::temp_directory_path() / "seahorse-chimera-ship-e2e";
+    std::filesystem::remove_all(look_dir);
+    std::filesystem::create_directories(look_dir);
+    const auto look_path = look_dir / "lookalike.conf";
+    {
+        std::ofstream out(look_path);
+        // A prefix match would treat the first line as chimera_ingest_enabled.
+        out << "chimera_ingest_enabled_x = false\n";
+        out << "chimera_ingest_enabled = false\n";
+        out << "chimera_ingest_enabled = true\n";
+    }
+    const AppConfig look = load_config(look_path.string());
+    CHECK(look.get_bool("chimera_ingest_enabled_x", true) == false);
+    CHECK(look.get_bool("chimera_ingest_enabled", false) == true);
+    std::filesystem::remove_all(look_dir);
 
     std::ifstream in(root + "/tests/fixtures/chimera.event.v1.sig.json");
     CHECK(in.good());
@@ -139,24 +132,29 @@ int main() {
     const std::string ship = batch_of(1988090721, 1, 14, line);
 
     CorrelationEngine off_eng;
-    CHECK(ingest_ship(false, ship, off_eng) == 0);
+    Pipeline off_pipe;
+    CHECK(enrol(off_pipe));
+    IngestResult ignored;
+    CHECK(!apply_deception_batch(false, &off_pipe, &off_eng,
+                                 ship.data(), static_cast<uint32_t>(ship.size()), 14, ignored));
+    CHECK(!apply_deception_batch(true, nullptr, &off_eng,
+                                 ship.data(), static_cast<uint32_t>(ship.size()), 14, ignored));
+    CHECK(!apply_deception_batch(true, &off_pipe, &off_eng, ship.data(), 0, 14, ignored));
     CHECK(off_eng.total_events() == 0);
 
     CorrelationEngine on_eng;
-    const size_t n = ingest_ship(true, ship, on_eng);
-    CHECK(n == 1);
+    Pipeline on_pipe;
+    CHECK(enrol(on_pipe));
+    IngestResult on;
+    CHECK(apply_deception_batch(true, &on_pipe, &on_eng,
+                                ship.data(), static_cast<uint32_t>(ship.size()), 14, on));
     CHECK(on_eng.total_events() == 1);
-
-    Pipeline check;
-    CHECK(check.enrol_test_only_label("scs", "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
-                                      "test-only-k1", kChimeraTestOnlyPubkey) == EnrolError::Ok);
-    IngestResult again = check.ingest(ship, 14);
-    CHECK(again.accepted == 1);
-    CHECK(again.for_correlation.size() == 1);
-    CHECK(again.for_correlation[0].source == "chimera");
-    CHECK(again.for_correlation[0].category == "deception.session.start");
-    CHECK(again.for_correlation[0].device_id == 1988090721);
-    CHECK(again.for_correlation[0].severity == "low");
+    CHECK(on.accepted == 1);
+    CHECK(on.for_correlation.size() == 1);
+    CHECK(on.for_correlation[0].source == "chimera");
+    CHECK(on.for_correlation[0].category == "deception.session.start");
+    CHECK(on.for_correlation[0].device_id == 1988090721);
+    CHECK(on.for_correlation[0].severity == "low");
 
     TEST_MAIN_RETURN();
 }

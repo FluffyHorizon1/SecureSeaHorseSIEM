@@ -592,4 +592,20 @@ private:
     }
 };
 
+// Gate and correlator hand-off used by process_deception_batch. Returns false
+// without calling the pipeline when ingest is off, the pipeline is missing,
+// or the payload is empty. When it returns true, for_correlation has already
+// been passed to correlator (when correlator is non-null).
+inline bool apply_deception_batch(bool enabled, Pipeline* pipeline,
+                                  CorrelationEngine* correlator,
+                                  const char* data, uint32_t len,
+                                  int64_t now_ms, IngestResult& result) {
+    if (!enabled || pipeline == nullptr || data == nullptr || len == 0) return false;
+    result = pipeline->ingest(std::string(data, data + len), now_ms);
+    if (correlator != nullptr) {
+        for (const auto& ev : result.for_correlation) correlator->ingest(ev);
+    }
+    return true;
+}
+
 } // namespace seahorse::chimera
