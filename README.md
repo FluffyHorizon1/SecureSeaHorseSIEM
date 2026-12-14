@@ -39,6 +39,39 @@ rules, threat-intel feeds, and the USB whitelist are staged into the build
 directory automatically. CMake stops if the libraries it finds are older
 than the floors in the next section.
 
+## Server source: in-tree or fetch
+
+The root superbuild (`cmake -S .`) takes the analysis server from one of two
+places. `server/` stays in this repository either way, and `cmake -S server`
+always builds that in-tree copy.
+
+* **`intree` (default).** `-DSIEM_SERVER_SOURCE=intree`, or omit the option.
+  Builds `server/` from this clone. No credentials. This is what an anonymous
+  public clone uses, and what the existing Linux and Windows CI jobs use.
+* **`fetch`.** `-DSIEM_SERVER_SOURCE=fetch`. CMake FetchContent clones
+  `https://github.com/FluffyHorizon1/SecureSeaHorseServer.git` and checks out
+  `SEAHORSE_SERVER_REF` in the root `CMakeLists.txt`. That variable is the
+  full 40-character commit SHA passed as `GIT_TAG`. The repository is
+  private, so git needs read access to it. With `BUILD_TESTS` on, the pinned
+  repository's own ctest suite is registered. This repo's `tests/` is not
+  added in fetch mode: those targets compile the in-tree `server/src` headers
+  and reuse the same target names.
+
+### Bumping the pin
+
+`SEAHORSE_SERVER_REF` is `ca255c4be8e9fb719b54230f8f5b0827f965d1e8`, the
+`master` tip of SecureSeaHorseServer on 10 Dec 2026. The previous pin
+`eb25d3540833b2b025781db33cd8f78a2840ba6c` was the head of pull request #2
+before the 2 Dec 2026 history rewrite. That object is not in the repository
+(`unable to read tree`), and #2 closed without merging. For a later server
+change, land it on SecureSeaHorseServer `master`, then bump this SHA. The
+default stays `intree`.
+
+The `Linux (server fetch)` CI job configures with `-DSIEM_SERVER_SOURCE=fetch`.
+It rewrites only the SecureSeaHorseServer GitHub URL with the
+`SEAHORSE_SERVER_READ_TOKEN` secret. Fork pull requests do not receive that
+secret; the job skips with a notice instead of failing.
+
 ## Build the client
 
 ```bash

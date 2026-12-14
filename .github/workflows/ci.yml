@@ -28,9 +28,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# linux-server-fetch builds the pinned private server when
+# SEAHORSE_SERVER_READ_TOKEN is set. An empty token skips the steps and the
+# job still succeeds, so fork pull requests stay green.
 jobs:
   linux:
     name: Linux (build + test)
@@ -204,6 +207,74 @@ jobs:
         shell: pwsh
         run: ctest --test-dir build -C Release --output-on-failure
 
+  # Builds the analysis server from the private SecureSeaHorseServer pin
+  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests do not receive
+  # SEAHORSE_SERVER_READ_TOKEN; the steps then skip and the job stays green.
+  linux-server-fetch:
+    name: Linux (server fetch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check SEAHORSE_SERVER_READ_TOKEN
+        id: token
+        env:
+          SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+        run: |
+          if [ -z "${SEAHORSE_SERVER_READ_TOKEN}" ]; then
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Fetch-mode server build skipped::SEAHORSE_SERVER_READ_TOKEN is empty, so this job will not fetch the private SecureSeaHorseServer repository. Fork pull requests do not receive this secret."
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.token.outputs.present == 'true'
+
+      - name: Install dependencies
+        if: steps.token.outputs.present == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+
+      - name: Authenticate git for SecureSeaHorseServer
+        if: steps.token.outputs.present == 'true'
+        env:
+          SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
+        run: |
+          # insteadOf replaces the matched prefix. The repository path is on
+          # both sides so only this URL is rewritten and the path is kept.
+          git config --global url."https://x-access-token:${SEAHORSE_SERVER_READ_TOKEN}@github.com/FluffyHorizon1/SecureSeaHorseServer".insteadOf "https://github.com/FluffyHorizon1/SecureSeaHorseServer"
+
+      - name: Configure (fetch server)
+        if: steps.token.outputs.present == 'true'
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DENABLE_WERROR=ON
+          -DSIEM_SERVER_SOURCE=fetch
+          -DBUILD_CLIENT=OFF
+
+      - name: Build
+        if: steps.token.outputs.present == 'true'
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        if: steps.token.outputs.present == 'true'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Version
+        if: steps.token.outputs.present == 'true'
+        run: |
+          src_ver="build/_deps/seahorseserver-src/VERSION"
+          bin="build/_deps/seahorseserver-build/SeaHorseServer"
+          test -f "$src_ver"
+          test -x "$bin"
+          VER="$(tr -d '[:space:]' < "$src_ver")"
+          echo "Pinned server VERSION: $VER"
+          "$bin" --version | grep -q "v$VER" \
+            || { echo "fetched SeaHorseServer --version does not match pinned VERSION ($VER)"; exit 1; }
+
   dependency-versions:
     name: Dependency versions (OpenSSL, libpq)
     runs-on: ubuntu-24.04
@@ -375,6 +446,7 @@ jobs:
       - linux-sanitizers
       - linux-fuzz
       - windows
+      - linux-server-fetch
       - dependency-versions
       - coverage
       - e2e-smoke
@@ -395,6 +467,7 @@ jobs:
           RESULT_LINUX_SANITIZERS: ${{ needs.linux-sanitizers.result }}
           RESULT_LINUX_FUZZ: ${{ needs.linux-fuzz.result }}
           RESULT_WINDOWS: ${{ needs.windows.result }}
+          RESULT_LINUX_SERVER_FETCH: ${{ needs.linux-server-fetch.result }}
           RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
           RESULT_COVERAGE: ${{ needs.coverage.result }}
           RESULT_E2E: ${{ needs.e2e-smoke.result }}
@@ -418,6 +491,7 @@ jobs:
           check linux-sanitizers "${RESULT_LINUX_SANITIZERS}"
           check linux-fuzz "${RESULT_LINUX_FUZZ}"
           check windows "${RESULT_WINDOWS}"
+          check linux-server-fetch "${RESULT_LINUX_SERVER_FETCH}"
           check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
           check coverage "${RESULT_COVERAGE}"
           check e2e-smoke "${RESULT_E2E}"
@@ -426,8 +500,8 @@ jobs:
             echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
             fail=1
           fi
-          # needs.*.result is a JSON array of the nine job results. Anything other
-          # than nine "success" values is a failure, cancellation, or skip.
+          # needs.*.result is a JSON array of the ten job results. Anything other
+          # than ten "success" values is a failure, cancellation, or skip.
           if ! python3 - "${RESULTS_JSON}" <<'PY'
           import json, sys
           raw = sys.argv[1]
@@ -436,10 +510,10 @@ jobs:
           except json.JSONDecodeError as exc:
               print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
               sys.exit(1)
-          if not isinstance(data, list) or len(data) != 9 or any(item != "success" for item in data):
-              print(f"::error title=ci-pass::expected 9 success results in needs.*.result, got {data!r}")
+          if not isinstance(data, list) or len(data) != 10 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 10 success results in needs.*.result, got {data!r}")
               sys.exit(1)
-          print("needs.*.result: 9 success")
+          print("needs.*.result: 10 success")
           PY
           then
             fail=1
