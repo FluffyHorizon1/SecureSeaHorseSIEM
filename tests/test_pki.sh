@@ -171,6 +171,17 @@ run_logged() {
     fi
 }
 
+# timeout is an external program, so it cannot see a shell function.
+run_logged_timeout() {
+    local secs="$1"
+    shift
+    if [ -n "${ASAN_OPTIONS:-}" ]; then
+        ASAN_OPTIONS="${ASAN_OPTIONS}:verify_asan_link_order=0" timeout "$secs" stdbuf -oL -eL "$@"
+    else
+        timeout "$secs" stdbuf -oL -eL "$@"
+    fi
+}
+
 require_bins() {
     [ -n "$SERVER" ] && [ -x "$SERVER" ] || fail "server binary missing: $SERVER"
     [ -n "$CLIENT" ] && [ -x "$CLIENT" ] || fail "client binary missing: $CLIENT"
@@ -325,7 +336,7 @@ ok "empty crl_path still starts the server"
 
 write_server_conf "$rt" "$(free_port)" "$certs" "$rt/missing.pem"
 set +e
-timeout 25 run_logged "$SERVER" --config "$rt/server.conf" >"$rt/missing.out" 2>&1
+run_logged_timeout 25 "$SERVER" --config "$rt/server.conf" >"$rt/missing.out" 2>&1
 miss_rc=$?
 set -e
 [ "$miss_rc" -ne 0 ] && [ "$miss_rc" -ne 124 ] || fail "missing CRL exited $miss_rc"
@@ -335,7 +346,7 @@ ok "missing CRL fails closed"
 echo "not a crl" > "$rt/bad.pem"
 write_server_conf "$rt" "$(free_port)" "$certs" "$rt/bad.pem"
 set +e
-timeout 25 run_logged "$SERVER" --config "$rt/server.conf" >"$rt/bad.out" 2>&1
+run_logged_timeout 25 "$SERVER" --config "$rt/server.conf" >"$rt/bad.out" 2>&1
 bad_rc=$?
 set -e
 [ "$bad_rc" -ne 0 ] && [ "$bad_rc" -ne 124 ] || fail "corrupt CRL exited $bad_rc"
@@ -344,7 +355,7 @@ ok "unreadable CRL fails closed"
 
 write_client_conf "$rt" 1 "$certs" "$certs/client.crt" "$certs/client.key" "$rt/missing.pem"
 set +e
-timeout 25 run_logged "$CLIENT" --config "$rt/client.conf" >"$rt/client-missing.out" 2>&1
+run_logged_timeout 25 "$CLIENT" --config "$rt/client.conf" >"$rt/client-missing.out" 2>&1
 cmiss_rc=$?
 set -e
 [ "$cmiss_rc" -ne 0 ] && [ "$cmiss_rc" -ne 124 ] || fail "client missing CRL exited $cmiss_rc"
