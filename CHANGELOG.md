@@ -9,11 +9,34 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Agent `device_id` is taken from the verified mTLS client certificate.**
+  DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
+  or subject CN `device-<id>` / `<id>`. A missing `mtls_device_bind` key
+  means `enforce`: sessions whose cert has no device id are closed, and
+  payloads that claim a different id are dropped. The shipped `server.conf`
+  sets `enforce`. `warn` and `off` remain explicit opt-outs while a fleet
+  reissues certificates.
+  In `warn` or `off`, startup logs at WARN that binding is not enforced.
+  A certificate that is not bound is logged at WARN as soon as the
+  connection is up (CN and peer address), and one `security_events` row is
+  written for that gap. Every unbound claim is also logged at WARN with the
+  device id enforce would have rejected. `off` still trusts the claimed
+  `device_id`. Only the spellings `enforce`, `warn` and `off` are accepted.
+  See `docs/THREAT_MODEL.md`.
+- **Socket peer address is stored beside the agent-reported address**
+  (`telemetry.peer_ip`, `peer_ip` on `/api/devices`). `machine_ip` is still
+  whatever the agent sent.
+- **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
+  that disconnects mid-write no longer kills the server. No-op on Windows.
+
 ## [5.1.2] — 2026-11-29 — Certificate issuance and CRL loading
 
 ### Changed
 - Linux `certs` keeps an existing CA. It creates `ca.crt` / `ca.key` only when they are missing, and stores `serial`, `index.txt`, and `openssl.cnf` so a certificate can be revoked and a CRL written. `certs init-ca` replaces a CA only when `SEAHORSE_CERT_CONFIRM=replace-ca`.
-- Leaf certificates are issued with `basicConstraints=CA:FALSE`, key usage, and extended key usage (`serverAuth` for the server, `clientAuth` for a client). The server certificate includes subjectAltName DNS and IP entries (hostname, `localhost`, `seahorse-server`, `127.0.0.1`, plus `SEAHORSE_SERVER_SANS`). Each client certificate has its own common name (`certs issue-client <name>`, or the host name for the default leaf).
+- Leaf certificates are issued with `basicConstraints=CA:FALSE`, key usage, and extended key usage (`serverAuth` for the server, `clientAuth` for a client). The server certificate includes subjectAltName DNS and IP entries (hostname, `localhost`, `seahorse-server`, `127.0.0.1`, plus `SEAHORSE_SERVER_SANS`). The default client leaf is `device-7001` with DNS `device-7001.agent.seahorse` and URI `urn:seahorse:device:7001`. `certs issue-client <name>` issues another client certificate.
 - Re-running `certs` does not replace an existing CA or existing leaves. `certs reissue-server` issues a new server leaf from the current CA. The installer writes an initial CRL with no revoked certificates. `crl_path` stays empty unless an operator sets it.
 - When `crl_path` is set and the CRL cannot be opened or parsed, the server exits and the agent exits instead of continuing. An empty `crl_path` still skips CRL checking.
 

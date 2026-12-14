@@ -130,6 +130,10 @@ correlation_enabled = false
 ml_enabled = false
 rest_enabled = false
 hmac_enabled = true
+# CRL and leaf checks, not device binding. enforce would refuse the
+# unbound leaves this script still connects (issue-client names, the
+# legacy seahorse-client certificate).
+mtls_device_bind = off
 crl_path = $crl
 EOF
 }

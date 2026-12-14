@@ -28,6 +28,8 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "json_util.h"
+
 // =============================================================================
 // CORRELATED INCIDENT
 // =============================================================================
@@ -173,7 +175,7 @@ public:
                 + ",\"first_seen_ms\":" + std::to_string(inc.first_seen_ms)
                 + ",\"last_seen_ms\":" + std::to_string(inc.last_seen_ms)
                 + ",\"rule_name\":\"" + json_escape(inc.rule_name) + "\""
-                + ",\"severity\":\"" + inc.severity + "\""
+                + ",\"severity\":\"" + json_escape(inc.severity) + "\""
                 + ",\"description\":\"" + json_escape(inc.description) + "\""
                 + ",\"mitre_tactic\":\"" + json_escape(inc.mitre_tactic) + "\""
                 + ",\"mitre_technique\":\"" + json_escape(inc.mitre_technique) + "\""
@@ -317,8 +319,10 @@ private:
     }
 
     static int sev_level(const std::string& s) {
-        if (s == "critical") return 4; if (s == "high") return 3;
-        if (s == "medium") return 2; if (s == "low") return 1;
+        if (s == "critical") return 4;
+        if (s == "high") return 3;
+        if (s == "medium") return 2;
+        if (s == "low") return 1;
         return 0;
     }
 
@@ -328,14 +332,7 @@ private:
     }
 
     static std::string json_escape(const std::string& s) {
-        std::string out;
-        for (char c : s) {
-            if (c == '"') out += "\\\"";
-            else if (c == '\\') out += "\\\\";
-            else if (c == '\n') out += "\\n";
-            else out += c;
-        }
-        return out;
+        return seahorse::json_escape(s);
     }
 
     // =========================================================================

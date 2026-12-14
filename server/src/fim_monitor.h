@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 6: Server-Side FIM Monitor
 // =============================================================================
@@ -208,7 +210,7 @@ private:
 
     std::string classify_severity(const std::string& path) const {
         std::string lower = path;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
 
         for (const auto& pat : critical_patterns_) {
             if (std::regex_search(lower, pat)) return "critical";

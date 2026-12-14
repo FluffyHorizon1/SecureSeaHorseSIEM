@@ -1,0 +1,5 @@
+SESS|7001|123|1|1|1
+alice|ssh|203.0.113.10|pts/0|1710000000000|1|0
+SESS_AUTH
+login_failed|1710000000001|alice|203.0.113.10|ssh|bad password
+SESS_END

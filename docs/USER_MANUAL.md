@@ -31,6 +31,7 @@
    - 7.11 User Session & Auth Tracker (Phase 13)
    - 7.12 Software & Patch Inventory (Phase 14)
    - 7.13 Correlation Engine (Phase 15)
+   - 7.14 Chimera deception ingest (off by default)
 8. REST API Reference
 9. Web Dashboard Guide
 10. Database Setup (PostgreSQL)
@@ -69,7 +70,7 @@ Key capabilities include real-time traffic classification, threat intelligence f
 | Disk | 10 GB | 50 GB (with DB) |
 | Compiler | GCC 9+ or MSVC 2019+ | GCC 13+ or MSVC 2022 |
 | CMake | 3.15+ | 3.25+ |
-| OpenSSL | 1.1.1+ | 3.0+ |
+| OpenSSL | 3.0+ | 3.0+ |
 | PostgreSQL | 14+ (optional) | 16+ |
 
 ### Client Agent
@@ -171,6 +172,27 @@ The installer creates:
 - Systemd service files for both components
 - A dedicated `seahorse` service user
 
+The server unit sets `ProtectSystem=strict` and `ReadWritePaths` to
+`/opt/seahorse/server/logs` and `/opt/seahorse/server/data` only. The process
+can write under those two directories. A deployment `server.conf` (the copy
+at `/opt/seahorse/server/config/server.conf`) must use absolute paths for
+every file the server writes, so those files sit under `logs/` or `data/`.
+Examples:
+
+```ini
+log_file      = /opt/seahorse/server/logs/server.log
+csv_output    = /opt/seahorse/server/data/s_log.csv
+alert_log     = /opt/seahorse/server/logs/alerts.log
+rbac_users_db = /opt/seahorse/server/data/users.db
+rbac_tenants_db = /opt/seahorse/server/data/tenants.db
+rbac_audit_log  = /opt/seahorse/server/logs/audit.log
+```
+
+The unit's working directory is `/opt/seahorse/server`. A relative path such
+as `server.log` is created there, and that directory is outside the two
+writable paths. Certificate and rules files are read-only and may stay
+relative (`certs/ca.crt`, `rules.conf`).
+
 **Start the services:**
 
 ```bash
@@ -220,17 +242,19 @@ sudo ./installer/install_linux.sh certs
 sudo SEAHORSE_SERVER_SANS="DNS:siem.example.com,IP:10.0.0.5" \
   ./installer/install_linux.sh certs reissue-server
 
-# One client certificate per agent. The common name is the name you pass.
-sudo ./installer/install_linux.sh certs issue-client agent-7001
+# The default client leaf is CN=device-7001, with
+# DNS:device-7001.agent.seahorse and URI:urn:seahorse:device:7001.
+# mtls_device_bind=enforce reads that id. Another agent:
+sudo ./installer/install_linux.sh certs issue-client device-7002
 
 # Revoke a certificate and rewrite crl.pem.
-sudo ./installer/install_linux.sh certs revoke /opt/seahorse/certs/clients/agent-7001.crt
+sudo ./installer/install_linux.sh certs revoke /opt/seahorse/certs/clients/device-7002.crt
 
 # Replace the CA. Previous files are moved aside. Agents need the new ca.crt.
 sudo SEAHORSE_CERT_CONFIRM=replace-ca ./installer/install_linux.sh certs init-ca
 ```
 
-The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and key usage `keyCertSign, cRLSign`. Leaf certificates are valid for 365 days, with `basicConstraints=CA:FALSE`. The server leaf has key usage `digitalSignature, keyEncipherment`, extended key usage `serverAuth`, and subjectAltName entries for the host name, `localhost`, `seahorse-server`, `127.0.0.1`, and any `SEAHORSE_SERVER_SANS` values. Each client leaf has key usage `digitalSignature`, extended key usage `clientAuth`, and its own common name. The default client certificate uses this machine's host name.
+The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and key usage `keyCertSign, cRLSign`. Leaf certificates are valid for 365 days, with `basicConstraints=CA:FALSE`. The server leaf has key usage `digitalSignature, keyEncipherment`, extended key usage `serverAuth`, and subjectAltName entries for the host name, `localhost`, `seahorse-server`, `127.0.0.1`, and any `SEAHORSE_SERVER_SANS` values. Each client leaf has key usage `digitalSignature`, extended key usage `clientAuth`, and its own common name. The default client certificate is `device-7001`, with DNS `device-7001.agent.seahorse` and URI `urn:seahorse:device:7001`, which `mtls_device_bind=enforce` accepts. `certs issue-client <name>` issues a further leaf. A name that is not `device-<id>` is not a device id.
 
 The agent checks the server certificate against `server_ip` (an IP address). That IP has to be in the server subjectAltName. Clients that match a DNS name and do not use the common name need that DNS name in the same extension. Re-issue the server leaf from the existing CA after the names change. If `cert_pin_sha256` is set, update the pin after re-issuing the server certificate.
 
@@ -255,7 +279,7 @@ Keep `ca.key` on the CA host only. Do not delete `ca/serial` or `ca/index.txt`.
 |---|---|---|---|---|
 | CA | critical, CA:TRUE | critical, keyCertSign, cRLSign | -- | -- |
 | Server | critical, CA:FALSE | critical, digitalSignature, keyEncipherment | serverAuth | DNS and IP names agents use |
-| Client | critical, CA:FALSE | critical, digitalSignature | clientAuth | DNS name matching the client CN |
+| Client | critical, CA:FALSE | critical, digitalSignature | clientAuth | `device-<id>.agent.seahorse` and `urn:seahorse:device:<id>` when the CN is `device-<id>`; otherwise the CN as a DNS name |
 
 `openssl ca -gencrl -out crl.pem -config ca/openssl.cnf` writes the CRL. `openssl ca -revoke <cert> -config ca/openssl.cnf` revokes one. The Linux installer runs these steps and records a certificate that is not yet in `index.txt` before revoking it.
 
@@ -265,7 +289,11 @@ Keep `ca.key` on the CA host only. Do not delete `ca/serial` or `ca/index.txt`.
 
 ### 4.1 Server Configuration (server.conf)
 
-All settings use `key = value` format. Lines starting with `#` are comments.
+All settings use `key = value` format. The parser keeps the text before the
+first `#` on each line and drops the rest, so a `#` anywhere in a value
+truncates that value. A line whose first non-space character is `#` is a
+comment. Put a comment on its own line when a password, token, or path must
+contain a `#`.
 
 #### Network & TLS
 
@@ -276,6 +304,15 @@ All settings use `key = value` format. Lines starting with `#` are comments.
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
 | `crl_path` | *(empty)* | PEM CRL. Empty skips checking. If set, startup fails when the file cannot be loaded. |
+| `mtls_device_bind` | `enforce` (shipped value). The same value is used when the key is absent or unrecognised. Only `enforce`, `warn`, and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` are explicit opt-outs for a fleet that is still reissuing certificates: both log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. Set the key back to `enforce` after reissue. |
+
+#### Phase 3: Wire authentication
+
+| Key | Default | Description |
+|---|---|---|
+| `hmac_enabled` | `true` | Derive a TLS session HMAC and require it on every protocol v2 packet, including zero-length payloads. If derivation fails the connection is dropped (no CRC fallback) |
+| `allow_protocol_v1` | `false` | Accept CRC-only protocol v1. Off by default: a v1 header drops the connection. Set `true` only for legacy agents; this is a downgrade and is not HMAC. It does not keep a session open when `hmac_enabled` is on and key derivation fails |
+| `connection_timeout_s` | `120` | Seconds with no agent message before the connection is closed |
 
 #### Thread Pool
 
@@ -379,7 +416,7 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 |---|---|---|
 | `server_ip` | `127.0.0.1` | Server hostname or IP |
 | `port` | `65432` | Server TLS port |
-| `device_id` | `7001` | Unique device ID (must be unique per agent) |
+| `device_id` | `7001` | Unique device ID. Must match the client certificate (see §3.4) when the server uses `mtls_device_bind=enforce` |
 | `client_crt` | `certs/client.crt` | Client TLS certificate |
 | `client_key` | `certs/client.key` | Client TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for server verification |
@@ -669,6 +706,17 @@ The server-side correlation engine links events across multiple devices and time
 
 Correlated incidents are assigned IDs, tracked as active/resolved, and available via `/api/correlations`.
 
+### 7.14 Chimera deception ingest (off by default)
+
+`chimera_ingest_enabled` defaults to false. While it is false, agent message `0x0D` is logged as an unknown message type and is not parsed. The record order, categories, and health behaviour are in `docs/CHIMERA_INGEST.md`.
+
+| Key | Default | Description |
+|---|---|---|
+| `chimera_ingest_enabled` | `false` | Parse `CHIMERA-DECEPTION/1` batches |
+| `chimera_enrolment_file` | empty | Lines: `tenant sensor_id pubkey_hex [retired]` |
+| `chimera_heartbeat_missed_periods` | `2` | Silence periods, 2..24. Override per tenant with `chimera_heartbeat_missed_periods_<tenant>` |
+| `chimera_retired_sensors` | empty | Comma-separated `tenant/sensor_id` values that stop silence notices |
+
 ---
 
 ## 8. REST API Reference
@@ -792,6 +840,13 @@ sudo systemctl start seahorse-server
 sudo journalctl -u seahorse-server -f     # View live logs
 ```
 
+The installed server unit allows writes only under `/opt/seahorse/server/logs`
+and `/opt/seahorse/server/data` (`ProtectSystem=strict` plus those two
+`ReadWritePaths`). Before starting the service, set absolute paths in
+`/opt/seahorse/server/config/server.conf` for `log_file`, `csv_output`,
+`alert_log`, and any RBAC store files so they land in those directories.
+See §3.2.
+
 **Windows:**
 
 ```cmd
@@ -801,7 +856,7 @@ sc start SeaHorseClient
 
 ### 11.2 Log Management
 
-Server logs are written to `logs/server.log` (or the configured `log_file` path). Logs rotate automatically. Use the `--verbose` flag for debug-level output.
+On a host installed by `install_linux.sh`, set `log_file` to an absolute path under `/opt/seahorse/server/logs` (for example `/opt/seahorse/server/logs/server.log`). The unit can write only under `logs/` and `data/`. Logs rotate automatically. Use the `--verbose` flag for debug-level output.
 
 ### 11.3 Backup and Recovery
 
@@ -833,6 +888,8 @@ For large deployments (100+ agents):
 6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600.
 7. **Service user.** Run the server as a dedicated non-root user (the Linux installer creates `seahorse`).
 8. **Audit the API token.** The token is transmitted in HTTP headers. Use HTTPS (via reverse proxy) for production dashboard access.
+9. **Device binding.** Leave `mtls_device_bind = enforce` (the shipped default). Set `warn` or `off` only while reissuing client certificates that have no device id, then return the key to `enforce`.
+10. **Writable paths and `#` in values.** Under the installed systemd unit, files the server writes need absolute paths under `logs/` or `data/` (§3.2). The config parser truncates each value at the first `#`, so a secret or path must not contain `#`.
 
 ---
 

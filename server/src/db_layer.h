@@ -16,9 +16,14 @@
 #include <sstream>
 #include <chrono>
 #include <cstring>
+#include <cstdint>
 #include <functional>
+#include <utility>
+#include <vector>
 
 #include <libpq-fe.h>
+
+#include "json_util.h"
 
 // Forward declaration -- logger must be defined externally (from server_protocol.h)
 class AsyncLogger;
@@ -68,23 +73,29 @@ public:
     // -------------------------------------------------------------------------
     // INSERT: Telemetry record
     // -------------------------------------------------------------------------
+    // machine_ip is the address the agent reported. peer_ip is the socket's
+    // getpeername address (empty when the caller has none). Both are stored;
+    // peer_ip is nullable on databases created before this column existed.
     bool insert_telemetry(int32_t device_id, int64_t timestamp_ms,
                           const char* machine_name, const char* machine_ip,
                           const char* os_user,
                           double cpu_usage_pct,
                           uint64_t ram_total, uint64_t ram_avail,
                           uint64_t disk_total, uint64_t disk_free,
-                          uint64_t net_in, uint64_t net_out)
+                          uint64_t net_in, uint64_t net_out,
+                          const char* peer_ip = "")
     {
         if (!config_.enabled) return false;
+        if (!peer_ip) peer_ip = "";
 
         // Use parameterized query to prevent SQL injection
         const char* sql =
             "INSERT INTO telemetry "
             "(device_id, timestamp_ms, machine_name, machine_ip, os_user, "
             " cpu_usage_pct, ram_total_bytes, ram_avail_bytes, "
-            " disk_total_bytes, disk_free_bytes, net_bytes_in, net_bytes_out) "
-            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)";
+            " disk_total_bytes, disk_free_bytes, net_bytes_in, net_bytes_out, "
+            " peer_ip) "
+            "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)";
 
         std::string s_dev   = std::to_string(device_id);
         std::string s_ts    = std::to_string(timestamp_ms);
@@ -96,16 +107,17 @@ public:
         std::string s_netin = std::to_string(net_in);
         std::string s_neto  = std::to_string(net_out);
 
-        const char* params[12] = {
+        const char* params[13] = {
             s_dev.c_str(), s_ts.c_str(),
             machine_name, machine_ip, os_user,
             s_cpu.c_str(),
             s_ramt.c_str(), s_rama.c_str(),
             s_diskt.c_str(), s_diskf.c_str(),
-            s_netin.c_str(), s_neto.c_str()
+            s_netin.c_str(), s_neto.c_str(),
+            peer_ip
         };
 
-        return exec_params(sql, 12, params);
+        return exec_params(sql, 13, params);
     }
 
     // -------------------------------------------------------------------------
@@ -289,31 +301,32 @@ public:
         int rows = PQntuples(res);
         int cols = PQnfields(res);
 
-        std::string json = "[";
+        // Types come from the result OID, not from the column name. Numeric
+        // scalars become JSON numbers; NULL becomes null; text (and any
+        // numeric whose literal is not a JSON number, such as NaN) stays a
+        // string. Encoding itself is json_encode_table, covered by
+        // tests/test_query_json.cpp without a database.
+        std::vector<std::vector<seahorse::JsonCell>> table;
+        table.reserve(static_cast<size_t>(rows > 0 ? rows : 0));
         for (int r = 0; r < rows; r++) {
-            if (r > 0) json += ",";
-            json += "{";
+            std::vector<seahorse::JsonCell> rec;
+            rec.reserve(static_cast<size_t>(cols > 0 ? cols : 0));
             for (int c = 0; c < cols; c++) {
-                if (c > 0) json += ",";
-                std::string col_name = PQfname(res, c);
-                std::string val = PQgetisnull(res, r, c) ? "" : PQgetvalue(res, r, c);
-                // Escape JSON special chars in value
-                std::string escaped;
-                for (char ch : val) {
-                    switch (ch) {
-                        case '"':  escaped += "\\\""; break;
-                        case '\\': escaped += "\\\\"; break;
-                        case '\n': escaped += "\\n";  break;
-                        case '\r': escaped += "\\r";  break;
-                        case '\t': escaped += "\\t";  break;
-                        default:   escaped += ch;     break;
-                    }
+                seahorse::JsonCell cell;
+                const char* fname = PQfname(res, c);
+                cell.name = fname ? fname : "";
+                cell.is_null = PQgetisnull(res, r, c) != 0;
+                if (!cell.is_null) {
+                    const char* v = PQgetvalue(res, r, c);
+                    if (v) cell.text.assign(v);
                 }
-                json += "\"" + col_name + "\":\"" + escaped + "\"";
+                cell.as_number = seahorse::pg_type_is_json_number(
+                    static_cast<uint32_t>(PQftype(res, c)));
+                rec.push_back(std::move(cell));
             }
-            json += "}";
+            table.push_back(std::move(rec));
         }
-        json += "]";
+        std::string json = seahorse::json_encode_table(table);
 
         PQclear(res);
         return json;
@@ -644,6 +657,7 @@ private:
             "  disk_free_bytes  BIGINT,"
             "  net_bytes_in   BIGINT,"
             "  net_bytes_out  BIGINT,"
+            "  peer_ip        VARCHAR(64),"
             "  received_at    TIMESTAMPTZ DEFAULT NOW()"
             ")";
 
@@ -732,6 +746,13 @@ private:
         if (exec_sql(telemetry_ddl)) {
             log_msg("Schema OK: telemetry table ready.");
         }
+        // Existing installs created telemetry without peer_ip. Add it without
+        // rewriting machine_ip (that column stays the agent-reported address).
+        exec_sql(
+            "DO $$ BEGIN "
+            "ALTER TABLE telemetry ADD COLUMN peer_ip VARCHAR(64); "
+            "EXCEPTION WHEN duplicate_column THEN NULL; "
+            "END $$;");
         if (exec_sql(events_ddl)) {
             log_msg("Schema OK: security_events table ready.");
         }

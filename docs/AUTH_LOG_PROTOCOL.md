@@ -22,8 +22,10 @@ So this branch:
    each tagged `windows-security`, `linux-auth`, or `linux-syslog`).
 3. Servers that do not know `0x0C` already read the payload and hit the
    existing “Unknown v2 msg_type” default — the stream stays in sync. Old
-   agents never send `0x0C`. HMAC-off / v1 sessions send only the 512-byte
-   preview (no batch), same as today.
+   agents never send `0x0C`. HMAC-off / v1 agents send only the 512-byte
+   preview (no batch). A default server rejects that v1 session
+   (`allow_protocol_v1` is false), so the preview is not ingested unless an
+   operator opts in.
 
 ## What is collected
 

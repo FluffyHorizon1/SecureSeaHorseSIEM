@@ -28,9 +28,16 @@ typedef int socklen_t;
 #include <arpa/inet.h>
 #include <unistd.h>
 #define SOCKET int
+// server.cpp defines the same sentinel before including this header.
+// Guard so the two definitions do not fight (-1 vs (-1) is a redefinition).
+#ifndef INVALID_SOCKET
 #define INVALID_SOCKET (-1)
+#endif
+#ifndef closesocket
 #define closesocket close
 #endif
+#endif
+#include "socket_io.h"
 
 #include <string>
 #include <vector>
@@ -44,6 +51,8 @@ typedef int socklen_t;
 #include <mutex>
 #include <cstring>
 #include <cstdint>
+
+#include "json_util.h"
 
 // =============================================================================
 // HTTP REQUEST
@@ -137,19 +146,7 @@ struct HttpResponse {
     }
 
     static std::string json_escape(const std::string& s) {
-        std::string out;
-        out.reserve(s.size() + 16);
-        for (char c : s) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n";  break;
-                case '\r': out += "\\r";  break;
-                case '\t': out += "\\t";  break;
-                default:   out += c;      break;
-            }
-        }
-        return out;
+        return seahorse::json_escape(s);
     }
 
     static std::string status_for(int code) {
@@ -698,7 +695,7 @@ private:
             resp.body = "";
             apply_cors(resp);
             std::string wire = resp.serialize();
-            send(sock, wire.c_str(), static_cast<int>(wire.size()), 0);
+            seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
             closesocket(sock);
             return;
         }
@@ -737,7 +734,7 @@ private:
         // Send response
         apply_cors(resp);
         std::string wire = resp.serialize();
-        send(sock, wire.c_str(), static_cast<int>(wire.size()), 0);
+        seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
         closesocket(sock);
     }
 

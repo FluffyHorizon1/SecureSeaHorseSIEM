@@ -14,7 +14,8 @@ cmake_minimum_required(VERSION 3.15)
 #     cmake -S client -B client/build && cmake --build client/build
 #
 # This root file only exists so a fresh clone builds in one command and so CI
-# has a single configure step. It adds no compile logic of its own.
+# has a single configure step. Warning policy (SIEM_WERROR) and the optional
+# fuzz target live here; the server and client still compile their own sources.
 # =============================================================================
 project(SecureSeaHorseSIEM LANGUAGES CXX)
 
@@ -25,13 +26,16 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(BUILD_SERVER "Build the SeaHorse analysis server" ON)
 option(BUILD_CLIENT "Build the SeaHorse endpoint agent" ON)
 option(BUILD_TESTS  "Build the test suite (Phase 29)" ON)
-# Flip on once the remaining -Wall -Wextra warnings are cleared (see docs/ROADMAP_v5.1.md).
-# CI passes -DENABLE_WERROR=ON; the default build stays lenient so contributors are not blocked.
-option(ENABLE_WERROR "Treat warnings as errors" OFF)
+# libFuzzer ingest target. Clang only; see fuzz/CMakeLists.txt.
+option(SIEM_FUZZ "Build the libFuzzer ingest target (Clang, ASan+UBSan)" OFF)
 
-if(ENABLE_WERROR AND NOT MSVC)
-    add_compile_options(-Werror)
-endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_warnings.cmake")
+siem_apply_warning_flags()
+
+# OpenSSL >= 3.0.0 and libpq >= 14. Floors and the failure text live in
+# cmake/siem_dependency_versions.cmake. Server and client call the checks
+# after they find the libraries; standalone configures include the same file.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
 
 if(BUILD_SERVER)
     add_subdirectory(server)
@@ -46,4 +50,8 @@ if(BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 
-message(STATUS "SecureSeaHorse superbuild: server=${BUILD_SERVER} client=${BUILD_CLIENT} tests=${BUILD_TESTS} werror=${ENABLE_WERROR}")
+if(SIEM_FUZZ)
+    add_subdirectory(fuzz)
+endif()
+
+message(STATUS "SecureSeaHorse superbuild: server=${BUILD_SERVER} client=${BUILD_CLIENT} tests=${BUILD_TESTS} werror=${SIEM_WERROR} fuzz=${SIEM_FUZZ}")

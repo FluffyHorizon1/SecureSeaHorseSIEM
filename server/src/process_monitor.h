@@ -2,6 +2,7 @@
 #define PROCESS_MONITOR_H
 
 #include "wire_parse.h"
+#include "ascii_tolower.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -278,11 +279,11 @@ public:
         if (config_.detect_suspicious) {
             for (const auto& p : current) {
                 std::string lower_name = p.name;
-                std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), ::tolower);
+                std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), seahorse_ascii_tolower);
 
                 for (const auto& bad : config_.suspicious_names) {
                     std::string lower_bad = bad;
-                    std::transform(lower_bad.begin(), lower_bad.end(), lower_bad.begin(), ::tolower);
+                    std::transform(lower_bad.begin(), lower_bad.end(), lower_bad.begin(), seahorse_ascii_tolower);
                     if (lower_name.find(lower_bad) != std::string::npos) {
                         ProcessChange c;
                         c.type = ProcessChangeType::PROC_SUSPICIOUS;

@@ -7,6 +7,8 @@
 # add tests without editing the same lines of this file, so they merge in any
 # order. Add new tests to the list below.
 # =============================================================================
+include("${CMAKE_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
+
 set(SERVER_SRC "${CMAKE_SOURCE_DIR}/server/src")
 
 set(CLIENT_SRC "${CMAKE_SOURCE_DIR}/client/src")
@@ -16,6 +18,7 @@ set(SEAHORSE_TESTS
     test_deserializers
     test_config
     test_json_escape
+    test_query_json
     test_hunt
     test_rate_limiter
     test_ml
@@ -26,7 +29,13 @@ set(SEAHORSE_TESTS
     test_conf_honest
     test_sigma
     test_sigma_ingest
+    test_chimera_ingest
     test_rest_auth
+    test_mtls_identity
+    test_socket_io
+    test_mtls_x509
+    test_wire_auth
+    test_wire_auth_log
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -38,14 +47,68 @@ foreach(t ${SEAHORSE_TESTS})
     target_include_directories(${t} PRIVATE ${SERVER_SRC} ${CLIENT_SRC} ${CMAKE_CURRENT_SOURCE_DIR})
     if(MSVC)
         target_compile_definitions(${t} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
+        # /W3 must not follow /W4: MSVC keeps the last warning level.
+        if(SIEM_WERROR)
+            target_compile_options(${t} PRIVATE /W4 /WX)
+        else()
+            target_compile_options(${t} PRIVATE /W3)
+        endif()
+    else()
+        target_compile_options(${t} PRIVATE -Wall -Wextra)
+        if(SIEM_WERROR)
+            target_compile_options(${t} PRIVATE -Werror)
+        endif()
     endif()
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# test_deserializers pulls in fim_common.h, which includes OpenSSL for the
+# file hasher. Linking the imported target supplies the include path (vcpkg
+# on Windows does not put those headers on the default search path).
+if(TARGET test_deserializers)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
+endif()
+
+# test_wire_auth reads server.cpp and the shipped server.conf.
+if(TARGET test_wire_auth)
+    target_compile_definitions(test_wire_auth PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_wire_auth_log reads server.cpp and exercises getpeername.
+if(TARGET test_wire_auth_log)
+    target_compile_definitions(test_wire_auth_log PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+if(TARGET test_wire_auth_log AND WIN32)
+    target_link_libraries(test_wire_auth_log PRIVATE ws2_32)
+endif()
 
 # test_conf_honest opens the shipped conf files from the source tree.
 if(TARGET test_conf_honest)
     target_compile_definitions(test_conf_honest PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_config reads the shipped server.conf through load_config.
+if(TARGET test_config)
+    target_compile_definitions(test_config PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# Peer-certificate parsing needs OpenSSL. The superbuild already found it for
+# the server; require it here so a green CI run actually executes this test.
+if(TARGET test_mtls_x509)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_mtls_x509 PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+if(TARGET test_socket_io AND WIN32)
+    target_link_libraries(test_socket_io PRIVATE ws2_32)
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
@@ -62,6 +125,14 @@ if(UNIX AND TARGET SeaHorseServer AND TARGET SeaHorseClient
                 "$<TARGET_FILE:SeaHorseServer>"
                 "$<TARGET_FILE:SeaHorseClient>")
     set_tests_properties(test_pki PROPERTIES TIMEOUT 180)
+endif()
+
+if(TARGET test_chimera_ingest)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_chimera_ingest PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(test_chimera_ingest PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # Optional: full unread-key audit (lists every shipped key the code never

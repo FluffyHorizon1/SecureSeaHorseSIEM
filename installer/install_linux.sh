@@ -152,6 +152,9 @@ LimitNOFILE=65535
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+# Writes are allowed only under logs/ and data/. server.conf paths for
+# log_file, csv_output, alert_log, and the RBAC store files must be absolute
+# paths under those two directories.
 ReadWritePaths=$PREFIX/server/logs $PREFIX/server/data
 PrivateTmp=true
 
@@ -253,6 +256,7 @@ certs_usage() {
     echo "  crl               Write a CRL from the CA index."
     echo "Server subjectAltName defaults: hostname, localhost, seahorse-server, 127.0.0.1."
     echo "Add names with SEAHORSE_SERVER_SANS=DNS:host.example,IP:10.0.0.5"
+    echo "The default client leaf is CN=device-7001 (DNS and URI SANs for that id)."
 }
 
 validate_cn() {
@@ -360,18 +364,6 @@ reset_server_sans() {
     fi
 }
 
-default_client_cn() {
-    local hn
-    hn="$(hostname -s 2>/dev/null || true)"
-    hn="$(printf '%s' "$hn" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9._-' '-')"
-    hn="${hn#-}"
-    hn="${hn%-}"
-    if [ -z "$hn" ] || [ "$hn" = "-" ]; then
-        hn="seahorse-agent"
-    fi
-    printf '%s' "${hn:0:64}"
-}
-
 ca_files_present() {
     [ -f "$CERT_DIR/ca.crt" ] && [ -f "$CERT_DIR/ca.key" ]
 }
@@ -458,7 +450,16 @@ write_openssl_cnf() {
         echo "extendedKeyUsage = clientAuth"
         echo "subjectKeyIdentifier = hash"
         echo "authorityKeyIdentifier = keyid,issuer"
-        echo "subjectAltName = DNS:$client_cn"
+        # device-<id> is the form mtls_device_bind=enforce accepts. DNS
+        # device-<id>.agent.seahorse wins over CN. Other names stay a plain
+        # DNS SAN so issue-client can still mint an unbound leaf.
+        local san_line="DNS:$client_cn"
+        # Up to 9 digits stays inside the signed 32-bit device id range.
+        if [[ "$client_cn" =~ ^device-([1-9][0-9]{0,8})$ ]]; then
+            local id="${BASH_REMATCH[1]}"
+            san_line="DNS:device-${id}.agent.seahorse,URI:urn:seahorse:device:${id}"
+        fi
+        echo "subjectAltName = $san_line"
         echo
         echo "[ crl_ext ]"
         echo "authorityKeyIdentifier = keyid:always"
@@ -598,8 +599,10 @@ issue_server_leaf() {
 }
 
 issue_default_client() {
-    local cn
-    cn="$(default_client_cn)"
+    # Sample client.conf device_id is 7001. mtls_device_bind defaults to
+    # enforce and refuses a certificate with no device id (the old shared
+    # CN seahorse-client). issue-client still mints any other common name.
+    local cn="device-7001"
     rm -f "$CERT_DIR/client.crt" "$CERT_DIR/client.key"
     issue_leaf client "$cn" "$CERT_DIR/client.key" "$CERT_DIR/client.crt"
     log "Issued client certificate CN=$cn: $CERT_DIR/client.crt"

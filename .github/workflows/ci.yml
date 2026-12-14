@@ -1,9 +1,22 @@
 name: CI
 
-# Phase 29: a fresh clone must build and the tests must pass. This job would
-# have caught every headline issue from the 2026-09-18 review: the mangled
-# filenames (nothing configures), the missing includes, and -- via the
-# deserializer tests -- the ingest crash.
+# Pins, permissions, timeouts, and runner images follow the CI & Security
+# Standard landed in #30. SIEM_WERROR is on for every job, including MSVC
+# /W4 /WX. There is one sanitizer job (ASan+UBSan). The libFuzzer job is a
+# bounded extra pass over the network ingest parsers, not a second sanitizer
+# build of the test suite.
+#
+# ci-pass is the aggregate status. It needs every other job in this workflow
+# and passes only when each needs.*.result is success. Add a new required
+# job to that needs list in the same change. dependency-versions prints the
+# OpenSSL and libpq versions and applies the floors in
+# cmake/siem_dependency_versions.cmake. A weekly rerun of that comparison
+# lives in dependency-versions.yml. coverage publishes a gcov line percentage
+# and an HTML/XML report. e2e-smoke starts PostgreSQL for that job only and
+# runs one agent session with certificates and an admin password created
+# during the job. workflow-lint checks the workflow files, including the
+# tag-only release workflow, which does not run on branch pushes or pull
+# requests.
 
 on:
   push:
@@ -11,12 +24,20 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux:
     name: Linux (build + test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install dependencies
         run: |
@@ -24,7 +45,7 @@ jobs:
           sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Configure (superbuild, server + client + tests)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIEM_WERROR=ON
 
       - name: Build
         run: cmake --build build -j"$(nproc)"
@@ -44,21 +65,134 @@ jobs:
             || { echo "dashboard_html.h version does not match VERSION ($VER)"; exit 1; }
           echo "version consistent across VERSION, banner, dashboard"
 
+  linux-clang:
+    name: Linux clang (build + test)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake clang libssl-dev libpq-dev
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DCMAKE_C_COMPILER=clang
+          -DCMAKE_CXX_COMPILER=clang++
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Version consistency
+        run: |
+          VER="$(tr -d '[:space:]' < VERSION)"
+          ./build/server/SeaHorseServer --version | grep -q "v$VER" \
+            || { echo "server --version does not match VERSION ($VER)"; exit 1; }
+          ./build/client/SeaHorseClient --version | grep -q "v$VER" \
+            || { echo "client --version does not match VERSION ($VER)"; exit 1; }
+
+  linux-sanitizers:
+    name: Linux (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Debug
+          -DSIEM_WERROR=ON
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure
+
+  linux-fuzz:
+    name: Linux libFuzzer (ASan+UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libssl-dev
+          # compiler-rt must match this clang, not the newest rt package in apt.
+          clang_major="$(clang++ --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -1)"
+          sudo apt-get install -y "libclang-rt-${clang_major}-dev"
+
+      - name: Configure (Clang, fuzz target only)
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DSIEM_WERROR=ON
+          -DSIEM_FUZZ=ON
+          -DBUILD_SERVER=OFF
+          -DBUILD_CLIENT=OFF
+          -DBUILD_TESTS=OFF
+          -DCMAKE_CXX_COMPILER=clang++
+
+      - name: Build fuzz_ingest
+        run: cmake --build build --target fuzz_ingest -j"$(nproc)"
+
+      - name: Fuzz ingest parsers (60s)
+        env:
+          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_leaks=0
+          UBSAN_OPTIONS: halt_on_error=1:abort_on_error=1:print_stacktrace=1
+        run: |
+          # The first directory is writable. Seeds stay read-only.
+          mkdir -p build/fuzz-work
+          ./build/fuzz/fuzz_ingest build/fuzz-work fuzz/corpus \
+            -max_total_time=60 \
+            -timeout=10 \
+            -max_len=65536 \
+            -rss_limit_mb=2048 \
+            -seed=1
+
   windows:
     name: Windows (build via vcpkg)
-    runs-on: windows-latest
+    runs-on: windows-2022
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install OpenSSL + libpq (vcpkg)
         shell: pwsh
         run: |
+          # Stay on the runner image's vcpkg checkout. Pinning a different
+          # baseline drops the image's binary cache and rebuilds OpenSSL and
+          # libpq from source.
+          $baseline = git -C $env:VCPKG_INSTALLATION_ROOT rev-parse HEAD
+          Write-Host "vcpkg baseline (image): $baseline"
           vcpkg install openssl:x64-windows libpq:x64-windows
 
       - name: Configure
         shell: pwsh
         run: >
           cmake -S . -B build
+          -DSIEM_WERROR=ON
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
           -DVCPKG_TARGET_TRIPLET=x64-windows
 
@@ -69,3 +203,232 @@ jobs:
       - name: Test
         shell: pwsh
         run: ctest --test-dir build -C Release --output-on-failure
+
+  dependency-versions:
+    name: Dependency versions (OpenSSL, libpq)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install OpenSSL and libpq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libpq-dev
+
+      - name: Print versions and compare to floors
+        run: python3 scripts/check_dependency_versions.py
+
+  coverage:
+    name: Coverage (gcov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake gcovr libssl-dev libpq-dev
+
+      - name: Configure (gcc coverage)
+        run: >
+          cmake -S . -B build-cov
+          -DCMAKE_BUILD_TYPE=Debug
+          -DSIEM_WERROR=ON
+          -DCMAKE_CXX_COMPILER=g++
+          -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_EXE_LINKER_FLAGS=--coverage
+
+      - name: Build
+        run: cmake --build build-cov -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build-cov --output-on-failure
+
+      - name: Report line coverage
+        run: |
+          mkdir -p coverage-report
+          gcovr --root . \
+            --filter 'server/src/' \
+            --filter 'client/src/' \
+            --txt coverage-report/summary.txt \
+            --xml coverage-report/coverage.xml \
+            --html coverage-report/coverage.html \
+            --json-summary coverage-report/summary.json \
+            --print-summary
+          python3 - <<'PY'
+          import json, os
+          data = json.load(open("coverage-report/summary.json"))
+          pct = float(data["line_percent"])
+          covered = int(data["line_covered"])
+          total = int(data["line_total"])
+          line = f"coverage_line_percent={pct:.2f} ({covered}/{total} lines)"
+          print(line)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(f"Line coverage of server/src and client/src: **{pct:.2f}%** ({covered}/{total}).\n")
+          PY
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-report
+          path: coverage-report/
+          if-no-files-found: error
+
+  e2e-smoke:
+    name: End-to-end smoke (PostgreSQL + mTLS)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: seahorse
+          POSTGRES_DB: seahorse
+          # This database exists only for the job. No password is stored.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U seahorse -d seahorse"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev postgresql-client
+
+      - name: Configure (server + client)
+        run: >
+          cmake -S . -B build-e2e
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DBUILD_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build-e2e -j"$(nproc)"
+
+      - name: Smoke (agent, database, dashboard)
+        run: bash .github/scripts/e2e_smoke.sh
+
+  workflow-lint:
+    name: Workflow lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          curl -sSfL -o actionlint.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  actionlint.tgz" | sha256sum -c -
+          tar -xzf actionlint.tgz actionlint
+          sudo install -m 0755 actionlint /usr/local/bin/actionlint
+          actionlint -version
+
+      - name: Lint workflows
+        run: actionlint
+
+  # Runs even when a needed job failed, was cancelled, or was skipped, then
+  # exits non-zero unless every needs.*.result is success. That makes a skip
+  # (a job whose if: was false, or a job GitHub did not run) fail the gate
+  # instead of looking green. This job is the one a branch ruleset can require.
+  ci-pass:
+    name: ci-pass
+    needs:
+      - linux
+      - linux-clang
+      - linux-sanitizers
+      - linux-fuzz
+      - windows
+      - dependency-versions
+      - coverage
+      - e2e-smoke
+      - workflow-lint
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require success from every other job
+        env:
+          RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+          HAS_FAILURE: ${{ contains(needs.*.result, 'failure') }}
+          HAS_CANCELLED: ${{ contains(needs.*.result, 'cancelled') }}
+          HAS_SKIPPED: ${{ contains(needs.*.result, 'skipped') }}
+          RESULT_LINUX: ${{ needs.linux.result }}
+          RESULT_LINUX_CLANG: ${{ needs.linux-clang.result }}
+          RESULT_LINUX_SANITIZERS: ${{ needs.linux-sanitizers.result }}
+          RESULT_LINUX_FUZZ: ${{ needs.linux-fuzz.result }}
+          RESULT_WINDOWS: ${{ needs.windows.result }}
+          RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
+          RESULT_COVERAGE: ${{ needs.coverage.result }}
+          RESULT_E2E: ${{ needs.e2e-smoke.result }}
+          RESULT_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
+        run: |
+          set -eu
+          echo "needs.*.result=${RESULTS_JSON}"
+          echo "contains failure=${HAS_FAILURE} cancelled=${HAS_CANCELLED} skipped=${HAS_SKIPPED}"
+          fail=0
+          check() {
+            name="$1"
+            result="$2"
+            printf '%s: %s\n' "${name}" "${result}"
+            if [ "${result}" != "success" ]; then
+              echo "::error title=ci-pass::${name} is '${result}' (expected success). A failure, cancellation, or skip fails this gate."
+              fail=1
+            fi
+          }
+          check linux "${RESULT_LINUX}"
+          check linux-clang "${RESULT_LINUX_CLANG}"
+          check linux-sanitizers "${RESULT_LINUX_SANITIZERS}"
+          check linux-fuzz "${RESULT_LINUX_FUZZ}"
+          check windows "${RESULT_WINDOWS}"
+          check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
+          check coverage "${RESULT_COVERAGE}"
+          check e2e-smoke "${RESULT_E2E}"
+          check workflow-lint "${RESULT_WORKFLOW_LINT}"
+          if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
+            echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
+            fail=1
+          fi
+          # needs.*.result is a JSON array of the nine job results. Anything other
+          # than nine "success" values is a failure, cancellation, or skip.
+          if ! python3 - "${RESULTS_JSON}" <<'PY'
+          import json, sys
+          raw = sys.argv[1]
+          try:
+              data = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
+              sys.exit(1)
+          if not isinstance(data, list) or len(data) != 9 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 9 success results in needs.*.result, got {data!r}")
+              sys.exit(1)
+          print("needs.*.result: 9 success")
+          PY
+          then
+            fail=1
+          fi
+          if [ "${fail}" -ne 0 ]; then
+            echo "ci-pass failed: a required job failed, was cancelled, or was skipped."
+            exit 1
+          fi
+          echo "ci-pass: every required job succeeded."

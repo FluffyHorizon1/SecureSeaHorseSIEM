@@ -1,5 +1,9 @@
-#define _CRT_SECURE_NO_WARNINGS 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX   // Prevent Windows.h from defining min/max macros
+#endif
 
 // Platform-specific socket definitions (must come BEFORE other includes)
 #ifdef _WIN32
@@ -36,6 +40,7 @@ using SOCKET = int;
 #include <memory> 
 #include <chrono> 
 #include <algorithm>
+#include <climits>
 #include <csignal>   
 #include <atomic>    
 
@@ -54,6 +59,8 @@ using SOCKET = int;
 // --- Phase 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 Headers ---
 #include "server_protocol.h" 
 #include "crypto_utils.h"         // Phase 3: HMAC, CRL, OCSP, heartbeat
+#include "wire_auth.h"            // v2 HMAC coverage and v1 acceptance policy
+#include "wire_auth_log.h"        // peer / cert / device_id on auth-failure lines
 #include "regex_engine.h"         // Phase 2: Regex-based log analysis
 #include "alert_engine.h"         // Phase 2: Log-based threshold alerting
 #include "db_layer.h"             // Phase 2+4+5+6+7: PostgreSQL persistence
@@ -62,6 +69,9 @@ using SOCKET = int;
 #include "fim_common.h"           // Phase 6: FIM data structures
 #include "fim_monitor.h"          // Phase 6: Server-side FIM monitor
 #include "rest_server.h"          // Phase 7: REST API server
+#include "socket_io.h"            // SIGPIPE / MSG_NOSIGNAL
+#include "mtls_identity.h"        // Cert CN/SAN -> device_id
+#include "mtls_peer.h"            // Read the verified peer certificate
 #include "rate_limiter.h"          // Login brute-force throttle
 #include "dashboard_html.h"       // Phase 7: Embedded web dashboard
 #include "incident_response.h"    // Phase 8: Incident response automation
@@ -78,6 +88,7 @@ using SOCKET = int;
 #include "hunt_query.h"           // Phase 23/33: Hunt DSL -> parameterised SQL
 #include "ml_anomaly.h"           // Phase 24/34: isolation forest + beaconing
 #include "sigma_ingest.h"         // v5.2 groundwork: Sigma YAML subset on ingest
+#include "chimera_ingest.h"       // v5.2: Chimera deception events (off by default)
 
 // =============================================================================
 // GLOBAL CONTROL
@@ -108,11 +119,94 @@ static std::unique_ptr<SessionScanner>     auth_log_scanner; // MSG_LOG_BATCH pa
 static std::unique_ptr<RbacManager>        rbac;           // Phase 20/31
 static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
 static std::unique_ptr<seahorse::sigma::SigmaPipeline> sigma_pipeline;
+static bool g_chimera_enabled = false;
+static std::unique_ptr<seahorse::chimera::Pipeline> chimera_pipeline;
 static std::chrono::steady_clock::time_point server_start_time;
 
 // Phase 3 config
 static bool g_hmac_enabled       = true;
+static bool g_allow_protocol_v1  = kAllowProtocolV1Default;
 static int  g_connection_timeout = 120;
+
+// mTLS device binding. Default enforce: a missing config key fails closed.
+static MtlsBindMode g_mtls_bind_mode = MtlsBindMode::Enforce;
+
+// One mTLS connection. device_id in payloads is checked against `cert`.
+// peer_ip is getpeername, kept beside whatever address the agent reports.
+struct AgentSession {
+    std::string peer_ip = "unknown";
+    std::string subject_cn;           // first CN, controls replaced for logs
+    CertIdentity cert;
+    MtlsBindMode bind_mode = MtlsBindMode::Enforce;
+    bool noted_identity_gap = false;  // ambiguous/invalid logged once per connection
+    bool recorded_mismatch = false;   // one security_events row per connection
+    // Filled after the handshake. device_id stays unknown until an
+    // authenticated message on this connection is accepted.
+    WireAuthLogContext wire_log;
+};
+
+static int64_t wall_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static std::string mtls_claim_message(const char* what, const AgentSession& session,
+                                      int32_t claimed, const ClaimDecision& d) {
+    std::ostringstream o;
+    o << "[MTLS] " << what
+      << " action=" << claim_action_str(d.action)
+      << " reason=" << d.reason
+      << " claimed_device_id=" << claimed
+      << " cert_device_id="
+      << (session.cert.status == CertIdentityStatus::Bound
+              ? std::to_string(session.cert.device_id) : std::string("-"))
+      << " cert_source=" << (session.cert.source.empty() ? "-" : session.cert.source)
+      << " peer_ip=" << session.peer_ip
+      << " bind=" << mtls_bind_mode_str(session.bind_mode);
+    return o.str();
+}
+
+// true => ingest under the claimed device_id. Reject drops the payload and
+// does not rewrite it onto the certificate id. Mismatches are logged (and
+// written to security_events) on every payload. In warn mode an unbound
+// certificate is logged at WARN on every claim (CN, peer, claimed id),
+// with no once-only suppression. Ambiguous or invalid certs are logged once
+// per connection.
+static bool gate_claimed_device(AgentSession& session, int32_t claimed, const char* what) {
+    const ClaimDecision d = evaluate_device_claim(session.bind_mode, session.cert, claimed);
+    // Only an accepted authenticated message supplies device_id. A rejected
+    // claim is not stored, and a missing id (0) is not one.
+    if (d.action != ClaimAction::Reject && claimed != 0)
+        session.wire_log.remember_device(claimed);
+    if (d.action == ClaimAction::Accept) return true;
+
+    if (d.reason == "unbound" && session.bind_mode == MtlsBindMode::Warn) {
+        if (logger) logger->log(AsyncLogger::WARN,
+            format_unbound_warn_line(session.subject_cn, session.peer_ip, claimed));
+    } else {
+        const bool gap = (d.reason == "ambiguous" || d.reason == "invalid");
+        if (!gap || !session.noted_identity_gap) {
+            if (logger) logger->log(AsyncLogger::WARN, mtls_claim_message(what, session, claimed, d));
+            if (gap) session.noted_identity_gap = true;
+        }
+    }
+    if (d.reason == "mismatch" && !session.recorded_mismatch && pg_store
+        && session.cert.status == CertIdentityStatus::Bound) {
+        session.recorded_mismatch = true;
+        const std::string detail =
+            "claimed_device_id=" + std::to_string(claimed)
+            + " cert_device_id=" + std::to_string(session.cert.device_id)
+            + " peer_ip=" + session.peer_ip
+            + " cn=" + session.subject_cn
+            + " action=" + claim_action_str(d.action);
+        pg_store->insert_security_event(
+            session.cert.device_id, wall_clock_ms(), session.peer_ip.c_str(),
+            "mtls_device_mismatch",
+            d.action == ClaimAction::Reject ? "high" : "medium",
+            "identity", detail);
+    }
+    return d.action != ClaimAction::Reject;
+}
 
 // Phase 4 stats
 static std::atomic<size_t> g_total_threats{0};
@@ -232,12 +326,19 @@ bool recv_exact_ssl(SSL* ssl, char* buf, int len) {
     return true;
 }
 
-bool send_exact_ssl(SSL* ssl, const void* buf, int len) {
-    int total = 0;
-    while (total < len) {
-        int b = SSL_write(ssl, (const char*)buf + total, len - total);
+bool send_exact_ssl(SSL* ssl, const void* buf, size_t len) {
+    const auto* p = static_cast<const char*>(buf);
+    size_t sent = 0;
+    while (sent < len) {
+        size_t remain = len - sent;
+        // SSL_write takes an int. Payloads can be larger than INT_MAX, so
+        // each call is capped and the rest is written on the next pass.
+        int chunk = remain > static_cast<size_t>(INT_MAX)
+            ? INT_MAX
+            : static_cast<int>(remain);
+        int b = SSL_write(ssl, p + sent, chunk);
         if (b <= 0) return false;
-        total += b;
+        sent += static_cast<size_t>(b);
     }
     return true;
 }
@@ -316,7 +417,7 @@ SSL_CTX* create_server_context(const AppConfig& conf) {
 // Pipeline: Decode -> CPU calc -> Regex -> DB persist -> Alert eval
 //           -> Traffic classify -> DB persist threats -> Log threats
 // =============================================================================
-void process_report(RawTelemetry& current) {
+void process_report(RawTelemetry& current, AgentSession& session) {
     // --- Byte Order Conversion ---
     current.device_id       = ntohl(current.device_id);
     current.timestamp_ms    = ntohll_custom(current.timestamp_ms);
@@ -329,6 +430,10 @@ void process_report(RawTelemetry& current) {
     current.disk_free_bytes = ntohll_custom(current.disk_free_bytes);
     current.net_bytes_in    = ntohll_custom(current.net_bytes_in);
     current.net_bytes_out   = ntohll_custom(current.net_bytes_out);
+
+    // Certificate identity wins over the payload. A rejected claim is not
+    // registered and is not rewritten onto the cert's device_id.
+    if (!gate_claimed_device(session, current.device_id, "TELEMETRY")) return;
 
     // --- Device Registration ---
     std::shared_ptr<DeviceState> state;
@@ -396,14 +501,21 @@ void process_report(RawTelemetry& current) {
         if (!state->has_history) {
             state->last_report = current;
             state->has_history = true;
-            logger->log(AsyncLogger::INFO, "Device " + std::to_string(current.device_id) + " baseline established.");
+            logger->log(AsyncLogger::INFO, "Device " + std::to_string(current.device_id) + " baseline established."
+                + " reported_ip=" + current.machine_ip + " peer_ip=" + session.peer_ip);
             if (pg_store) {
                 pg_store->insert_telemetry(
                     current.device_id, current.timestamp_ms,
                     current.machine_name, current.machine_ip, current.os_user,
                     0.0, current.ram_total_bytes, current.ram_avail_bytes,
                     current.disk_total_bytes, current.disk_free_bytes,
-                    current.net_bytes_in, current.net_bytes_out);
+                    current.net_bytes_in, current.net_bytes_out,
+                    session.peer_ip.c_str());
+            }
+            if (fleet_mgr) {
+                fleet_mgr->update_telemetry(current.device_id,
+                    current.machine_name, current.machine_ip,
+                    "", current.timestamp_ms, session.peer_ip);
             }
             // Phase 4: Feed first sample to classifier (for baseline warmup)
             if (classifier) {
@@ -477,7 +589,8 @@ void process_report(RawTelemetry& current) {
                 static_cast<double>(cpu_usage),
                 current.ram_total_bytes, current.ram_avail_bytes,
                 current.disk_total_bytes, current.disk_free_bytes,
-                current.net_bytes_in, current.net_bytes_out);
+                current.net_bytes_in, current.net_bytes_out,
+                session.peer_ip.c_str());
         }
 
         // Legacy CSV
@@ -639,7 +752,7 @@ void process_report(RawTelemetry& current) {
         if (fleet_mgr) {
             fleet_mgr->update_telemetry(current.device_id,
                 current.machine_name, current.machine_ip,
-                "", current.timestamp_ms);
+                "", current.timestamp_ms, session.peer_ip);
         }
 
         // =================================================================
@@ -720,7 +833,9 @@ void process_report(RawTelemetry& current) {
         std::stringstream ss;
         ss << "Dev: " << current.device_id << " | CPU: " << std::fixed << std::setprecision(1) << cpu_usage
            << "% | Events: " << sec_events.size()
-           << " | Fails: " << new_fails << " | IP: " << current.machine_ip;
+           << " | Fails: " << new_fails
+           << " | reported_ip=" << current.machine_ip
+           << " | peer_ip=" << session.peer_ip;
         logger->log(AsyncLogger::INFO, ss.str());
     }
 }
@@ -729,21 +844,23 @@ void process_report(RawTelemetry& current) {
 // PHASE 6: PROCESS FIM REPORT
 // =============================================================================
 void process_fim_report(const char* payload_data, uint32_t payload_len,
-                         const std::string& client_ip)
+                         AgentSession& session)
 {
     if (!fim_monitor) return;
 
     std::string data(payload_data, payload_len);
     FimReport report;
     if (!FimReport::deserialize(data, report)) {
-        logger->log(AsyncLogger::WARN, "FIM: Failed to deserialize report from " + client_ip);
+        logger->log(AsyncLogger::WARN, "FIM: Failed to deserialize report from peer " + session.peer_ip);
         return;
     }
+    if (!gate_claimed_device(session, report.device_id, "FIM")) return;
 
     logger->log(AsyncLogger::INFO, "FIM: Report from device " + std::to_string(report.device_id)
-        + " -- " + std::to_string(report.entries.size()) + " files");
+        + " -- " + std::to_string(report.entries.size()) + " files"
+        + " peer_ip=" + session.peer_ip);
 
-    std::vector<FimAlert> alerts = fim_monitor->process(report, client_ip);
+    std::vector<FimAlert> alerts = fim_monitor->process(report, session.peer_ip);
 
     for (const auto& a : alerts) {
         // DB persistence
@@ -796,14 +913,16 @@ void process_fim_report(const char* payload_data, uint32_t payload_len,
 // =============================================================================
 // PHASE 11: PROCESS PROCESS REPORT
 // =============================================================================
-void process_process_report(const char* data, uint32_t len, const std::string& client_ip) {
+void process_process_report(const char* data, uint32_t len, AgentSession& session) {
     std::string payload(data, len);
     ProcessReport report = deserialize_process_report(payload);
+    if (!gate_claimed_device(session, report.device_id, "PROC")) return;
     if (report.device_id == 0) return;
 
     logger->log(AsyncLogger::INFO,
         "[PROC] device=" + std::to_string(report.device_id) + " processes=" + std::to_string(report.processes.size())
-        + " changes=" + std::to_string(report.changes.size()));
+        + " changes=" + std::to_string(report.changes.size())
+        + " peer_ip=" + session.peer_ip);
 
     // Feed suspicious processes to correlation engine
     for (const auto& c : report.changes) {
@@ -817,7 +936,7 @@ void process_process_report(const char* data, uint32_t len, const std::string& c
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = report.timestamp_ms;
                 ce.source = "process"; ce.category = "suspicious";
-                ce.severity = "high"; ce.machine_ip = client_ip;
+                ce.severity = "high"; ce.machine_ip = session.peer_ip;
                 ce.indicator = c.process.name; ce.detail = c.reason;
                 correlator->ingest(ce);
             }
@@ -825,27 +944,29 @@ void process_process_report(const char* data, uint32_t len, const std::string& c
             if (ir_engine) {
                 Incident inc;
                 inc.device_id = report.device_id; inc.timestamp_ms = report.timestamp_ms;
-                inc.machine_ip = client_ip; inc.source = "process_monitor";
+                inc.machine_ip = session.peer_ip; inc.source = "process_monitor";
                 inc.category = "suspicious_process"; inc.severity = "high";
                 inc.description = c.reason + ": " + c.process.name;
                 ir_engine->report_incident(inc);
             }
         }
     }
-    if (fleet_mgr) fleet_mgr->update_telemetry(report.device_id, "", client_ip, "", report.timestamp_ms);
+    if (fleet_mgr) fleet_mgr->update_telemetry(report.device_id, "", session.peer_ip, "", report.timestamp_ms, session.peer_ip);
 }
 
 // =============================================================================
 // PHASE 12: PROCESS CONNECTION REPORT
 // =============================================================================
-void process_connection_report(const char* data, uint32_t len, const std::string& client_ip) {
+void process_connection_report(const char* data, uint32_t len, AgentSession& session) {
     std::string payload(data, len);
     ConnectionReport report = deserialize_connection_report(payload);
+    if (!gate_claimed_device(session, report.device_id, "CONN")) return;
     if (report.device_id == 0) return;
 
     logger->log(AsyncLogger::INFO,
         "[CONN] device=" + std::to_string(report.device_id) + " connections=" + std::to_string(report.connections.size())
-        + " changes=" + std::to_string(report.changes.size()));
+        + " changes=" + std::to_string(report.changes.size())
+        + " peer_ip=" + session.peer_ip);
 
     for (const auto& ch : report.changes) {
         if (ch.type == ConnChangeType::CONN_SUSPICIOUS) {
@@ -858,7 +979,7 @@ void process_connection_report(const char* data, uint32_t len, const std::string
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = report.timestamp_ms;
                 ce.source = "connection"; ce.category = "suspicious_connection";
-                ce.severity = "medium"; ce.machine_ip = client_ip;
+                ce.severity = "medium"; ce.machine_ip = session.peer_ip;
                 ce.indicator = ch.conn.remote_addr; ce.detail = ch.reason;
                 correlator->ingest(ce);
             }
@@ -869,15 +990,17 @@ void process_connection_report(const char* data, uint32_t len, const std::string
 // =============================================================================
 // PHASE 13: PROCESS SESSION REPORT
 // =============================================================================
-void process_session_report(const char* data, uint32_t len, const std::string& client_ip) {
+void process_session_report(const char* data, uint32_t len, AgentSession& session) {
     std::string payload(data, len);
     SessionReport report = deserialize_session_report(payload);
+    if (!gate_claimed_device(session, report.device_id, "SESS")) return;
     if (report.device_id == 0) return;
 
     logger->log(AsyncLogger::INFO,
         "[SESS] device=" + std::to_string(report.device_id) + " sessions=" + std::to_string(report.active_sessions.size())
         + " auth_events=" + std::to_string(report.auth_events.size())
-        + " failed=" + std::to_string(report.failed_logins));
+        + " failed=" + std::to_string(report.failed_logins)
+        + " peer_ip=" + session.peer_ip);
 
     for (const auto& a : report.auth_events) {
         if (a.type == AuthEventType::AUTH_LOGIN_FAILED) {
@@ -885,7 +1008,7 @@ void process_session_report(const char* data, uint32_t len, const std::string& c
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = a.timestamp_ms;
                 ce.source = "session"; ce.category = "login_failed";
-                ce.severity = "medium"; ce.machine_ip = client_ip;
+                ce.severity = "medium"; ce.machine_ip = session.peer_ip;
                 ce.target_user = a.username; ce.indicator = a.source_ip;
                 ce.detail = a.detail;
                 correlator->ingest(ce);
@@ -898,7 +1021,7 @@ void process_session_report(const char* data, uint32_t len, const std::string& c
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = a.timestamp_ms;
                 ce.source = "session"; ce.category = "priv_escalation";
-                ce.severity = "high"; ce.machine_ip = client_ip;
+                ce.severity = "high"; ce.machine_ip = session.peer_ip;
                 ce.target_user = a.username; ce.detail = a.detail;
                 correlator->ingest(ce);
             }
@@ -910,10 +1033,11 @@ void process_session_report(const char* data, uint32_t len, const std::string& c
 // =============================================================================
 // PHASE 14: PROCESS SOFTWARE REPORT
 // =============================================================================
-void process_log_batch(const char* data, uint32_t len, const std::string& client_ip) {
+void process_log_batch(const char* data, uint32_t len, AgentSession& session) {
     LogBatch batch = deserialize_log_batch(std::string(data, len));
+    if (!gate_claimed_device(session, batch.device_id, "LOG_BATCH")) return;
     if (batch.device_id == 0) {
-        logger->log(AsyncLogger::WARN, "LOG_BATCH: parse failed or missing device_id");
+        logger->log(AsyncLogger::WARN, "LOG_BATCH: parse failed or missing device_id from peer " + session.peer_ip);
         return;
     }
     if (!auth_log_scanner) {
@@ -925,7 +1049,7 @@ void process_log_batch(const char* data, uint32_t len, const std::string& client
     AuthIngestHooks hooks;
     hooks.alerts = alert_engine.get();
     hooks.correlator = correlator.get();
-    auto events = ingest_log_batch(*auth_log_scanner, batch, client_ip, hooks);
+    auto events = ingest_log_batch(*auth_log_scanner, batch, session.peer_ip, hooks);
 
     int fails = 0;
     for (const auto& e : events)
@@ -935,19 +1059,92 @@ void process_log_batch(const char* data, uint32_t len, const std::string& client
         "[AUTHLOG] device=" + std::to_string(batch.device_id)
         + " records=" + std::to_string(batch.records.size())
         + " auth_events=" + std::to_string(events.size())
-        + " failed=" + std::to_string(fails));
+        + " failed=" + std::to_string(fails)
+        + " peer_ip=" + session.peer_ip);
 
     if (fleet_mgr) fleet_mgr->increment_alerts(batch.device_id, fails);
 }
 
-void process_software_report(const char* data, uint32_t len, const std::string& client_ip) {
+// Chimera 0x0D. Off unless chimera_ingest_enabled. Logs identifiers and
+// counters only. Unsigned / unknown_key / retired_key / failed signatures
+// stay in the pipeline result and are not passed to correlation.
+// TODO(v5.2 item 3): cert-to-device binding, tenant on CorrEvent, repeat
+// rules, and response playbooks. This path does not call the alert engine
+// or the incident-response engine.
+static std::string chimera_log_id(const std::string& s) {
+    if (s.empty() || s.size() > 128) return "-";
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':';
+        if (!ok) return "-";
+    }
+    return seahorse::json_escape(s);
+}
+
+void process_deception_batch(const char* data, uint32_t len, AgentSession& session) {
+    if (!g_chimera_enabled || !chimera_pipeline || !data || len == 0) return;
+    try {
+        const auto result = chimera_pipeline->ingest(std::string(data, len), wall_clock_ms());
+        if (!logger) return;
+        if (!result.envelope_ok) {
+            logger->log(AsyncLogger::WARN,
+                "[CHIMERA] envelope reason=" + chimera_log_id(result.envelope_error) +
+                " peer_ip=" + seahorse::json_escape(session.peer_ip));
+            return;
+        }
+        if (result.device_id != 0)
+            session.wire_log.remember_device(result.device_id);
+        logger->log(AsyncLogger::INFO,
+            "[CHIMERA] device_id=" + std::to_string(result.device_id) +
+            " batch_seq=" + std::to_string(result.batch_seq) +
+            " records=" + std::to_string(result.records) +
+            " accepted=" + std::to_string(result.accepted) +
+            " quarantined=" + std::to_string(result.quarantined) +
+            " rejected=" + std::to_string(result.rejected) +
+            " duplicates=" + std::to_string(result.duplicates) +
+            " health=" + std::to_string(result.health_updates) +
+            " health_suppressed=" + std::to_string(result.health_suppressed) +
+            " gap=" + std::to_string(result.batch_seq_gap ? 1 : 0) +
+            " reset=" + std::to_string(result.batch_seq_reset ? 1 : 0) +
+            " peer_ip=" + seahorse::json_escape(session.peer_ip));
+        for (const auto& rec : result.records_out) {
+            if (rec.disposition == "accepted") continue;
+            logger->log(AsyncLogger::WARN,
+                "[CHIMERA] record device_id=" + std::to_string(result.device_id) +
+                " disposition=" + chimera_log_id(rec.disposition) +
+                " reason=" + chimera_log_id(rec.reason) +
+                " event_id=" + chimera_log_id(rec.event_id) +
+                " sensor_id=" + chimera_log_id(rec.sensor_id) +
+                " tenant=" + chimera_log_id(rec.tenant));
+        }
+        // TODO(v5.2 item 3): correlation rules and response actions.
+        for (const auto& note : result.notices) {
+            logger->log(AsyncLogger::INFO,
+                "[CHIMERA] notice=" + chimera_log_id(note.name) +
+                " severity=" + chimera_log_id(note.severity) +
+                " tenant=" + chimera_log_id(note.tenant) +
+                " sensor_id=" + chimera_log_id(note.sensor_id) +
+                " hassh=" + chimera_log_id(note.hassh));
+        }
+        // TODO(v5.2 item 3): HIGH-A/HIGH-B, tenant on CorrEvent, response playbooks.
+        if (correlator) {
+            for (const auto& ev : result.for_correlation) correlator->ingest(ev);
+        }
+    } catch (...) {
+        if (logger) logger->log(AsyncLogger::WARN, "[CHIMERA] ingest failed");
+    }
+}
+
+void process_software_report(const char* data, uint32_t len, AgentSession& session) {
     std::string payload(data, len);
     SoftwareReport report = deserialize_software_report(payload);
+    if (!gate_claimed_device(session, report.device_id, "SW")) return;
     if (report.device_id == 0) return;
 
     logger->log(AsyncLogger::INFO,
         "[SW] device=" + std::to_string(report.device_id) + " software=" + std::to_string(report.software.size())
-        + " changes=" + std::to_string(report.changes.size()));
+        + " changes=" + std::to_string(report.changes.size())
+        + " peer_ip=" + session.peer_ip);
 
     for (const auto& c : report.changes) {
         std::string type_str = "installed";
@@ -959,7 +1156,6 @@ void process_software_report(const char* data, uint32_t len, const std::string& 
             + (c.old_version.empty() ? "" : " (was " + c.old_version + ")")
             + " on device " + std::to_string(report.device_id));
     }
-    (void)client_ip;
 }
 
 // =============================================================================
@@ -975,11 +1171,37 @@ bool send_heartbeat_pong(SSL* ssl, const HeartbeatPayload& ping, const uint8_t* 
 }
 
 // =============================================================================
-// CLIENT HANDLER -- Dual-protocol v1/v2
+// CLIENT HANDLER -- v2 HMAC required; v1 only when allow_protocol_v1 is set
 // =============================================================================
+static int64_t steady_clock_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// One process-wide limit, keyed on the peer address. The message is appended
+// as data. Key bytes, the MAC, and the payload are not written.
+static void log_wire_auth_failure(AsyncLogger::Level level, const char* message,
+                                  const WireAuthLogContext& ctx) {
+    if (!logger || !message) return;
+    static WireAuthFailureLogLimit limit;
+    const WireAuthLogDecision decision = limit.observe(ctx.peer_address, steady_clock_ms());
+    if (!decision.emit) return;
+    logger->log(level, wire_auth_failure_line(message, ctx, decision));
+}
+
 void handle_client_ssl(SSL* ssl, SOCKET sock) {
+    // TCP is already accepted, so the peer is known even when the handshake
+    // does not finish. The address is getpeername, never a payload field.
+    const SocketPeer peer = socket_peer(sock);
+    const std::string peer_endpoint =
+        format_peer_endpoint(peer.ok, peer.ipv6, peer.address, peer.port);
+    const std::string peer_address =
+        (peer.ok && !peer.address.empty()) ? peer.address : std::string("unknown");
+
     if (SSL_accept(ssl) <= 0) {
-        logger->log(AsyncLogger::WARN, "TLS handshake failed (Mutual Auth required).");
+        log_wire_auth_failure(AsyncLogger::WARN,
+            "TLS handshake failed (Mutual Auth required).",
+            wire_auth_log_pre_handshake(peer_endpoint, peer_address));
         SSL_free(ssl);
         closesocket(sock);
         return;
@@ -987,31 +1209,49 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
 
     logger->log(AsyncLogger::INFO, "TLS session established. Cipher: " + std::string(SSL_get_cipher(ssl)));
 
-    // Extract peer IP for FIM reports
-    std::string peer_ip = "unknown";
+    // Identity comes from the certificate OpenSSL already verified, not from
+    // the payload. peer_ip is the socket address, kept beside machine_ip.
+    AgentSession session;
+    session.bind_mode = g_mtls_bind_mode;
+    session.peer_ip = peer_address;
     {
-        struct sockaddr_in peer_addr;
-        socklen_t peer_len = sizeof(peer_addr);
-        if (getpeername(sock, (struct sockaddr*)&peer_addr, &peer_len) == 0) {
-            char ip_buf[INET_ADDRSTRLEN] = {0};
-            inet_ntop(AF_INET, &peer_addr.sin_addr, ip_buf, sizeof(ip_buf));
-            peer_ip = ip_buf;
+        CertNames peer_names = cert_names_from_ssl(ssl);
+        session.cert = derive_device_identity(peer_names);
+        const std::string raw_cn = peer_names.common_names.empty()
+            ? std::string()
+            : peer_names.common_names.front();
+        std::string cn = raw_cn.empty() ? std::string("-") : raw_cn;
+        for (char& c : cn) {
+            if (c == '\0' || static_cast<unsigned char>(c) < 32) c = '?';
+        }
+        session.subject_cn = cn;
+        session.wire_log = wire_auth_log_post_handshake(
+            peer_endpoint, peer_address,
+            peer_cert_sha256_fingerprint(ssl), raw_cn);
+        const std::string peer_line =
+            std::string("mTLS peer status=") + cert_identity_status_str(session.cert.status)
+            + " device_id=" + (session.cert.status == CertIdentityStatus::Bound
+                    ? std::to_string(session.cert.device_id) : std::string("-"))
+            + " via=" + (session.cert.source.empty() ? "-" : session.cert.source)
+            + " cn=" + cn
+            + " peer_ip=" + session.peer_ip
+            + " bind=" + mtls_bind_mode_str(session.bind_mode);
+        // Not-bound certs are WARN immediately when binding is relaxed, so
+        // the gap is visible before any payload arrives.
+        const bool loud = mtls_peer_gap_is_loud(session.bind_mode, session.cert.status);
+        logger->log(loud ? AsyncLogger::WARN : AsyncLogger::INFO, peer_line);
+        if (loud && pg_store) {
+            const char* rule = "mtls_device_unbound";
+            if (session.cert.status == CertIdentityStatus::Ambiguous) rule = "mtls_device_ambiguous";
+            else if (session.cert.status == CertIdentityStatus::Invalid) rule = "mtls_device_invalid";
+            pg_store->insert_security_event(
+                0, wall_clock_ms(), session.peer_ip.c_str(),
+                rule, "high", "identity", peer_line);
         }
     }
 
-    // Phase 3: HMAC key derivation
-    uint8_t hmac_key[HMAC_KEY_LEN] = {0};
-    bool hmac_ready = false;
-    if (g_hmac_enabled) {
-        if (derive_hmac_key(ssl, hmac_key)) {
-            hmac_ready = true;
-            logger->log(AsyncLogger::DEBUG, "HMAC session key derived.");
-        } else {
-            logger->log(AsyncLogger::WARN, "HMAC derivation failed -- v1 fallback.");
-        }
-    }
-
-    // Connection timeout
+    // Connection timeout (set before the derive check so a fail-closed
+    // goto does not jump over this initialisation).
 #ifdef _WIN32
     DWORD read_timeout = g_connection_timeout * 1000;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&read_timeout, sizeof(read_timeout));
@@ -1021,8 +1261,40 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
 #endif
 
+    // enforce + no usable device id: do not read payloads at all. warn/off
+    // stay up and flag (or ignore) per message. Legacy CN=seahorse-client
+    // lands here until the cert is reissued or mtls_device_bind is relaxed.
+    // HMAC failure is independent: a missing session key still drops the
+    // connection and is not turned into a CRC session.
+    uint8_t hmac_key[HMAC_KEY_LEN] = {0};
+    bool session_open = true;
+    if (session.bind_mode == MtlsBindMode::Enforce
+        && session.cert.status != CertIdentityStatus::Bound) {
+        logger->log(AsyncLogger::WARN,
+            "mTLS device bind enforce: closing session from peer " + session.peer_ip
+            + " (cert " + cert_identity_status_str(session.cert.status)
+            + "). Reissue the client cert as CN=device-<id> or DNS SAN "
+              "device-<id>.agent.seahorse, or set mtls_device_bind=warn to migrate.");
+        session_open = false;
+    }
+
+    bool derive_ok = false;
+    if (g_hmac_enabled) {
+        if (derive_hmac_key(ssl, hmac_key)) {
+            derive_ok = true;
+            logger->log(AsyncLogger::DEBUG, "HMAC session key derived.");
+        }
+    }
+    const SessionAuth wire_auth = session_auth_after_derive(g_hmac_enabled, derive_ok);
+    if (wire_auth == SessionAuth::DropConnection) {
+        log_wire_auth_failure(AsyncLogger::ERROR_LOG,
+            "HMAC key derivation failed. Dropping connection.",
+            session.wire_log);
+        session_open = false;
+    }
+
     // --- Message loop: auto-detect v1 vs v2 ---
-    while (g_running) {
+    while (g_running && session_open) {
         uint8_t prefix[6];
         if (!recv_exact_ssl(ssl, (char*)prefix, 6)) break;
 
@@ -1039,36 +1311,82 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
         if (version == 2) {
             uint8_t rest[38];
             if (!recv_exact_ssl(ssl, (char*)rest, 38)) break;
-            PacketHeaderV2 hdr;
-            std::memcpy(&hdr, prefix, 6);
-            std::memcpy(((uint8_t*)&hdr) + 6, rest, 38);
+            PacketHeaderV2 hdr{};
+            // Copy wire bytes into aligned locals, then assign. PacketHeaderV2
+            // is packed and non-trivial (default member initializers), so
+            // memcpy onto the struct warns and would be a misaligned load.
+            // Layout: magic(4) version(2) type(1) len(4) hmac(32) reserved(1).
+            uint32_t magic_raw = 0;
+            uint16_t version_raw = 0;
+            uint32_t payload_len_raw = 0;
+            std::memcpy(&magic_raw, prefix, 4);
+            std::memcpy(&version_raw, prefix + 4, 2);
+            std::memcpy(&payload_len_raw, rest + 1, 4);
+            hdr.magic = magic_raw;
+            hdr.version = version_raw;
+            hdr.msg_type = rest[0];
+            hdr.payload_len = payload_len_raw;
+            std::memcpy(hdr.hmac, rest + 5, sizeof(hdr.hmac));
+            hdr.reserved = rest[37];
 
             uint8_t msg_type = hdr.msg_type;
             uint32_t plen    = ntohl(hdr.payload_len);
             if (plen > 1048576) { logger->log(AsyncLogger::WARN, "V2 payload too large."); break; }
 
+            const PacketAuth decision = authenticate_packet(
+                wire_auth, g_allow_protocol_v1, version, plen);
+            if (decision == PacketAuth::DropConnection) {
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "Protocol v2 requires a valid HMAC and no session key is available. Dropping connection.",
+                    session.wire_log);
+                break;
+            }
+
             std::vector<char> payload(plen);
             if (plen > 0 && !recv_exact_ssl(ssl, payload.data(), plen)) break;
 
-            if (hmac_ready && plen > 0) {
-                if (!verify_hmac(hmac_key, HMAC_KEY_LEN,
-                        reinterpret_cast<const uint8_t*>(payload.data()), plen, hdr.hmac)) {
-                    logger->log(AsyncLogger::WARN, "HMAC verification FAILED. Dropping packet.");
-                    continue;
-                }
+            // plen == 0 is still authenticated: MAC the 11-byte header prefix,
+            // matching build_v2_header. A zero length is not a bypass.
+            bool hmac_ok = false;
+            if (decision == PacketAuth::VerifyHmacHeader) {
+                uint8_t mac_input[V2_ZERO_PAYLOAD_HMAC_LEN];
+                v2_zero_payload_hmac_input(
+                    reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr), mac_input);
+                hmac_ok = verify_hmac(hmac_key, HMAC_KEY_LEN,
+                    mac_input, V2_ZERO_PAYLOAD_HMAC_LEN, hdr.hmac);
+            } else if (decision == PacketAuth::VerifyHmacPayload) {
+                hmac_ok = verify_hmac(hmac_key, HMAC_KEY_LEN,
+                    reinterpret_cast<const uint8_t*>(payload.data()), plen, hdr.hmac);
+            } else {
+                logger->log(AsyncLogger::WARN, "Protocol v2 packet has no HMAC decision. Dropping connection.");
+                break;
+            }
+            if (!v2_hmac_satisfied(decision, hmac_ok)) {
+                // device_id is whatever an earlier accepted message stored.
+                // This payload failed the MAC and is not parsed.
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "HMAC verification FAILED. Dropping packet.",
+                    session.wire_log);
+                continue;
             }
 
             switch (msg_type) {
                 case MSG_TELEMETRY: {
                     if (plen != sizeof(RawTelemetry)) break;
                     RawTelemetry* r = reinterpret_cast<RawTelemetry*>(payload.data());
-                    process_report(*r);
+                    process_report(*r, session);
                     break;
                 }
                 case MSG_HEARTBEAT_PING: {
                     if (plen >= sizeof(HeartbeatPayload)) {
                         HeartbeatPayload* ping = reinterpret_cast<HeartbeatPayload*>(payload.data());
-                        logger->log(AsyncLogger::DEBUG, "PING from device " + std::to_string(ntohl(ping->device_id)));
+                        int32_t claimed = static_cast<int32_t>(ntohl(static_cast<uint32_t>(ping->device_id)));
+                        if (!gate_claimed_device(session, claimed, "PING")) {
+                            // Not acknowledged. The agent times out and reconnects.
+                            break;
+                        }
+                        logger->log(AsyncLogger::DEBUG, "PING from device " + std::to_string(claimed)
+                            + " peer_ip=" + session.peer_ip);
                         if (!send_heartbeat_pong(ssl, *ping, hmac_key)) goto session_end;
                     }
                     break;
@@ -1076,28 +1394,37 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
                 case MSG_FIM_REPORT: {
                     // Phase 6: File Integrity Monitoring report
                     if (plen > 0) {
-                        process_fim_report(payload.data(), plen, peer_ip);
+                        process_fim_report(payload.data(), plen, session);
                     }
                     break;
                 }
                 case MSG_PROCESS_REPORT: {
-                    if (plen > 0) process_process_report(payload.data(), plen, peer_ip);
+                    if (plen > 0) process_process_report(payload.data(), plen, session);
                     break;
                 }
                 case MSG_CONN_REPORT: {
-                    if (plen > 0) process_connection_report(payload.data(), plen, peer_ip);
+                    if (plen > 0) process_connection_report(payload.data(), plen, session);
                     break;
                 }
                 case MSG_SESSION_REPORT: {
-                    if (plen > 0) process_session_report(payload.data(), plen, peer_ip);
+                    if (plen > 0) process_session_report(payload.data(), plen, session);
                     break;
                 }
                 case MSG_SOFTWARE_REPORT: {
-                    if (plen > 0) process_software_report(payload.data(), plen, peer_ip);
+                    if (plen > 0) process_software_report(payload.data(), plen, session);
                     break;
                 }
                 case MSG_LOG_BATCH: {
-                    if (plen > 0) process_log_batch(payload.data(), plen, peer_ip);
+                    if (plen > 0) process_log_batch(payload.data(), plen, session);
+                    break;
+                }
+                case MSG_DECEPTION: {
+                    if (!g_chimera_enabled || !chimera_pipeline) {
+                        logger->log(AsyncLogger::WARN,
+                            "Unknown v2 msg_type: " + std::to_string(msg_type));
+                        break;
+                    }
+                    if (plen > 0) process_deception_batch(payload.data(), plen, session);
                     break;
                 }
                 default:
@@ -1106,11 +1433,32 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             }
 
         } else if (version == 1) {
+            const PacketAuth decision = authenticate_packet(
+                wire_auth, g_allow_protocol_v1, version, 0);
+            if (decision != PacketAuth::AcceptV1) {
+                // The v1 body is not read, so it cannot supply a device_id.
+                log_wire_auth_failure(AsyncLogger::WARN,
+                    "Protocol v1 (CRC-only) rejected. Set allow_protocol_v1 = true to accept legacy clients. Dropping connection.",
+                    session.wire_log);
+                break;
+            }
             uint8_t rest[8];
             if (!recv_exact_ssl(ssl, (char*)rest, 8)) break;
-            PacketHeader h;
-            std::memcpy(&h, prefix, 6);
-            std::memcpy(((uint8_t*)&h) + 6, rest, 8);
+            // Same as the v2 header: aligned locals, then assign.
+            // Layout: magic(4) version(2) payload_len(4) checksum(4).
+            PacketHeader h{};
+            uint32_t magic_raw = 0;
+            uint16_t version_raw = 0;
+            uint32_t payload_len_raw = 0;
+            uint32_t checksum_raw = 0;
+            std::memcpy(&magic_raw, prefix, 4);
+            std::memcpy(&version_raw, prefix + 4, 2);
+            std::memcpy(&payload_len_raw, rest, 4);
+            std::memcpy(&checksum_raw, rest + 4, 4);
+            h.magic = magic_raw;
+            h.version = version_raw;
+            h.payload_len = payload_len_raw;
+            h.checksum = checksum_raw;
 
             uint32_t payload_len = ntohl(h.payload_len);
             if (payload_len != sizeof(RawTelemetry)) break;
@@ -1123,7 +1471,7 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             if (computed_crc != received_crc) { logger->log(AsyncLogger::WARN, "V1 CRC mismatch."); continue; }
 
             RawTelemetry* r = reinterpret_cast<RawTelemetry*>(rx_buffer.data());
-            process_report(*r);
+            process_report(*r, session);
         } else {
             logger->log(AsyncLogger::WARN, "Unsupported protocol version: " + std::to_string(version));
             break;
@@ -1141,6 +1489,10 @@ session_end:
 // MAIN -- Phase 4 Upgraded
 // =============================================================================
 int main(int argc, char* argv[]) {
+    // A client RST mid-write must not terminate the process. SIGPIPE is
+    // ignored for the whole process (covers SSL_write). POSIX send() also
+    // passes MSG_NOSIGNAL; that call is a no-op on Windows.
+    ignore_sigpipe();
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
@@ -1162,6 +1514,7 @@ int main(int argc, char* argv[]) {
 
     // Phase 3 config
     g_hmac_enabled       = conf.get_bool("hmac_enabled", true);
+    g_allow_protocol_v1  = conf.get_bool("allow_protocol_v1", kAllowProtocolV1Default);
     g_connection_timeout = conf.get_int("connection_timeout_s", 120);
 
     // -------------------------------------------------------------------------
@@ -1176,6 +1529,36 @@ int main(int argc, char* argv[]) {
 
     logger->log(AsyncLogger::INFO, "=== SecureSeaHorse Server v" SEAHORSE_VERSION " starting ===");
     logger->log(AsyncLogger::INFO, "Config loaded from: " + cli.config_path);
+    logger->log(AsyncLogger::INFO,
+        std::string("Wire auth: hmac_enabled=") + (g_hmac_enabled ? "true" : "false")
+        + " allow_protocol_v1=" + (g_allow_protocol_v1 ? "true" : "false"));
+    if (g_allow_protocol_v1) {
+        logger->log(AsyncLogger::WARN,
+            "allow_protocol_v1 is true: CRC-only v1 packets are accepted (downgrade).");
+    }
+
+    {
+        // Missing key defaults to enforce (secure for a new install). An
+        // upgraded fleet whose certs are still CN=seahorse-client must set
+        // mtls_device_bind=warn (or off) or every agent session is closed.
+        const std::string raw = conf.get("mtls_device_bind", kMtlsDeviceBindDefault);
+        bool recognized = false;
+        g_mtls_bind_mode = parse_mtls_bind_mode(raw, &recognized);
+        if (!recognized) {
+            logger->log(AsyncLogger::WARN,
+                "mtls_device_bind=\"" + raw + "\" is not enforce, warn, or off; using enforce");
+        }
+        if (g_mtls_bind_mode == MtlsBindMode::Enforce) {
+            logger->log(AsyncLogger::INFO,
+                std::string("mTLS device bind: ") + mtls_bind_mode_str(g_mtls_bind_mode));
+            logger->log(AsyncLogger::INFO,
+                "Client certificates must carry device-<id> "
+                "(CN=device-<id> or DNS SAN device-<id>.agent.seahorse). "
+                "Set mtls_device_bind=warn until an existing fleet is reissued.");
+        } else {
+            logger->log(AsyncLogger::WARN, mtls_relaxed_bind_warning(g_mtls_bind_mode));
+        }
+    }
 
     // -------------------------------------------------------------------------
     // PHASE 20/31 [RBAC]: config, admin bootstrap, weak-secret refusal
@@ -1318,6 +1701,51 @@ int main(int argc, char* argv[]) {
             logger->log(warn ? AsyncLogger::WARN : AsyncLogger::INFO, m);
         };
         sigma_pipeline->load(sc, slog);
+    }
+
+    // -------------------------------------------------------------------------
+    // CHIMERA DECEPTION INGEST (v5.2): off by default.
+    // TODO(v5.2 item 3): cert binding, tenant on CorrEvent, repeat rules.
+    // -------------------------------------------------------------------------
+    {
+        g_chimera_enabled = conf.get_bool("chimera_ingest_enabled", false);
+        const std::string enrol_path = conf.get("chimera_enrolment_file", "");
+        const int missed_default = conf.get_int("chimera_heartbeat_missed_periods", 2);
+        const std::string retired = conf.get("chimera_retired_sensors", "");
+        if (g_chimera_enabled) {
+            chimera_pipeline = std::make_unique<seahorse::chimera::Pipeline>();
+            chimera_pipeline->set_missed_periods("", missed_default);
+            for (const auto& kv : conf.data) {
+                const std::string pfx = "chimera_heartbeat_missed_periods_";
+                if (kv.first.rfind(pfx, 0) == 0 && kv.first.size() > pfx.size()) {
+                    chimera_pipeline->set_missed_periods(
+                        kv.first.substr(pfx.size()), conf.get_int(kv.first, missed_default));
+                }
+            }
+            std::string tok;
+            auto retire_tok = [&](std::string item) {
+                while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+                while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+                const auto slash = item.find('/');
+                if (slash == std::string::npos || slash == 0 || slash + 1 >= item.size()) return;
+                chimera_pipeline->retire_sensor(item.substr(0, slash), item.substr(slash + 1));
+            };
+            for (char c : retired) {
+                if (c == ',') { retire_tok(tok); tok.clear(); }
+                else tok.push_back(c);
+            }
+            retire_tok(tok);
+            if (!enrol_path.empty()) {
+                std::string err;
+                const int loaded = chimera_pipeline->load_enrolment_file(enrol_path, err);
+                logger->log(err.empty() ? AsyncLogger::INFO : AsyncLogger::WARN,
+                    "[CHIMERA] enrolment loaded=" + std::to_string(loaded) +
+                    (err.empty() ? "" : " reason=" + err));
+            }
+            logger->log(AsyncLogger::INFO, "Chimera deception ingest: enabled");
+        } else {
+            logger->log(AsyncLogger::INFO, "Chimera deception ingest: disabled");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1563,7 +1991,9 @@ int main(int argc, char* argv[]) {
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&ltv, sizeof(ltv));
 #endif
 
-    sockaddr_in a = { AF_INET, htons(static_cast<uint16_t>(port)) };
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(static_cast<uint16_t>(port));
     a.sin_addr.s_addr = INADDR_ANY;
     if (bind(s, (sockaddr*)&a, sizeof(a)) < 0) {
         logger->log(AsyncLogger::ERROR_LOG, "Bind failed. Port " + std::to_string(port) + " in use.");
@@ -1749,10 +2179,10 @@ int main(int argc, char* argv[]) {
                     const auto& a = actions[i];
                     json += "{\"timestamp_ms\":" + std::to_string(a.timestamp_ms)
                         + ",\"device_id\":" + std::to_string(a.device_id)
-                        + ",\"source\":\"" + a.incident_source + "\""
-                        + ",\"category\":\"" + a.incident_category + "\""
-                        + ",\"severity\":\"" + a.severity + "\""
-                        + ",\"action\":\"" + action_type_str(a.action_type) + "\""
+                        + ",\"source\":\"" + HttpResponse::json_escape(a.incident_source) + "\""
+                        + ",\"category\":\"" + HttpResponse::json_escape(a.incident_category) + "\""
+                        + ",\"severity\":\"" + HttpResponse::json_escape(a.severity) + "\""
+                        + ",\"action\":\"" + HttpResponse::json_escape(action_type_str(a.action_type)) + "\""
                         + ",\"target\":\"" + HttpResponse::json_escape(a.target) + "\""
                         + ",\"success\":" + (a.success ? "true" : "false")
                         + ",\"detail\":\"" + HttpResponse::json_escape(a.detail) + "\"}";
@@ -1768,7 +2198,7 @@ int main(int argc, char* argv[]) {
                 for (size_t i = 0; i < blocks.size(); i++) {
                     if (i > 0) json += ",";
                     const auto& b = blocks[i];
-                    json += "{\"ip\":\"" + b.ip + "\""
+                    json += "{\"ip\":\"" + HttpResponse::json_escape(b.ip) + "\""
                         + ",\"blocked_at_ms\":" + std::to_string(b.blocked_at_ms)
                         + ",\"expires_at_ms\":" + std::to_string(b.expires_at_ms)
                         + ",\"reason\":\"" + HttpResponse::json_escape(b.reason) + "\""
@@ -1810,12 +2240,15 @@ int main(int argc, char* argv[]) {
 
             // Record an analyst's disposition (the label). Body:
             //   {"id":"123","disposition":"true_positive","analyst":"alice"}
+            // `id` may also be a JSON number. GET /api/alerts emits id as a
+            // number, and echoing that number back still labels the row.
             rest_server->post("/api/alerts/disposition", [](const HttpRequest& req) {
                 if (!pg_store) return HttpResponse::error(503, "DB disabled");
                 // Phase 31: labeling requires analyst+ when RBAC is enabled.
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
                 std::string id      = json_field(req.body, "id");
+                if (id.empty()) id = seahorse::json_number_field(req.body, "id");
                 std::string disp    = json_field(req.body, "disposition");
                 std::string analyst = json_field(req.body, "analyst");
                 if (id.empty() || disp.empty())
@@ -1935,9 +2368,9 @@ int main(int argc, char* argv[]) {
                 }
                 login_user_throttle->record_success(ukey);
                 return HttpResponse::json(
-                    std::string("{\"token\":\"") + res.jwt
-                    + "\",\"role\":\""   + role_to_str(res.role)
-                    + "\",\"tenant\":\"" + res.tenant_id + "\"}");
+                    std::string("{\"token\":\"") + HttpResponse::json_escape(res.jwt)
+                    + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(res.role))
+                    + "\",\"tenant\":\"" + HttpResponse::json_escape(res.tenant_id) + "\"}");
             }, false);
 
             rest_server->post("/api/auth/me", [](const HttpRequest& req) {
@@ -1947,9 +2380,9 @@ int main(int argc, char* argv[]) {
                 auto c = rbac->verify_jwt(t);
                 if (!c.valid) return HttpResponse::error(401, "Invalid token");
                 return HttpResponse::json(
-                    std::string("{\"username\":\"") + c.username
-                    + "\",\"role\":\""   + role_to_str(c.role)
-                    + "\",\"tenant\":\"" + c.tenant_id
+                    std::string("{\"username\":\"") + HttpResponse::json_escape(c.username)
+                    + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(c.role))
+                    + "\",\"tenant\":\"" + HttpResponse::json_escape(c.tenant_id)
                     + "\",\"exp_ms\":"   + std::to_string(c.exp_ms) + "}");
             }, false);
 
@@ -1989,6 +2422,15 @@ int main(int argc, char* argv[]) {
                 if (!g_running) break;
 
                 // Phase 5: Check for feed file updates
+                if (g_chimera_enabled && chimera_pipeline && logger) {
+                    for (const auto& note : chimera_pipeline->poll_silence(wall_clock_ms())) {
+                        logger->log(AsyncLogger::INFO,
+                            "[CHIMERA] notice=" + chimera_log_id(note.name) +
+                            " severity=" + chimera_log_id(note.severity) +
+                            " tenant=" + chimera_log_id(note.tenant) +
+                            " sensor_id=" + chimera_log_id(note.sensor_id));
+                    }
+                }
                 if (threat_intel) {
                     if (threat_intel->check_and_reload()) {
                         logger->log(AsyncLogger::INFO,
