@@ -11,6 +11,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
+### Added
+- **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` checks that `chimera_ingest_enabled` stays false in the shipped config, then feeds a signed `CHIMERA-DECEPTION/1` batch through the same pipeline and correlator path the server uses when the flag is on.
+
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
   DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,

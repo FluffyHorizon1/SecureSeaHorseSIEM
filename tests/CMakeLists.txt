@@ -30,6 +30,7 @@ set(SEAHORSE_TESTS
     test_sigma
     test_sigma_ingest
     test_chimera_ingest
+    test_chimera_ship_e2e
     test_rest_auth
     test_mtls_identity
     test_socket_io
@@ -122,6 +123,14 @@ if(TARGET test_chimera_ingest)
     siem_require_openssl()
     target_link_libraries(test_chimera_ingest PRIVATE OpenSSL::Crypto)
     target_compile_definitions(test_chimera_ingest PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+if(TARGET test_chimera_ship_e2e)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_chimera_ship_e2e PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(test_chimera_ship_e2e PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
