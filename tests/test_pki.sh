@@ -62,6 +62,9 @@ assert_leaf_extensions() {
     ext_lacks "$certs/client.crt" keyUsage "Key Encipherment"
     ext_has "$certs/client.crt" extendedKeyUsage "TLS Web Client Authentication"
     ext_lacks "$certs/client.crt" extendedKeyUsage "TLS Web Server Authentication"
+    ext_has "$certs/client.crt" subjectAltName "DNS:device-7001.agent.seahorse"
+    ext_has "$certs/client.crt" subjectAltName "URI:urn:seahorse:device:7001"
+    [ "$(subject_cn "$certs/client.crt")" = "device-7001" ] || fail "default client CN is not device-7001"
 
     openssl verify -CAfile "$certs/ca.crt" -purpose sslserver "$certs/server.crt" >/dev/null
     openssl verify -CAfile "$certs/ca.crt" -purpose sslclient "$certs/client.crt" >/dev/null
@@ -74,6 +77,7 @@ assert_leaf_extensions() {
 }
 
 PIDS=()
+TMPS=()
 cleanup() {
     local pid
     for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
@@ -86,7 +90,32 @@ cleanup() {
     wait 2>/dev/null || true
     PIDS=()
 }
-trap cleanup EXIT
+on_exit() {
+    cleanup
+    local dir
+    for dir in "${TMPS[@]+"${TMPS[@]}"}"; do
+        rm -rf "$dir"
+    done
+}
+
+track() {
+    TMPS+=("$1")
+}
+
+drop_pid() {
+    local pid="$1" p
+    local left=()
+    for p in "${PIDS[@]+"${PIDS[@]}"}"; do
+        if [ "$p" = "$pid" ]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        else
+            left+=("$p")
+        fi
+    done
+    PIDS=("${left[@]+"${left[@]}"}")
+}
+trap on_exit EXIT
 
 wait_for() {
     local file="$1" pattern="$2" seconds="$3" i
@@ -110,7 +139,7 @@ PY
 }
 
 write_server_conf() {
-    local dir="$1" port="$2" cert_dir="$3" crl="$4"
+    local dir="$1" port="$2" cert_dir="$3" crl="$4" bind="${5:-off}"
     cat > "$dir/server.conf" <<EOF
 port = $port
 ca_path = $cert_dir/ca.crt
@@ -130,10 +159,10 @@ correlation_enabled = false
 ml_enabled = false
 rest_enabled = false
 hmac_enabled = true
-# CRL and leaf checks, not device binding. enforce would refuse the
-# unbound leaves this script still connects (issue-client names, the
-# legacy seahorse-client certificate).
-mtls_device_bind = off
+# Default off so unbound leaves (issue-client names, the legacy
+# seahorse-client certificate) can still complete a handshake.
+# The device-7001 case passes enforce explicitly.
+mtls_device_bind = $bind
 crl_path = $crl
 EOF
 }
@@ -206,6 +235,7 @@ start_client() {
 
 # --- fresh CA --------------------------------------------------------------
 fresh="$(mktemp -d)"
+track "$fresh"
 mkdir -p "$fresh/server/certs" "$fresh/client/certs"
 run_certs "$fresh"
 certs="$fresh/certs"
@@ -227,6 +257,14 @@ run_certs "$fresh"
 [ "$(fingerprint "$certs/server.crt")" = "$srv_fp" ] || fail "re-running certs replaced the server leaf"
 [ "$(fingerprint "$certs/client.crt")" = "$cli_fp" ] || fail "re-running certs replaced the client leaf"
 ok "fresh CA, leaf extensions, stable re-run"
+
+order_parent="$(mktemp -d)"
+track "$order_parent"
+order="$order_parent/seahorse"
+run_certs "$order"
+[ "$(stat -c '%a' "$order")" = "755" ] || fail "certs created $order as $(stat -c '%a' "$order"), expected 755"
+[ "$(stat -c '%a' "$order/certs")" = "700" ] || fail "certs dir mode is $(stat -c '%a' "$order/certs"), expected 700"
+ok "certs before server leaves the prefix traversable"
 
 # --- extra clients, revoke, CRL --------------------------------------------
 run_certs "$fresh" issue-client device-a
@@ -273,8 +311,23 @@ if openssl verify -CAfile "$certs/ca.crt" -CRLfile "$certs/crl.pem" -crl_check "
 fi
 ok "revoke a certificate that was not in the CA index"
 
+foreign="$(mktemp -d)"
+track "$foreign"
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+    -keyout "$foreign/other.key" -out "$foreign/other.crt" \
+    -subj "/CN=Other-CA/O=NotThisCA/C=US" >/dev/null 2>&1
+crl_before="$(openssl crl -in "$certs/crl.pem" -noout -text)"
+set +e
+run_certs "$fresh" revoke "$foreign/other.crt"
+foreign_rc=$?
+set -e
+[ "$foreign_rc" -ne 0 ] || fail "revoke accepted a certificate from another CA"
+[ "$(openssl crl -in "$certs/crl.pem" -noout -text)" = "$crl_before" ] || fail "refused revoke still changed the CRL"
+ok "revoke refuses a certificate this CA did not issue"
+
 # Explicit CA replacement changes the fingerprint.
 replace="$(mktemp -d)"
+track "$replace"
 run_certs "$replace"
 old_replace="$(fingerprint "$replace/certs/ca.crt")"
 SEAHORSE_CERT_CONFIRM=replace-ca SEAHORSE_PREFIX="$replace" bash "$INSTALLER" certs init-ca >/dev/null
@@ -282,7 +335,9 @@ SEAHORSE_CERT_CONFIRM=replace-ca SEAHORSE_PREFIX="$replace" bash "$INSTALLER" ce
 ok "init-ca replaces the CA only with confirmation"
 
 # --- adopt a v5.1.1-style tree ---------------------------------------------
-legacy="$(mktemp -d)/certs"
+legacy_root="$(mktemp -d)"
+track "$legacy_root"
+legacy="$legacy_root/certs"
 mkdir -p "$legacy"
 openssl req -x509 -newkey rsa:2048 -days 365 -nodes \
     -keyout "$legacy/ca.key" -out "$legacy/ca.crt" \
@@ -300,7 +355,6 @@ openssl x509 -req -in "$legacy/client.csr" \
     -CA "$legacy/ca.crt" -CAkey "$legacy/ca.key" -CAcreateserial \
     -days 365 -out "$legacy/client.crt" >/dev/null 2>&1
 rm -f "$legacy/"*.csr "$legacy/"*.srl
-legacy_root="$(dirname "$legacy")"
 legacy_ca="$(fingerprint "$legacy/ca.crt")"
 legacy_srv="$(fingerprint "$legacy/server.crt")"
 run_certs "$legacy_root"
@@ -328,6 +382,7 @@ fi
 require_bins
 
 rt="$(mktemp -d)"
+track "$rt"
 # Empty crl_path: server starts. Missing and corrupt CRL: process exits.
 write_server_conf "$rt" "$(free_port)" "$certs" ""
 start_server "$rt/server.conf" "$rt/empty.out"
@@ -383,6 +438,52 @@ fi
 grep -q "HMAC-SHA256: session key derived" "$rt/cli-ok.out" || fail "HMAC session key was not derived"
 cleanup
 ok "unrevoked agent connects when a CRL is configured"
+
+# Default device-7001 leaf, binding on. The session stays up.
+port="$(free_port)"
+write_server_conf "$rt" "$port" "$certs" "" enforce
+write_client_conf "$rt" "$port" "$certs" "$certs/client.crt" "$certs/client.key" ""
+start_server "$rt/server.conf" "$rt/srv-enf.out"
+start_client "$CLIENT" "$rt/client.conf" "$rt/cli-enf.out"
+if ! wait_for "$rt/srv-enf.out" "device_id=7001" 20; then
+    cat "$rt/cli-enf.out" >&2 || true
+    cat "$rt/srv-enf.out" >&2 || true
+    fail "enforce did not bind device-7001"
+fi
+grep -q "status=bound" "$rt/srv-enf.out" || fail "enforce peer was not bound"
+if grep -q "closing session" "$rt/srv-enf.out"; then
+    fail "enforce closed the device-7001 session"
+fi
+cleanup
+ok "default device-7001 certificate connects with mtls_device_bind=enforce"
+
+# Replace the CRL file while the server is still running.
+run_certs "$fresh" issue-client device-c
+cp "$certs/crl.pem" "$rt/watch.pem"
+port="$(free_port)"
+write_server_conf "$rt" "$port" "$certs" "$rt/watch.pem"
+write_client_conf "$rt" "$port" "$certs" "$certs/clients/device-c.crt" "$certs/clients/device-c.key" ""
+start_server "$rt/server.conf" "$rt/srv-reload.out"
+server_pid="${PIDS[-1]}"
+start_client "$CLIENT" "$rt/client.conf" "$rt/cli-reload-ok.out"
+if ! wait_for "$rt/srv-reload.out" "TLS session established" 20; then
+    cat "$rt/cli-reload-ok.out" >&2 || true
+    cat "$rt/srv-reload.out" >&2 || true
+    fail "agent did not connect before the CRL was replaced"
+fi
+client_pid="${PIDS[-1]}"
+drop_pid "$client_pid"
+run_certs "$fresh" revoke "$certs/clients/device-c.crt"
+cp "$certs/crl.pem" "$rt/watch.pem"
+start_client "$CLIENT" "$rt/client.conf" "$rt/cli-reload-bad.out"
+if ! wait_for "$rt/srv-reload.out" "TLS handshake failed" 20; then
+    cat "$rt/cli-reload-bad.out" >&2 || true
+    cat "$rt/srv-reload.out" >&2 || true
+    fail "server did not pick up the replaced CRL without a restart"
+fi
+kill -0 "$server_pid" || fail "server exited while reloading the CRL"
+cleanup
+ok "replaced CRL is used on the next handshake without a restart"
 
 run_certs "$fresh" revoke "$certs/client.crt"
 port="$(free_port)"

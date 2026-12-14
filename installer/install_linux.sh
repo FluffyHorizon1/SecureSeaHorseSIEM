@@ -103,6 +103,7 @@ build_from_source() {
 
 install_server() {
     header "Installing Server"
+    ensure_prefix
     mkdir -p "$PREFIX/server/bin" "$PREFIX/server/config/feeds" \
              "$PREFIX/server/certs" "$PREFIX/server/scripts" \
              "$PREFIX/server/logs" "$PREFIX/server/data"
@@ -133,6 +134,12 @@ install_server() {
     chmod 750 "$PREFIX/server/bin/seahorse-server" 2>/dev/null || true
     chmod 600 "$PREFIX/server/config/server.conf"
     chmod 700 "$PREFIX/server/certs"
+    # certs may have run first. Publish into the directory this install just created.
+    if [ -f "$PREFIX/certs/ca.crt" ] || [ -f "$PREFIX/certs/crl.pem" ]; then
+        CERT_DIR="$PREFIX/certs"
+        CA_DIR="$CERT_DIR/ca"
+        publish_copies
+    fi
 
     cat > /etc/systemd/system/seahorse-server.service << EOF
 [Unit]
@@ -168,6 +175,7 @@ EOF
 
 install_client() {
     header "Installing Client Agent"
+    ensure_prefix
     mkdir -p "$PREFIX/client/bin" "$PREFIX/client/config" "$PREFIX/client/certs" "$PREFIX/client/logs"
 
     if [ -f "$SCRIPT_DIR/client/build/SeaHorseClient" ]; then
@@ -186,6 +194,11 @@ install_client() {
     chmod 750 "$PREFIX/client/bin/seahorse-client" 2>/dev/null || true
     chmod 600 "$PREFIX/client/config/client.conf"
     chmod 700 "$PREFIX/client/certs"
+    if [ -f "$PREFIX/certs/ca.crt" ] || [ -f "$PREFIX/certs/crl.pem" ]; then
+        CERT_DIR="$PREFIX/certs"
+        CA_DIR="$CERT_DIR/ca"
+        publish_copies
+    fi
 
     cat > /etc/systemd/system/seahorse-client.service << EOF
 [Unit]
@@ -230,6 +243,14 @@ CA_DIR=""
 DNS_SANS=()
 IP_SANS=()
 
+# The install root has to stay traversable by the seahorse service user.
+# 0700 here means `certs` before `server` locks the unit out of WorkingDirectory.
+ensure_prefix() {
+    mkdir -p "$PREFIX"
+    chmod 755 "$PREFIX"
+    PREFIX="$(cd "$PREFIX" && pwd)"
+}
+
 certs_prepare() {
     if [ "$PREFIX" = "/opt/seahorse" ] && [ "$(id -u)" -ne 0 ]; then
         error "Writing /opt/seahorse requires root. Set SEAHORSE_PREFIX to use another directory."
@@ -237,9 +258,8 @@ certs_prepare() {
     case "$PREFIX" in
         *[[:space:]]*) error "Certificate prefix cannot contain spaces: $PREFIX" ;;
     esac
+    ensure_prefix
     umask 077
-    mkdir -p "$PREFIX"
-    PREFIX="$(cd "$PREFIX" && pwd)"
     CERT_DIR="$PREFIX/certs"
     CA_DIR="$CERT_DIR/ca"
     mkdir -p "$CERT_DIR" "$CA_DIR/newcerts"
@@ -556,11 +576,18 @@ write_crl() {
     require_ca
     ensure_ca_db
     write_openssl_cnf "agent"
-    openssl ca -config "$CA_DIR/openssl.cnf" -batch -gencrl -out "$CERT_DIR/crl.pem"
-    chmod 644 "$CERT_DIR/crl.pem"
+    local tmp
+    tmp="$(mktemp "$CERT_DIR/crl.XXXXXX")"
+    openssl ca -config "$CA_DIR/openssl.cnf" -batch -gencrl -out "$tmp"
+    chmod 644 "$tmp"
+    mv -f "$tmp" "$CERT_DIR/crl.pem"
     publish_copies
     log "CRL written to $CERT_DIR/crl.pem"
-    log "Checking stays off until crl_path is set. Example: crl_path = $CERT_DIR/crl.pem"
+    log "Checking stays off until crl_path is set."
+    log "Server: crl_path = $PREFIX/server/certs/crl.pem (owned by $SERVICE_USER)."
+    log "Agent:  crl_path = $PREFIX/client/certs/crl.pem."
+    log "Do not point crl_path at $CERT_DIR/crl.pem. That directory is mode 700 and the service user cannot read it."
+    log "The CRL nextUpdate is 30 days out. Replace the published file before then. The server and the agent re-read it on the next handshake, so a restart is not required."
 }
 
 ensure_initial_crl() {
@@ -714,6 +741,9 @@ revoke_cert() {
     require_ca
     ensure_ca_db
     write_openssl_cnf "agent"
+    if ! openssl verify -no_check_time -CAfile "$CERT_DIR/ca.crt" "$cert" >/dev/null 2>&1; then
+        error "Refusing to revoke $cert: it was not issued by $CERT_DIR/ca.crt"
+    fi
     import_cert_if_untracked "$cert"
     openssl ca -config "$CA_DIR/openssl.cnf" -batch -revoke "$cert"
     write_crl
