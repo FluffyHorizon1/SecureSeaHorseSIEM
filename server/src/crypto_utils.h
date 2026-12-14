@@ -15,11 +15,14 @@
 //   - OCSP stapling setup
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <iostream>
+
+#include "wire_auth_log.h"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -38,6 +41,7 @@
 #include <openssl/pem.h>
 #include <openssl/err.h>
 #include <openssl/ocsp.h>
+#include "wire_auth.h"
 
 // =============================================================================
 // CONSTANTS
@@ -67,6 +71,7 @@ enum MsgType : uint8_t {
     MSG_SIGMA_HIT      = 0x0A,  // Phase 16 (v3.5.0): RESERVED (server-internal event tag)
     MSG_TAMPER_EVENT   = 0x0B,  // Phase 17 (v3.5.0): client self-protection alert
     MSG_LOG_BATCH      = 0x0C,  // Auth / syslog batch (variable-length records)
+    MSG_DECEPTION      = 0x0D,  // Chimera deception batch (CHIMERA-DECEPTION/1)
 };
 
 // =============================================================================
@@ -76,8 +81,9 @@ enum MsgType : uint8_t {
 // v2 header: magic(4) + version(2) + msg_type(1) + payload_len(4)
 //            + hmac(32) + reserved(1)                                = 44 bytes
 //
-// Backward compatibility: server checks header.version to decide
-// which validation path to use (CRC32 for v1, HMAC for v2).
+// v2 packets are HMAC-SHA256, including payload_len == 0 (MAC over the
+// first 11 header bytes, up to but not including hmac). v1 (CRC32) is
+// accepted only when the server's allow_protocol_v1 is set.
 // =============================================================================
 #pragma pack(push, 1)
 struct PacketHeaderV2 {
@@ -91,6 +97,8 @@ struct PacketHeaderV2 {
 #pragma pack(pop)
 
 static_assert(sizeof(PacketHeaderV2) == 44, "PacketHeaderV2 must be 44 bytes");
+static_assert(offsetof(PacketHeaderV2, hmac) == V2_ZERO_PAYLOAD_HMAC_LEN,
+              "zero-length HMAC input is the header prefix before hmac");
 
 // =============================================================================
 // HEARTBEAT PAYLOAD (lightweight, fixed size)
@@ -321,16 +329,7 @@ inline bool verify_cert_pin(SSL* ssl, const std::string& expected_pin_hex) {
     }
     X509_free(cert);
 
-    // Convert to hex string for comparison
-    std::string actual_hex;
-    actual_hex.reserve(md_len * 3);
-    for (unsigned int i = 0; i < md_len; i++) {
-        char buf[4];
-        snprintf(buf, sizeof(buf), "%02X", md[i]);
-        if (i > 0) actual_hex += ':';
-        actual_hex += buf;
-    }
-
+    const std::string actual_hex = format_sha256_fingerprint(md, md_len);
     return (actual_hex == expected_pin_hex);
 }
 

@@ -1,0 +1,3 @@
+FIM|7|100|1
+/etc/passwd|abc|10|20
+FIM_END

@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 5: Threat Intelligence Feed Engine
 // =============================================================================
@@ -64,7 +66,7 @@ inline std::string ioc_type_str(IoCType t) {
 
 inline IoCType parse_ioc_type(const std::string& s) {
     std::string lower = s;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
     if (lower == "ip" || lower == "ip_address" || lower == "ipv4" || lower == "ipv6") return IoCType::IoC_IP;
     if (lower == "domain" || lower == "fqdn" || lower == "hostname") return IoCType::IoC_DOMAIN;
     if (lower == "hash" || lower == "md5" || lower == "sha1" || lower == "sha256" || lower == "file_hash") return IoCType::IoC_HASH;
@@ -233,7 +235,7 @@ public:
 
             // Normalize value to lowercase for matching
             std::transform(entry.value.begin(), entry.value.end(),
-                           entry.value.begin(), ::tolower);
+                           entry.value.begin(), seahorse_ascii_tolower);
 
             add(entry);
             loaded++;
@@ -276,7 +278,7 @@ public:
     // -------------------------------------------------------------------------
     bool lookup_ip(const std::string& ip, IoCEntry& out) const {
         std::string lower = ip;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         auto it = ip_map_.find(lower);
         if (it != ip_map_.end()) { out = it->second; return true; }
 
@@ -295,7 +297,7 @@ public:
 
     bool lookup_domain(const std::string& domain, IoCEntry& out) const {
         std::string lower = domain;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         // Exact match
         auto it = domain_map_.find(lower);
         if (it != domain_map_.end()) { out = it->second; return true; }
@@ -313,7 +315,7 @@ public:
 
     bool lookup_hash(const std::string& hash, IoCEntry& out) const {
         std::string lower = hash;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         auto it = hash_map_.find(lower);
         if (it != hash_map_.end()) { out = it->second; return true; }
         return false;
@@ -321,7 +323,7 @@ public:
 
     bool lookup_ua(const std::string& ua, IoCEntry& out) const {
         std::string lower = ua;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         for (const auto& [key, val] : ua_map_) {
             if (lower.find(key) != std::string::npos) { out = val; return true; }
         }
@@ -330,7 +332,7 @@ public:
 
     bool lookup_url(const std::string& url, IoCEntry& out) const {
         std::string lower = url;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         auto it = url_map_.find(lower);
         if (it != url_map_.end()) { out = it->second; return true; }
         return false;
@@ -338,7 +340,7 @@ public:
 
     bool lookup_email(const std::string& email, IoCEntry& out) const {
         std::string lower = email;
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         auto it = email_map_.find(lower);
         if (it != email_map_.end()) { out = it->second; return true; }
         return false;
@@ -621,7 +623,7 @@ private:
         std::unordered_set<std::string> seen;
         for (auto it = begin; it != end; ++it) {
             std::string domain = (*it)[1].str();
-            std::transform(domain.begin(), domain.end(), domain.begin(), ::tolower);
+            std::transform(domain.begin(), domain.end(), domain.begin(), seahorse_ascii_tolower);
             // Skip IPs that look like domains (all numeric octets)
             bool all_digits = true;
             for (char c : domain) { if (!isdigit(c) && c != '.') { all_digits = false; break; } }
@@ -640,7 +642,7 @@ private:
         std::unordered_set<std::string> seen;
         for (auto it = begin; it != end; ++it) {
             std::string hash = (*it)[1].str();
-            std::transform(hash.begin(), hash.end(), hash.begin(), ::tolower);
+            std::transform(hash.begin(), hash.end(), hash.begin(), seahorse_ascii_tolower);
             if (seen.insert(hash).second) results.push_back(hash);
         }
         return results;
@@ -655,7 +657,7 @@ private:
         std::unordered_set<std::string> seen;
         for (auto it = begin; it != end; ++it) {
             std::string url = (*it)[0].str();
-            std::transform(url.begin(), url.end(), url.begin(), ::tolower);
+            std::transform(url.begin(), url.end(), url.begin(), seahorse_ascii_tolower);
             if (seen.insert(url).second) results.push_back(url);
         }
         return results;
@@ -670,7 +672,7 @@ private:
         std::unordered_set<std::string> seen;
         for (auto it = begin; it != end; ++it) {
             std::string email = (*it)[0].str();
-            std::transform(email.begin(), email.end(), email.begin(), ::tolower);
+            std::transform(email.begin(), email.end(), email.begin(), seahorse_ascii_tolower);
             if (seen.insert(email).second) results.push_back(email);
         }
         return results;
@@ -693,7 +695,7 @@ private:
             for (const auto& entry : fs::directory_iterator(config_.feeds_dir)) {
                 if (!entry.is_regular_file()) continue;
                 std::string ext = entry.path().extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                std::transform(ext.begin(), ext.end(), ext.begin(), seahorse_ascii_tolower);
                 if (ext != ".csv") continue;
 
                 std::string path = entry.path().string();

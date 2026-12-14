@@ -1,0 +1,360 @@
+{
+  "alg": "ed25519: RFC 8032 pure Ed25519 over the signing input (no pre-hash, no context)",
+  "description": "Test vectors for the chimera.event/1 per-event signature (sig), as agreed with the SIEM side in #8. See docs/EVENT_SCHEMA.md.",
+  "invalid": [
+    {
+      "name": "field-changed-after-signing",
+      "reason": "seq changed from 1 to 2 after signing",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":2,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    },
+    {
+      "name": "signature-from-another-event",
+      "reason": "sig.value copied from the auth.attempt-lab vector",
+      "signed_event_line": "{\"data\":{\"body\":{\"b64\":\"\",\"captured_bytes\":0,\"declared_length\":29,\"redacted\":true,\"sha256\":\"\"},\"headers\":[{\"name\":{\"text\":\"Host\"},\"value\":{\"text\":\"198.51.100.2:8080\"}},{\"name\":{\"text\":\"User-Agent\"},\"value\":{\"text\":\"Mozilla/5.0\"}},{\"name\":{\"text\":\"Content-Type\"},\"value\":{\"text\":\"application/x-www-form-urlencoded\"}},{\"name\":{\"text\":\"Content-Length\"},\"value\":{\"text\":\"29\"}}],\"method\":{\"text\":\"POST\"},\"request\":1,\"status\":401,\"target\":{\"text\":\"/cgi-bin/luci?q=\\\"\\\\\\u001f</script>é€😀\"},\"version\":{\"text\":\"HTTP/1.1\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":8080},\"event_id\":\"01a2237a-0c12-7c02-8d03-1d1e1f202122\",\"kind\":\"http.request\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"http\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"production\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg\"},\"src\":{\"ip\":\"203.0.113.40\",\"port\":61001},\"tenant\":\"client-01\",\"ts\":\"2026-11-28T19:02:03.250Z\",\"x_future\":{\"nested\":{\"a\":null,\"b\":[]},\"€\":1,\"ﬀ\":3,\"😀\":2}}"
+    },
+    {
+      "name": "unknown-field-changed-after-signing",
+      "reason": "x_future.nested.a changed after signing",
+      "signed_event_line": "{\"data\":{\"body\":{\"b64\":\"\",\"captured_bytes\":0,\"declared_length\":29,\"redacted\":true,\"sha256\":\"\"},\"headers\":[{\"name\":{\"text\":\"Host\"},\"value\":{\"text\":\"198.51.100.2:8080\"}},{\"name\":{\"text\":\"User-Agent\"},\"value\":{\"text\":\"Mozilla/5.0\"}},{\"name\":{\"text\":\"Content-Type\"},\"value\":{\"text\":\"application/x-www-form-urlencoded\"}},{\"name\":{\"text\":\"Content-Length\"},\"value\":{\"text\":\"29\"}}],\"method\":{\"text\":\"POST\"},\"request\":1,\"status\":401,\"target\":{\"text\":\"/cgi-bin/luci?q=\\\"\\\\\\u001f</script>é€😀\"},\"version\":{\"text\":\"HTTP/1.1\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":8080},\"event_id\":\"01a2237a-0c12-7c02-8d03-1d1e1f202122\",\"kind\":\"http.request\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"http\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"production\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"J7CKotA0Wg6CaKwbinKC9Rw8v2mn_pQZWsvbb3ZQleX-W20Cc4C_6e1oTVFoiQYA-xYkWgLBGdSX7IBfEwNmAg\"},\"src\":{\"ip\":\"203.0.113.40\",\"port\":61001},\"tenant\":\"client-01\",\"ts\":\"2026-11-28T19:02:03.250Z\",\"x_future\":{\"nested\":{\"a\":false,\"b\":[]},\"€\":1,\"ﬀ\":3,\"😀\":2}}"
+    },
+    {
+      "name": "duplicate-member-name",
+      "reason": "two tenant members: not I-JSON, so it cannot be canonicalised",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"tenant\":\"other\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    },
+    {
+      "name": "s-not-reduced",
+      "reason": "S replaced by S + L (L is the group order) in the auth.attempt-lab signature: the group equation still holds, but S must be less than L (non-malleability)",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVS8vjEqzABaQqXMS5Mqg0XPcX5H3FOB2NjZbTN9Iy_Gg\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    },
+    {
+      "name": "small-order-r",
+      "reason": "R is the identity (a small-order point, canonical encoding) and S = h*a mod L, so [S]B - [h]A == R holds; verifiers must reject a small-order R",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM-F9IhNN28fpjtO6hwPaN4XbfkAq-y3XGHHL_wmXYCQ\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    },
+    {
+      "name": "non-canonical-r",
+      "reason": "R is a non-canonical encoding of the identity (y = p + 1) and S = h*a mod L with h over those bytes, so [S]B - [h]A equals the decoded R; verifiers must compare encodings and reject it",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"7v_______________________________________3_g0lIW3J4mt2hRg0YdekXewIzdLu6lH0v85dpnLr9WBQ\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    }
+  ],
+  "invalid_public_keys": [
+    {
+      "name": "small-order-public-key",
+      "public_key_b64url": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "public_key_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+      "reason": "the public key is the identity (small order); the record's signature satisfies [S]B - [h]A == R under it for any message, so it must be refused at enrolment and at verification",
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-small-order\",\"value\":\"9okrM14Ocr7siXjCF5BSbywADCixONK2T6zXlBs3eDA95_oT3Ltdc6qnZETcwv_VKqieXRxHvRaTUyyKVdxfBg\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}"
+    },
+    {
+      "name": "non-canonical-public-key",
+      "public_key_b64url": "8P_______________________________________38",
+      "public_key_hex": "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "reason": "a valid point of large order encoded with y >= p (y + p); it re-encodes to different bytes, so it must be refused at enrolment (no signature: its discrete log is unknown)"
+    },
+    {
+      "name": "non-canonical-small-order-public-key",
+      "public_key_b64url": "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA",
+      "public_key_hex": "0100000000000000000000000000000000000000000000000000000000000080",
+      "reason": "the identity with the sign bit set (x = 0): non-canonical and small order"
+    }
+  ],
+  "schema": "chimera.event/1",
+  "signature_encoding": "base64url without padding (RFC 4648 section 5), 86 characters",
+  "signing_input": "RFC 8785 (JCS) canonical JSON of the event object with its top-level sig member removed, as UTF-8",
+  "test_key": {
+    "key_id": "test-only-k1",
+    "public_key_b64url": "WgVoQh9pPadR3VAntF7sREAQmTGPbZPGgwV8_tlGOA0",
+    "public_key_hex": "5a0568421f693da751dd5027b45eec44401099318f6d93c683057cfed946380d",
+    "seed_derivation": "SHA-256 of the ASCII string \"chimera.event/1 TEST-ONLY signing key 1 - never use outside tests\"",
+    "seed_hex": "6f0fdfcddfd374aaa2fbb4c866b98fe3160e09743ac371dc277cb4adf2a35001",
+    "test_only": true,
+    "warning": "TEST ONLY. This key is public; never enrol or accept it outside tests."
+  },
+  "vectors": [
+    {
+      "canonical": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}",
+      "canonical_sha256": "6d298d8aa9ad2489ecc6fed130b0e9dbb2900e290bb0c066a617c92cbd8a866e",
+      "description": "The published auth.attempt example (schemas/examples/auth.attempt.json), lab environment.",
+      "name": "auth.attempt-lab",
+      "signature": "NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg",
+      "signed_event": {
+        "data": {
+          "attempt": 1,
+          "method": "telnet_login",
+          "password": {
+            "hmac_sha256": "c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a",
+            "key_id": "scs-lab-2026-11",
+            "length": 6,
+            "mode": "hmac_sha256"
+          },
+          "success": false,
+          "username": {
+            "text": "root"
+          }
+        },
+        "dst": {
+          "ip": "198.51.100.2",
+          "port": 2323
+        },
+        "event_id": "01a22379-f97e-70d0-aba1-66dd2431755d",
+        "kind": "auth.attempt",
+        "schema": "chimera.event/1",
+        "sensor": {
+          "decoy": "telnet",
+          "deployment_id": "scs-lab",
+          "display_name": "lab-sensor-01",
+          "environment": "lab",
+          "profile": "generic-router",
+          "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+          "software": "chimera-sensor 0.1.0"
+        },
+        "seq": 1,
+        "session_id": "01a22379-f95c-710a-8918-45bbf10579c0",
+        "sig": {
+          "alg": "ed25519",
+          "key_id": "test-only-k1",
+          "value": "NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg"
+        },
+        "src": {
+          "ip": "203.0.113.7",
+          "port": 51234
+        },
+        "tenant": "scs",
+        "ts": "2026-11-28T18:45:26.014Z"
+      },
+      "signed_event_line": "{\"data\":{\"attempt\":1,\"method\":\"telnet_login\",\"password\":{\"hmac_sha256\":\"c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a\",\"key_id\":\"scs-lab-2026-11\",\"length\":6,\"mode\":\"hmac_sha256\"},\"success\":false,\"username\":{\"text\":\"root\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":2323},\"event_id\":\"01a22379-f97e-70d0-aba1-66dd2431755d\",\"kind\":\"auth.attempt\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"telnet\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"lab\",\"profile\":\"generic-router\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a22379-f95c-710a-8918-45bbf10579c0\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"NdCxz1_cFLOMi1xD7XGvdn4EJRQ9S8-ZyUKwX8w84jVlHgNokc3uEDT6OYttsC4CPcX5H3FOB2NjZbTN9Iy_Cg\"},\"src\":{\"ip\":\"203.0.113.7\",\"port\":51234},\"tenant\":\"scs\",\"ts\":\"2026-11-28T18:45:26.014Z\"}",
+      "unsigned_event": {
+        "data": {
+          "attempt": 1,
+          "method": "telnet_login",
+          "password": {
+            "hmac_sha256": "c0889fd7c7c286a97552680057dfb9be6d7c48bcd14f083b5cce4a1200c20f7a",
+            "key_id": "scs-lab-2026-11",
+            "length": 6,
+            "mode": "hmac_sha256"
+          },
+          "success": false,
+          "username": {
+            "text": "root"
+          }
+        },
+        "dst": {
+          "ip": "198.51.100.2",
+          "port": 2323
+        },
+        "event_id": "01a22379-f97e-70d0-aba1-66dd2431755d",
+        "kind": "auth.attempt",
+        "schema": "chimera.event/1",
+        "sensor": {
+          "decoy": "telnet",
+          "deployment_id": "scs-lab",
+          "display_name": "lab-sensor-01",
+          "environment": "lab",
+          "profile": "generic-router",
+          "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+          "software": "chimera-sensor 0.1.0"
+        },
+        "seq": 1,
+        "session_id": "01a22379-f95c-710a-8918-45bbf10579c0",
+        "src": {
+          "ip": "203.0.113.7",
+          "port": 51234
+        },
+        "tenant": "scs",
+        "ts": "2026-11-28T18:45:26.014Z"
+      }
+    },
+    {
+      "canonical": "{\"data\":{\"body\":{\"b64\":\"\",\"captured_bytes\":0,\"declared_length\":29,\"redacted\":true,\"sha256\":\"\"},\"headers\":[{\"name\":{\"text\":\"Host\"},\"value\":{\"text\":\"198.51.100.2:8080\"}},{\"name\":{\"text\":\"User-Agent\"},\"value\":{\"text\":\"Mozilla/5.0\"}},{\"name\":{\"text\":\"Content-Type\"},\"value\":{\"text\":\"application/x-www-form-urlencoded\"}},{\"name\":{\"text\":\"Content-Length\"},\"value\":{\"text\":\"29\"}}],\"method\":{\"text\":\"POST\"},\"request\":1,\"status\":401,\"target\":{\"text\":\"/cgi-bin/luci?q=\\\"\\\\\\u001f</script>é€😀\"},\"version\":{\"text\":\"HTTP/1.1\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":8080},\"event_id\":\"01a2237a-0c12-7c02-8d03-1d1e1f202122\",\"kind\":\"http.request\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"http\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"production\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"src\":{\"ip\":\"203.0.113.40\",\"port\":61001},\"tenant\":\"client-01\",\"ts\":\"2026-11-28T19:02:03.250Z\",\"x_future\":{\"nested\":{\"a\":null,\"b\":[]},\"€\":1,\"😀\":2,\"ﬀ\":3}}",
+      "canonical_sha256": "f38b222cfbd942ef02a3623fc0e74e2559853e8a82d2c97dd297ec0e303922cc",
+      "description": "A production http.request with quotes, a backslash, U+001F, U+007F and non-ASCII text in a captured field, and an unknown top-level field whose member names sort differently in UTF-16 and UTF-8.",
+      "name": "http.request-production-escapes-unknown-field",
+      "signature": "J7CKotA0Wg6CaKwbinKC9Rw8v2mn_pQZWsvbb3ZQleX-W20Cc4C_6e1oTVFoiQYA-xYkWgLBGdSX7IBfEwNmAg",
+      "signed_event": {
+        "data": {
+          "body": {
+            "b64": "",
+            "captured_bytes": 0,
+            "declared_length": 29,
+            "redacted": true,
+            "sha256": ""
+          },
+          "headers": [
+            {
+              "name": {
+                "text": "Host"
+              },
+              "value": {
+                "text": "198.51.100.2:8080"
+              }
+            },
+            {
+              "name": {
+                "text": "User-Agent"
+              },
+              "value": {
+                "text": "Mozilla/5.0"
+              }
+            },
+            {
+              "name": {
+                "text": "Content-Type"
+              },
+              "value": {
+                "text": "application/x-www-form-urlencoded"
+              }
+            },
+            {
+              "name": {
+                "text": "Content-Length"
+              },
+              "value": {
+                "text": "29"
+              }
+            }
+          ],
+          "method": {
+            "text": "POST"
+          },
+          "request": 1,
+          "status": 401,
+          "target": {
+            "text": "/cgi-bin/luci?q=\"\\\u001f</script>é€😀"
+          },
+          "version": {
+            "text": "HTTP/1.1"
+          }
+        },
+        "dst": {
+          "ip": "198.51.100.2",
+          "port": 8080
+        },
+        "event_id": "01a2237a-0c12-7c02-8d03-1d1e1f202122",
+        "kind": "http.request",
+        "schema": "chimera.event/1",
+        "sensor": {
+          "decoy": "http",
+          "deployment_id": "scs-lab",
+          "display_name": "lab-sensor-01",
+          "environment": "production",
+          "profile": "admin-panel",
+          "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+          "software": "chimera-sensor 0.1.0"
+        },
+        "seq": 1,
+        "session_id": "01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b",
+        "sig": {
+          "alg": "ed25519",
+          "key_id": "test-only-k1",
+          "value": "J7CKotA0Wg6CaKwbinKC9Rw8v2mn_pQZWsvbb3ZQleX-W20Cc4C_6e1oTVFoiQYA-xYkWgLBGdSX7IBfEwNmAg"
+        },
+        "src": {
+          "ip": "203.0.113.40",
+          "port": 61001
+        },
+        "tenant": "client-01",
+        "ts": "2026-11-28T19:02:03.250Z",
+        "x_future": {
+          "nested": {
+            "a": null,
+            "b": []
+          },
+          "€": 1,
+          "ﬀ": 3,
+          "😀": 2
+        }
+      },
+      "signed_event_line": "{\"data\":{\"body\":{\"b64\":\"\",\"captured_bytes\":0,\"declared_length\":29,\"redacted\":true,\"sha256\":\"\"},\"headers\":[{\"name\":{\"text\":\"Host\"},\"value\":{\"text\":\"198.51.100.2:8080\"}},{\"name\":{\"text\":\"User-Agent\"},\"value\":{\"text\":\"Mozilla/5.0\"}},{\"name\":{\"text\":\"Content-Type\"},\"value\":{\"text\":\"application/x-www-form-urlencoded\"}},{\"name\":{\"text\":\"Content-Length\"},\"value\":{\"text\":\"29\"}}],\"method\":{\"text\":\"POST\"},\"request\":1,\"status\":401,\"target\":{\"text\":\"/cgi-bin/luci?q=\\\"\\\\\\u001f</script>é€😀\"},\"version\":{\"text\":\"HTTP/1.1\"}},\"dst\":{\"ip\":\"198.51.100.2\",\"port\":8080},\"event_id\":\"01a2237a-0c12-7c02-8d03-1d1e1f202122\",\"kind\":\"http.request\",\"schema\":\"chimera.event/1\",\"sensor\":{\"decoy\":\"http\",\"deployment_id\":\"scs-lab\",\"display_name\":\"lab-sensor-01\",\"environment\":\"production\",\"profile\":\"admin-panel\",\"sensor_id\":\"3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93\",\"software\":\"chimera-sensor 0.1.0\"},\"seq\":1,\"session_id\":\"01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b\",\"sig\":{\"alg\":\"ed25519\",\"key_id\":\"test-only-k1\",\"value\":\"J7CKotA0Wg6CaKwbinKC9Rw8v2mn_pQZWsvbb3ZQleX-W20Cc4C_6e1oTVFoiQYA-xYkWgLBGdSX7IBfEwNmAg\"},\"src\":{\"ip\":\"203.0.113.40\",\"port\":61001},\"tenant\":\"client-01\",\"ts\":\"2026-11-28T19:02:03.250Z\",\"x_future\":{\"nested\":{\"a\":null,\"b\":[]},\"€\":1,\"ﬀ\":3,\"😀\":2}}",
+      "unsigned_event": {
+        "data": {
+          "body": {
+            "b64": "",
+            "captured_bytes": 0,
+            "declared_length": 29,
+            "redacted": true,
+            "sha256": ""
+          },
+          "headers": [
+            {
+              "name": {
+                "text": "Host"
+              },
+              "value": {
+                "text": "198.51.100.2:8080"
+              }
+            },
+            {
+              "name": {
+                "text": "User-Agent"
+              },
+              "value": {
+                "text": "Mozilla/5.0"
+              }
+            },
+            {
+              "name": {
+                "text": "Content-Type"
+              },
+              "value": {
+                "text": "application/x-www-form-urlencoded"
+              }
+            },
+            {
+              "name": {
+                "text": "Content-Length"
+              },
+              "value": {
+                "text": "29"
+              }
+            }
+          ],
+          "method": {
+            "text": "POST"
+          },
+          "request": 1,
+          "status": 401,
+          "target": {
+            "text": "/cgi-bin/luci?q=\"\\\u001f</script>é€😀"
+          },
+          "version": {
+            "text": "HTTP/1.1"
+          }
+        },
+        "dst": {
+          "ip": "198.51.100.2",
+          "port": 8080
+        },
+        "event_id": "01a2237a-0c12-7c02-8d03-1d1e1f202122",
+        "kind": "http.request",
+        "schema": "chimera.event/1",
+        "sensor": {
+          "decoy": "http",
+          "deployment_id": "scs-lab",
+          "display_name": "lab-sensor-01",
+          "environment": "production",
+          "profile": "admin-panel",
+          "sensor_id": "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93",
+          "software": "chimera-sensor 0.1.0"
+        },
+        "seq": 1,
+        "session_id": "01a2237a-0c10-7b3e-9a4f-6c1d2e3f4a5b",
+        "src": {
+          "ip": "203.0.113.40",
+          "port": 61001
+        },
+        "tenant": "client-01",
+        "ts": "2026-11-28T19:02:03.250Z",
+        "x_future": {
+          "nested": {
+            "a": null,
+            "b": []
+          },
+          "€": 1,
+          "ﬀ": 3,
+          "😀": 2
+        }
+      }
+    }
+  ]
+}

@@ -45,7 +45,7 @@ int main() {
     // These keys are not read by the v5.1.1-prep server/client. They must not
     // default to true in the shipped files.
     const char* server_false[] = {
-        "sigma_enabled", "sigma_auto_reload",
+        "sigma_enabled", "sigma_auto_reload", "chimera_ingest_enabled",
         "reports_enabled", "usb_enabled", "ws_enabled",
         "updates_enabled", "soar_enabled",
         "syslog_listener_enabled", "syslog_forwarder_enabled"
@@ -54,6 +54,10 @@ int main() {
         CHECK(server.count(k) == 1);
         CHECK(is_false(server[k]));
     }
+    // Shipped file is enforce. warn and off remain explicit opt-outs in the
+    // comments; they must not be the assigned value.
+    CHECK(server.count("mtls_device_bind") == 1);
+    CHECK(server["mtls_device_bind"] == "enforce");
     const char* client_false[] = {
         "selfprotect_enabled", "selfprotect_watchdog",
         "selfprotect_accept_updates", "usb_monitor_enabled"

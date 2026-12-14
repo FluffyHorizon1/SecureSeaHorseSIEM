@@ -1,0 +1,9 @@
+SSH-LOGBATCH/1
+device_id=notanumber
+timestamp_ms=999999999999999999999999999
+record_count=1
+
+source=linux-auth
+ts=nope
+1
+x

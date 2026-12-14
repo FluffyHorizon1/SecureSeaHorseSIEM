@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 23: Threat Hunting Query Language
 // =============================================================================
@@ -168,7 +170,7 @@ public:
             tk = lex.next();
             if (tk.type != HuntTok::IDENT) { error = "expected command"; return false; }
             std::string cmd = tk.value;
-            std::transform(cmd.begin(), cmd.end(), cmd.begin(), ::tolower);
+            std::transform(cmd.begin(), cmd.end(), cmd.begin(), seahorse_ascii_tolower);
 
             if (cmd == "where") {
                 if (!parse_where(lex, out, tk, error)) return false;

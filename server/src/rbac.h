@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 20: Multi-Tenancy, RBAC, JWT Auth
 // =============================================================================
@@ -57,7 +59,7 @@ inline std::string role_to_str(Role r) {
 
 inline Role role_from_str(const std::string& s) {
     std::string l = s;
-    std::transform(l.begin(), l.end(), l.begin(), ::tolower);
+    std::transform(l.begin(), l.end(), l.begin(), seahorse_ascii_tolower);
     if (l == "admin") return Role::ADMIN;
     if (l == "analyst") return Role::ANALYST;
     if (l == "operator") return Role::OPERATOR;

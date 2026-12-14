@@ -8,6 +8,10 @@ Unread keys that default to true over-claim a feature. This script fails
 when that happens, with one documented exception: hunt_enabled (POST
 /api/hunt is live; the key itself is not read and cannot turn hunt off).
 
+allow_protocol_v1 must be present in the shipped server.conf, set false,
+and read by conf.get*. A true shipped value would accept CRC-only v1 on
+every fresh install; an unread key would ignore the operator.
+
 Usage (from the repo root or any cwd):
     python3 tests/check_conf_keys.py
     python3 tests/check_conf_keys.py --root /path/to/SecureSeaHorseSIEM
@@ -43,6 +47,17 @@ def conf_assignments(path: Path):
 
 def is_true(val: str) -> bool:
     return val.lower() in {"true", "yes", "on", "1"}
+
+
+def is_false(val: str) -> bool:
+    return val.lower() in {"false", "no", "off", "0"}
+
+
+# Must be shipped false AND read. Unread would ignore an operator who turns
+# the hatch on; true would enable the downgrade on every fresh install.
+REQUIRED_READ_FALSE = {
+    "server/config/server.conf": {"allow_protocol_v1"},
+}
 
 
 def code_get_keys(root: Path) -> set[str]:
@@ -93,12 +108,70 @@ def main() -> int:
         )
         print(f"    [{flag}] {rel}:{line}  {key} = {val}")
 
-    if overclaim:
-        print("\nFAIL: unread keys default to true (would over-claim a feature):")
-        for rel, line, key, val in overclaim:
-            print(f"  {rel}:{line}  {key} = {val}")
+    policy_fail = []
+    for rel_s, keys in REQUIRED_READ_FALSE.items():
+        path = root / rel_s
+        assigned = {k: (v, line) for k, v, line in conf_assignments(path)}
+        for key in sorted(keys):
+            if key not in got:
+                policy_fail.append(f"{rel_s}: {key} is not read by conf.get*")
+            if key not in assigned:
+                policy_fail.append(f"{rel_s}: {key} is missing from the shipped file")
+                continue
+            val, line = assigned[key]
+            if not is_false(val):
+                policy_fail.append(f"{rel_s}:{line}  {key} = {val} (must be false)")
+            else:
+                state = "read" if key in got else "NOT read"
+                print(f"  policy: {rel_s}:{line}  {key} = {val} ({state}, must stay false)")
+
+    if overclaim or policy_fail:
+        if overclaim:
+            print("\nFAIL: unread keys default to true (would over-claim a feature):")
+            for rel, line, key, val in overclaim:
+                print(f"  {rel}:{line}  {key} = {val}")
+        if policy_fail:
+            print("\nFAIL: required fail-closed key is missing, unread, or not false:")
+            for row in policy_fail:
+                print(f"  {row}")
         return 1
+
+    # Shipped server.conf is enforce. The code default when the key is absent
+    # is the same value. warn and off are explicit opt-outs and must not be
+    # the value a fresh install copies in.
+    server_conf = root / "server" / "config" / "server.conf"
+    bind = {k: v for k, v, _ in conf_assignments(server_conf)}.get("mtls_device_bind")
+    if bind != "enforce":
+        print(f"\nFAIL: server/config/server.conf mtls_device_bind must be enforce "
+              f"(shipped default), got {bind!r}")
+        return 1
+
+    # The Linux installer and the Windows package copy this file. They do not
+    # write their own mtls_device_bind assignment. The Linux unit allows
+    # writes only under logs/ and data/.
+    linux_installer = (root / "installer" / "install_linux.sh").read_text(errors="replace")
+    windows_installer = (root / "installer" / "installer_windows.nsi").read_text(errors="replace")
+    assign_rx = re.compile(r"(?m)^[ \t]*mtls_device_bind[ \t]*=")
+    if "server/config/server.conf" not in linux_installer:
+        print("\nFAIL: install_linux.sh must copy server/config/server.conf")
+        return 1
+    if assign_rx.search(linux_installer):
+        print("\nFAIL: install_linux.sh must not assign mtls_device_bind")
+        return 1
+    if "ReadWritePaths=$PREFIX/server/logs $PREFIX/server/data" not in linux_installer:
+        print("\nFAIL: install_linux.sh unit must allow writes only under logs/ and data/")
+        return 1
+    if "server\\config\\server.conf" not in windows_installer:
+        print("\nFAIL: installer_windows.nsi must package server\\config\\server.conf")
+        return 1
+    if assign_rx.search(windows_installer):
+        print("\nFAIL: installer_windows.nsi must not assign mtls_device_bind")
+        return 1
+
     print("\nOK: no unread shipped key defaults to true (except documented hunt_enabled).")
+    print("OK: shipped mtls_device_bind = enforce")
+    print("OK: installers copy that server.conf and do not override the key")
+    print("OK: allow_protocol_v1 is read and shipped false.")
     return 0
 
 

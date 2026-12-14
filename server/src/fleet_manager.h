@@ -29,13 +29,16 @@
 #include <algorithm>
 #include <iomanip>
 
+#include "json_util.h"
+
 // =============================================================================
 // DEVICE INFO -- Inventory record for a single agent
 // =============================================================================
 struct DeviceInfo {
     int32_t     device_id       = 0;
     std::string hostname;
-    std::string machine_ip;
+    std::string machine_ip;       // Address the agent reported in telemetry
+    std::string peer_ip;          // getpeername of the mTLS socket; may differ
     std::string os_name;          // "Windows 10", "Ubuntu 24.04"
     std::string agent_version;    // "1.7.0"
     int64_t     first_seen_ms   = 0;
@@ -79,9 +82,13 @@ public:
     // =========================================================================
     // UPDATE: Called on every telemetry report
     // =========================================================================
+    // `ip` is the agent-reported address (or the peer address for report
+    // types that do not carry one). `peer_ip`, when non-empty, is the
+    // socket address and is stored beside it; an empty peer_ip does not
+    // clear a peer address learned from an earlier report.
     void update_telemetry(int32_t device_id, const std::string& hostname,
                            const std::string& ip, const std::string& os_name,
-                           int64_t timestamp_ms)
+                           int64_t timestamp_ms, const std::string& peer_ip = "")
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto now_ms = current_ms();
@@ -96,6 +103,7 @@ public:
 
         dev.hostname = hostname;
         dev.machine_ip = ip;
+        if (!peer_ip.empty()) dev.peer_ip = peer_ip;
         if (!os_name.empty()) dev.os_name = os_name;
         dev.last_seen_ms = now_ms;
         dev.last_telemetry_ms = timestamp_ms;
@@ -333,16 +341,7 @@ private:
     }
 
     static std::string json_escape(const std::string& s) {
-        std::string out;
-        for (char c : s) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\n': out += "\\n";  break;
-                default:   out += c;
-            }
-        }
-        return out;
+        return seahorse::json_escape(s);
     }
 
     std::string device_to_json(const DeviceInfo& d, int64_t now_ms) const {
@@ -352,9 +351,10 @@ private:
         j << "{\"device_id\":" << dev.device_id
           << ",\"hostname\":\"" << json_escape(dev.hostname) << "\""
           << ",\"machine_ip\":\"" << json_escape(dev.machine_ip) << "\""
+          << ",\"peer_ip\":\"" << json_escape(dev.peer_ip) << "\""
           << ",\"os_name\":\"" << json_escape(dev.os_name) << "\""
           << ",\"agent_version\":\"" << json_escape(dev.agent_version) << "\""
-          << ",\"status\":\"" << dev.status << "\""
+          << ",\"status\":\"" << json_escape(dev.status) << "\""
           << ",\"health_score\":" << std::fixed << std::setprecision(2) << dev.health_score
           << ",\"quarantined\":" << (dev.quarantined ? "true" : "false")
           << ",\"group\":\"" << json_escape(dev.group) << "\""

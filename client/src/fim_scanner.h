@@ -5,6 +5,8 @@
 #define NOMINMAX
 #endif
 
+#include "ascii_tolower.h"
+
 // =============================================================================
 // SecureSeaHorse SIEM -- Phase 6: Client-Side FIM Scanner
 // =============================================================================
@@ -206,7 +208,7 @@ private:
 
             // Check exclusions
             std::string ext = filepath.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            std::transform(ext.begin(), ext.end(), ext.begin(), seahorse_ascii_tolower);
             for (const auto& excl : config_.exclude_extensions) {
                 if (ext == excl) return;
             }

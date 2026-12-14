@@ -111,6 +111,13 @@ struct FimReport {
             out.timestamp_ms = std::stoll(header[2]);
             size_t count     = std::stoull(header[3]);
             out.entries.clear();
+            // count is only a reserve hint. The shortest stored entry is
+            // "||0|0\n" (empty path and hash, one digit each for size and
+            // mtime). Reserving more slots than the body can hold is how a
+            // hostile count becomes a multi-gigabyte allocation.
+            constexpr size_t kFimEntryMinBytes = 6;
+            const size_t cap = data.size() / kFimEntryMinBytes;
+            if (count > cap) count = cap;
             out.entries.reserve(count);
         } catch (...) {
             return false;

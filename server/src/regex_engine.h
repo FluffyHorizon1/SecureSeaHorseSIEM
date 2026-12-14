@@ -264,6 +264,11 @@ private:
         // than with threat intel feeds, but defense in depth is cheap.
         const size_t MAX_RULES       = 10000;
         const size_t MAX_LINE_LEN    = 8192;
+        // Name, severity, and category are not length-capped here. Truncating
+        // fields before the pattern check used to hide oversized patterns
+        // (the field was resized, then the pattern tested with `>`). The
+        // pattern cap below is the ReDoS control; those three fields are
+        // stored, not compiled.
         const size_t MAX_PATTERN_LEN = 4096;  // std::regex compilation cost grows with pattern size
 
         while (std::getline(file, line)) {

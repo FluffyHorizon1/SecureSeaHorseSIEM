@@ -36,7 +36,8 @@ cmake .. && make -j$(nproc)          # Linux
 
 Requires OpenSSL 3.0+ and PostgreSQL client libs (libpq). Configs, sigma
 rules, threat-intel feeds, and the USB whitelist are staged into the build
-directory automatically.
+directory automatically. CMake stops if the libraries it finds are older
+than the floors in the next section.
 
 ## Server source: in-tree or fetch
 
@@ -58,11 +59,13 @@ always builds that in-tree copy.
 
 ### Bumping the pin
 
-`SEAHORSE_SERVER_REF` is currently the head of SecureSeaHorseServer pull
-request #2 (`eb25d3540833b2b025781db33cd8f78a2840ba6c`), which is not merged
-yet. After #2 merges, set `SEAHORSE_SERVER_REF` to that merge commit. For a
-later server change, merge it in SecureSeaHorseServer first, then bump this
-SHA to the new commit. The default stays `intree`.
+`SEAHORSE_SERVER_REF` is `ca255c4be8e9fb719b54230f8f5b0827f965d1e8`, the
+`master` tip of SecureSeaHorseServer on 10 Dec 2026. The previous pin
+`eb25d3540833b2b025781db33cd8f78a2840ba6c` was the head of pull request #2
+before the 2 Dec 2026 history rewrite. That object is not in the repository
+(`unable to read tree`), and #2 closed without merging. For a later server
+change, land it on SecureSeaHorseServer `master`, then bump this SHA. The
+default stays `intree`.
 
 The `Linux (server fetch)` CI job configures with `-DSIEM_SERVER_SOURCE=fetch`.
 It rewrites only the SecureSeaHorseServer GitHub URL with the
@@ -79,6 +82,29 @@ cmake .. && make -j$(nproc)
 ```
 
 Requires OpenSSL only — the agent has no database dependency.
+
+## Supported library versions
+
+Configure fails when the OpenSSL or libpq CMake finds is older than the
+floor below. CI prints the version it found and applies the same comparison:
+the `dependency-versions` job on every push and pull request, and a weekly
+scheduled run of that check against the Linux runner image. The Windows
+build applies the floor while it configures the vcpkg libraries.
+
+| Library | Minimum | Used by | Why this floor |
+| --- | --- | --- | --- |
+| OpenSSL | 3.0.0 | server, client, tests, fuzz | TLS and digest code uses the OpenSSL 3 API (`SSL_get1_peer_certificate`, EVP). OpenSSL 1.1.1 is not a supported build. |
+| libpq | 14.0.0 (PostgreSQL 14 client) | server | Same PostgreSQL client floor the server docs already require. The endpoint agent does not link libpq. |
+
+A version that compares older than the floor stops configure, and stops the
+`dependency-versions` job, with the library name, the version that was
+found, and the floor. Newer releases are accepted. The job log records the
+exact versions for that run. For libpq, that version is `PG_VERSION_NUM` in
+the `pg_config.h` next to the libpq pkg-config module — the header CMake
+compiles against. A `pg_config` from another PostgreSQL client earlier on
+`PATH` is printed and is not the version compared to the floor. The numeric
+floors live in `cmake/siem_dependency_versions.cmake`; CI reads those lines
+so the workflow and the build cannot drift apart.
 
 ## Certificates
 

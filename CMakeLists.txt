@@ -14,9 +14,10 @@ cmake_minimum_required(VERSION 3.15)
 #     cmake -S client -B client/build && cmake --build client/build
 #
 # This root file only exists so a fresh clone builds in one command and so CI
-# has a single configure step. Compile logic stays in the server and client
-# projects. SIEM_SERVER_SOURCE selects the in-tree server/ directory or a
-# pinned FetchContent checkout of SecureSeaHorseServer.
+# has a single configure step. Warning policy (SIEM_WERROR) and the optional
+# fuzz target live here; the server and client still compile their own sources.
+# SIEM_SERVER_SOURCE selects the in-tree server/ directory or a pinned
+# FetchContent checkout of SecureSeaHorseServer.
 # =============================================================================
 project(SecureSeaHorseSIEM LANGUAGES CXX)
 
@@ -27,11 +28,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(BUILD_SERVER "Build the SeaHorse analysis server" ON)
 option(BUILD_CLIENT "Build the SeaHorse endpoint agent" ON)
 option(BUILD_TESTS  "Build the test suite (Phase 29)" ON)
-# Linux CI configures this superbuild with -DENABLE_WERROR=ON. The default
-# stays OFF so a local build is not blocked. The option adds -Werror only for
-# non-MSVC compilers. It does not turn on MSVC /WX: the Windows job still
-# builds with /W3, and /WX has not been verified warning-clean.
-option(ENABLE_WERROR "Treat warnings as errors on non-MSVC compilers" OFF)
+# libFuzzer ingest target. Clang only; see fuzz/CMakeLists.txt.
+option(SIEM_FUZZ "Build the libFuzzer ingest target (Clang, ASan+UBSan)" OFF)
 
 # intree -- server/ in this repository. Default, so an anonymous public clone
 #            still configures and builds with no credentials.
@@ -46,18 +44,24 @@ if(NOT SIEM_SERVER_SOURCE STREQUAL "intree" AND NOT SIEM_SERVER_SOURCE STREQUAL 
 endif()
 
 # Full commit SHA. GIT_TAG when SIEM_SERVER_SOURCE=fetch.
-# Pinned to the head of SecureSeaHorseServer pull request #2.
-# Bump SEAHORSE_SERVER_REF to the merge commit once #2 merges.
-set(SEAHORSE_SERVER_REF "eb25d3540833b2b025781db33cd8f78a2840ba6c")
+# master of SecureSeaHorseServer (2026-12-10). The previous pin
+# eb25d3540833b2b025781db33cd8f78a2840ba6c was the pre-rewrite head of
+# pull request #2; that object is gone (git: unable to read tree) and #2
+# closed without merging. Bump this after the next server commit on master.
+set(SEAHORSE_SERVER_REF "ca255c4be8e9fb719b54230f8f5b0827f965d1e8")
 
-if(ENABLE_WERROR AND NOT MSVC)
-    add_compile_options(-Werror)
-endif()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_warnings.cmake")
+siem_apply_warning_flags()
+
+# OpenSSL >= 3.0.0 and libpq >= 14. Floors and the failure text live in
+# cmake/siem_dependency_versions.cmake. Server and client call the checks
+# after they find the libraries; standalone configures include the same file.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/siem_dependency_versions.cmake")
 
 # The fetched server registers its own ctest targets from inside
 # FetchContent_MakeAvailable. enable_testing() has to run first so those
 # tests are part of this build's ctest run.
-if(BUILD_TESTS AND SIEM_SERVER_SOURCE STREQUAL "fetch")
+if(BUILD_TESTS)
     enable_testing()
 endif()
 
@@ -65,9 +69,8 @@ if(BUILD_SERVER)
     if(SIEM_SERVER_SOURCE STREQUAL "intree")
         add_subdirectory(server)
     else()
-        # Full clone (no GIT_SHALLOW). The pin is a commit on an unmerged
-        # pull-request branch; a depth-1 clone of the default branch would
-        # not contain it.
+        # Full clone (no GIT_SHALLOW). A shallow clone would miss a pin that
+        # is not the tip of the default branch.
         include(FetchContent)
         FetchContent_Declare(seahorseserver
             GIT_REPOSITORY https://github.com/FluffyHorizon1/SecureSeaHorseServer.git
@@ -84,11 +87,14 @@ endif()
 # fetch mode uses the pinned repository's tests. This tree's tests/ compile
 # the in-tree server headers and reuse those target names.
 if(BUILD_TESTS AND SIEM_SERVER_SOURCE STREQUAL "intree")
-    enable_testing()
     add_subdirectory(tests)
 endif()
 
-message(STATUS "SecureSeaHorse superbuild: server=${BUILD_SERVER} client=${BUILD_CLIENT} tests=${BUILD_TESTS} werror=${ENABLE_WERROR} server_source=${SIEM_SERVER_SOURCE}")
+if(SIEM_FUZZ)
+    add_subdirectory(fuzz)
+endif()
+
+message(STATUS "SecureSeaHorse superbuild: server=${BUILD_SERVER} client=${BUILD_CLIENT} tests=${BUILD_TESTS} werror=${SIEM_WERROR} fuzz=${SIEM_FUZZ} server_source=${SIEM_SERVER_SOURCE}")
 if(BUILD_SERVER AND SIEM_SERVER_SOURCE STREQUAL "fetch")
     message(STATUS "SecureSeaHorse server pin: ${SEAHORSE_SERVER_REF}")
 endif()

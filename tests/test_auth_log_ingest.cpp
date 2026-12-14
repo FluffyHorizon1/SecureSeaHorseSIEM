@@ -45,6 +45,55 @@ int main() {
     LogBatch bad = deserialize_log_batch("NOT-A-BATCH\n");
     CHECK(bad.device_id == 0 && bad.records.empty());
 
+    // Malformed numerics must return an empty batch, not throw. std::stoll
+    // on this path used to escape process_log_batch.
+    {
+        const char* bad_id =
+            "SSH-LOGBATCH/1\ndevice_id=notanumber\ntimestamp_ms=1\nrecord_count=0\n\n";
+        CHECK_NOTHROW(deserialize_log_batch(bad_id));
+        CHECK(deserialize_log_batch(bad_id).device_id == 0);
+        CHECK(deserialize_log_batch(bad_id).records.empty());
+    }
+    {
+        const char* huge_ts =
+            "SSH-LOGBATCH/1\ndevice_id=5\n"
+            "timestamp_ms=999999999999999999999999999\nrecord_count=0\n\n";
+        CHECK_NOTHROW(deserialize_log_batch(huge_ts));
+        CHECK(deserialize_log_batch(huge_ts).device_id == 0);
+    }
+    {
+        const char* bad_rec_ts =
+            "SSH-LOGBATCH/1\ndevice_id=5\ntimestamp_ms=1\nrecord_count=1\n\n"
+            "source=linux-auth\nts=nope\n1\nx\n";
+        CHECK_NOTHROW(deserialize_log_batch(bad_rec_ts));
+        CHECK(deserialize_log_batch(bad_rec_ts).device_id == 0);
+        CHECK(deserialize_log_batch(bad_rec_ts).records.empty());
+    }
+    // 2^32+1 must not narrow to 1 and slip past the 4096 record cap.
+    {
+        const char* wide =
+            "SSH-LOGBATCH/1\ndevice_id=1\ntimestamp_ms=1\nrecord_count=4294967297\n\n";
+        CHECK(deserialize_log_batch(wide).device_id == 0);
+        CHECK(deserialize_log_batch(wide).records.empty());
+    }
+    {
+        const char* big_id =
+            "SSH-LOGBATCH/1\ndevice_id=2147483648\ntimestamp_ms=1\nrecord_count=0\n\n";
+        CHECK(deserialize_log_batch(big_id).device_id == 0);
+    }
+    {
+        auto edge = deserialize_log_batch(
+            "SSH-LOGBATCH/1\ndevice_id=2147483647\ntimestamp_ms=-1\nrecord_count=0\n\n");
+        CHECK(edge.device_id == 2147483647);
+        CHECK(edge.timestamp_ms == -1);
+        CHECK(edge.records.empty());
+    }
+    {
+        const char* junk =
+            "SSH-LOGBATCH/1\ndevice_id=1\ntimestamp_ms=1\nrecord_count=1abc\n\n";
+        CHECK(deserialize_log_batch(junk).device_id == 0);
+    }
+
     // XPath constant is the published Windows query (EventID, not Level<=3).
     std::string xpath = kWindowsAuthXPath;
     CHECK(xpath.find("EventID=4624") != std::string::npos);
