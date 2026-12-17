@@ -877,10 +877,14 @@ inline ValidateResult validate_event(const JVal& root) {
             return r;
         }
         const JVal* reason = j_get(*data, "reason");
+        // rate_limited is the additive chimera.event/1 value for a session ended
+        // by a per-source or per-prefix SSH key-exchange start rate limit
+        // (FluffyHorizon1/chimera#273). max_attempts stays the per-session
+        // authentication attempt cap. Any other string still fails closed.
         if (!reason || reason->type != JType::String ||
             !one_of(reason->str, {"client_closed", "idle_timeout", "session_timeout", "max_attempts",
                                   "byte_limit", "sensor_shutdown", "io_error", "protocol_error",
-                                  "max_requests"})) {
+                                  "max_requests", "rate_limited"})) {
             r.error = "reason";
             return r;
         }
