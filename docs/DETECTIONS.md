@@ -248,13 +248,14 @@ has turned them on and checked them.
 - Sample rules under `rules/sigma/`; the existing `server/config/sigma/*.yml`
   load as keyword lists.
 
-### 3.2 Syslog parse / CEF / LEEF helpers (no listeners)
+### 3.2 Syslog
 
-`SyslogIngestor::parse` and `SyslogForwarder::to_cef` / `to_leef` in
-`server/src/syslog_ingestor.h` are implemented and unit-tested. `add_listener`
-only stores config; `start()` only flips a flag and `send()` is a no-op.
-`server.cpp` does not include the header and `syslog_listener_enabled` is
-unread (shipped `false`). No syslog is ingested.
+`SyslogIngestor::parse` and `SyslogForwarder::to_cef` / `to_leef` are
+implemented and unit-tested. The TLS listener on TCP 6514 is wired and
+shipped off (`syslog_listener_enabled = false`). It requires mTLS, binds
+loopback unless `syslog_allow_remote` is true, and feeds parsed messages
+through the same regex path as an agent `raw_log`. UDP 514 is not opened.
+The CEF/LEEF forwarder `send()` is still a no-op.
 
 The 26 Nov security and CI changes (REST fail-closed, login throttle,
 gitleaks, threat model) do not add detectors.
@@ -266,7 +267,8 @@ gitleaks, threat model) do not add detectors.
 | Item | Evidence | Status |
 |---|---|---|
 | Sigma on by default | `sigma_enabled = false` in `server/config/server.conf`; subset engine only, see §3.1 | Off until an operator enables it; preview-only input |
-| Live syslog ingest (UDP 514 / TCP 6514) | `syslog_ingestor.h` has parse/serialize only (§3.2); `server.cpp` does not include it; `syslog_listener_enabled` is unread | Not implemented |
+| Syslog UDP 514 and the CEF/LEEF forwarder | UDP is not opened; `SyslogForwarder::send` is a no-op (§3.2) | Not implemented |
+| Syslog TLS TCP 6514 | Wired, shipped off. mTLS, loopback unless `syslog_allow_remote` (§3.2) | Off until `syslog_listener_enabled = true` |
 | JSON log parser | No ingest class; JSON appears in REST (`json_escape`) and Hunt, not as a partner log format | Not a detection source |
 | USB / peripheral monitor | Phase 19 **PLANNED -- NOT WIRED**; `usb_monitor.h` is not included from `server.cpp`; `usb_enabled = false` | Not live |
 | Reporting / compliance packs | Same file, Phase 18 **PLANNED -- NOT WIRED**; `reports_enabled = false` | Not live |

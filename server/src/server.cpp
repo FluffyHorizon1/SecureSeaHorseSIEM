@@ -89,6 +89,7 @@ using SOCKET = int;
 #include "ml_anomaly.h"           // Phase 24/34: isolation forest + beaconing
 #include "sigma_ingest.h"         // v5.2 groundwork: Sigma YAML subset on ingest
 #include "chimera_ingest.h"       // v5.2: Chimera deception events (off by default)
+#include "syslog_ingestor.h"      // TLS syslog listener (TCP 6514, off by default)
 
 // =============================================================================
 // GLOBAL CONTROL
@@ -121,6 +122,8 @@ static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
 static std::unique_ptr<seahorse::sigma::SigmaPipeline> sigma_pipeline;
 static bool g_chimera_enabled = false;
 static std::unique_ptr<seahorse::chimera::Pipeline> chimera_pipeline;
+static std::unique_ptr<seahorse::syslog::SyslogIngestor> g_syslog;
+static SSL_CTX* g_syslog_ctx = nullptr;
 static std::chrono::steady_clock::time_point server_start_time;
 
 // Phase 3 config
@@ -2116,6 +2119,17 @@ int main(int argc, char* argv[]) {
                     j.kv_int("corr_active", static_cast<int64_t>(correlator->active_incidents()));
                     j.kv_int("corr_rules", static_cast<int64_t>(correlator->rule_count()));
                 }
+                {
+                    seahorse::syslog::SyslogCounters sc;
+                    if (g_syslog) sc = g_syslog->counters();
+                    j.kv_int("syslog_accepted", static_cast<int64_t>(sc.accepted));
+                    j.kv_int("syslog_rejected_handshake", static_cast<int64_t>(sc.rejected_handshake));
+                    j.kv_int("syslog_frame_too_large", static_cast<int64_t>(sc.frame_too_large));
+                    j.kv_int("syslog_frames_malformed", static_cast<int64_t>(sc.frames_malformed));
+                    j.kv_int("syslog_rate_limited", static_cast<int64_t>(sc.rate_limited));
+                    j.kv_int("syslog_parse_failures", static_cast<int64_t>(sc.parse_failures));
+                    j.kv_int("syslog_refused_connections", static_cast<int64_t>(sc.refused_connections));
+                }
                 j.end_object();
                 return HttpResponse::json(j.str());
             });
@@ -2463,6 +2477,87 @@ int main(int argc, char* argv[]) {
             }
         });
 
+        // TLS syslog (TCP 6514). Off unless syslog_listener_enabled. The
+        // keys are read either way so a later "true" is not ignored.
+        {
+            const bool syslog_on = conf.get_bool("syslog_listener_enabled", false);
+            const int syslog_port = conf.get_int("syslog_tcp_tls_port", 6514);
+            const std::string syslog_bind = conf.get("syslog_bind", "127.0.0.1");
+            const bool syslog_remote = conf.get_bool("syslog_allow_remote", false);
+            const std::string syslog_cert = conf.get("syslog_tls_cert", "");
+            const std::string syslog_key = conf.get("syslog_tls_key", "");
+            const int syslog_max_conn = conf.get_int("syslog_max_connections", 16);
+            const int syslog_eps = conf.get_int("syslog_max_events_per_sec", 500);
+            const int syslog_dev = conf.get_int("syslog_device_id", 9000);
+            if (syslog_on) {
+                if (syslog_cert.empty() || syslog_key.empty()) {
+                    logger->log(AsyncLogger::ERROR_LOG,
+                        "syslog: enabled but syslog_tls_cert or syslog_tls_key is empty; listener not started");
+                } else {
+                    g_syslog_ctx = seahorse::syslog::create_syslog_tls_context(
+                        syslog_cert, syslog_key, conf.get("ca_path", "ca.crt"));
+                    if (!g_syslog_ctx) {
+                        logger->log(AsyncLogger::ERROR_LOG,
+                            "syslog: failed to load the listener certificate; listener not started");
+                    } else {
+                        g_syslog = std::make_unique<seahorse::syslog::SyslogIngestor>(
+                            [](const seahorse::syslog::SyslogEvent& ev) {
+                                if (!regex_engine) return;
+                                const std::string& raw = ev.raw.empty() ? ev.message : ev.raw;
+                                auto sec_events = regex_engine->analyze(raw);
+                                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch()).count();
+                                const char* ip = ev.peer_ip.c_str();
+                                for (const auto& sec : sec_events) {
+                                    if (pg_store) {
+                                        pg_store->insert_security_event(
+                                            ev.device_id, now_ms, ip,
+                                            sec.rule_name, sec.severity,
+                                            sec.category, sec.matched_text);
+                                    }
+                                    if (correlator) {
+                                        CorrEvent ce;
+                                        ce.device_id = ev.device_id;
+                                        ce.timestamp_ms = now_ms;
+                                        ce.source = "syslog";
+                                        ce.category = sec.category;
+                                        ce.severity = sec.severity;
+                                        ce.machine_ip = ev.peer_ip;
+                                        ce.detail = ev.hostname;
+                                        ce.indicator = ev.appname;
+                                        correlator->ingest(ce);
+                                    }
+                                }
+                            });
+                        g_syslog->set_logger([](const std::string& line) {
+                            if (logger) logger->log(AsyncLogger::WARN, line);
+                        });
+                        seahorse::syslog::SyslogIngestor::ListenerConfig lcfg;
+                        lcfg.transport = seahorse::syslog::Transport::TcpTls;
+                        lcfg.port = syslog_port;
+                        lcfg.bind = syslog_bind;
+                        lcfg.allow_remote = syslog_remote;
+                        lcfg.max_connections = syslog_max_conn;
+                        lcfg.max_events_per_sec = syslog_eps;
+                        lcfg.device_id = syslog_dev;
+                        lcfg.tls_ctx = g_syslog_ctx;
+                        g_syslog->add_listener(lcfg);
+                        if (!seahorse::syslog::start_syslog_listener(*g_syslog, syslog_on)) {
+                            logger->log(AsyncLogger::ERROR_LOG, "syslog: listener did not start");
+                            g_syslog->stop();
+                            g_syslog.reset();
+                            SSL_CTX_free(g_syslog_ctx);
+                            g_syslog_ctx = nullptr;
+                        } else {
+                            logger->log(AsyncLogger::INFO,
+                                "syslog: TLS listener on " + syslog_bind + ":"
+                                + std::to_string(g_syslog->bound_port()));
+                        }
+                    }
+                }
+            }
+        }
+
         while (g_running) {
             SOCKET c = accept(s, 0, 0);
             if (c != INVALID_SOCKET) {
@@ -2476,6 +2571,7 @@ int main(int argc, char* argv[]) {
 
         logger->log(AsyncLogger::INFO, "Shutdown signal received.");
         g_running = false;
+        if (g_syslog) g_syslog->stop();
         if (diagnostics.joinable()) diagnostics.join();
     }
 
