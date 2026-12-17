@@ -53,7 +53,7 @@ using SOCKET = int;
 // Version is injected by CMake from the top-level VERSION file; fall back for
 // ad-hoc single-file builds.
 #ifndef SEAHORSE_VERSION
-#define SEAHORSE_VERSION "5.1.1"
+#define SEAHORSE_VERSION "5.1.2"
 #endif
 
 // --- Phase 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10 Headers ---
@@ -389,11 +389,17 @@ SSL_CTX* create_server_context(const AppConfig& conf) {
     }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
 
-    // Phase 3: CRL
+    // CRL checking is off when crl_path is empty. A configured path must load.
     std::string crl_path = conf.get("crl_path", "");
     if (!crl_path.empty()) {
-        if (load_crl(ctx, crl_path)) logger->log(AsyncLogger::INFO, "CRL loaded: " + crl_path);
-        else logger->log(AsyncLogger::WARN, "CRL load failed: " + crl_path);
+        if (!load_crl(ctx, crl_path)) {
+            std::cerr << "[CRL] Refusing to start: crl_path is set but the CRL could not be loaded: "
+                      << crl_path << "\n";
+            logger->log(AsyncLogger::ERROR_LOG,
+                "CRL load failed: " + crl_path + ". crl_path is set; refusing to start.");
+            exit(EXIT_FAILURE);
+        }
+        logger->log(AsyncLogger::INFO, "CRL loaded: " + crl_path);
     }
 
     // Phase 3: OCSP
@@ -433,11 +439,15 @@ void process_report(RawTelemetry& current, AgentSession& session) {
     std::shared_ptr<DeviceState> state;
     {
         std::lock_guard<std::mutex> lock(registry_mutex);
-        if (device_registry.find(current.device_id) == device_registry.end()) {
-            device_registry[current.device_id] = std::make_shared<DeviceState>();
-            logger->log(AsyncLogger::INFO, "New Device Registered: " + std::to_string(current.device_id));
+        // RawTelemetry is packed, so device_id is not aligned. std::map binds
+        // a const reference to the key and UBSan rejects that address.
+        int32_t device_id = 0;
+        std::memcpy(&device_id, &current.device_id, sizeof(device_id));
+        if (device_registry.find(device_id) == device_registry.end()) {
+            device_registry[device_id] = std::make_shared<DeviceState>();
+            logger->log(AsyncLogger::INFO, "New Device Registered: " + std::to_string(device_id));
         }
-        state = device_registry[current.device_id];
+        state = device_registry[device_id];
     }
 
     {

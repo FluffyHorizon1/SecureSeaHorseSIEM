@@ -378,7 +378,24 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
+          # The runner image lists packages.microsoft.com. A 403 from that
+          # list fails `apt-get update` even though this job only needs the
+          # Ubuntu archive. Retry, then drop that list and update again.
+          set -euo pipefail
+          update_ok=0
+          for attempt in 1 2 3; do
+            if sudo apt-get update; then
+              update_ok=1
+              break
+            fi
+            echo "apt-get update failed (attempt ${attempt})"
+            sleep $((attempt * 5))
+          done
+          if [ "${update_ok}" -ne 1 ]; then
+            echo "Disabling packages.microsoft.com and updating from the Ubuntu archive"
+            sudo find /etc/apt -type f \( -name '*microsoft*' -o -name '*microsoft-prod*' \) -print -delete
+            sudo apt-get update
+          fi
           sudo apt-get install -y build-essential cmake libssl-dev libpq-dev postgresql-client
 
       - name: Configure (server + client)
