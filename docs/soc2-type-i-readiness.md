@@ -1,11 +1,11 @@
 # SOC 2 Type I readiness map
 
 This is a map from control areas to evidence that already exists in this
-repository, and to gaps that do not. It is the control pack described in
-`docs/roadmap-v6.md`. It is not a SOC 2 report, not an attestation, and not
-a request to hire an auditor. Type I would describe the design of controls
-at a point in time. Nothing here says those controls have operated over a
-period.
+repository, and to gaps that do not. SecureSeaHorse SIEM is still in
+development. It is the control pack described in `docs/roadmap-v6.md`. It
+is not a SOC 2 report, not an attestation, and not a request to hire an
+auditor. Type I would describe the design of controls at a point in time.
+Nothing here says those controls have operated over a period.
 
 Written against `main` at v5.1.1 plus the unreleased commits on that branch.
 `docs/PILOT_READINESS.md` is a 26 November 2026 snapshot. Where it disagrees
@@ -35,11 +35,13 @@ These describe the shipped defaults on `main`. Optional features stay off until 
 
 | Control design | Evidence | Gap |
 |---|---|---|
-| Agents must present a client certificate | `create_server_context` sets `SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`. TLS 1.2 is the minimum. | The agent does not, by default, enforce the server hostname. `docs/THREAT_MODEL.md` records that. |
+| Agents must present a client certificate | `create_server_context` sets `SSL_VERIFY_PEER \| SSL_VERIFY_FAIL_IF_NO_PEER_CERT`. TLS 1.2 is the minimum. A missing CA file stops the server. | A failed CRL load is a warning and the process continues. The agent's check of the server certificate is the next row. |
+| The agent checks the server certificate against `server_ip` | `create_client_context` in `client/src/client.cpp` sets `SSL_VERIFY_PEER` with no config switch. Every connection calls `SSL_set1_host` with `server_ip` before `SSL_connect`. `server_ip` has to pass `inet_pton` as an IPv4 address, or the client leaves the connection loop. | The name checked is that IPv4 address. There is no separate DNS name. `cert_pin_sha256` is empty unless an operator sets it. `ocsp_must_staple` defaults to false (`ocsp_stapling` itself defaults to on, and a missing staple is allowed). A failed CA load on the agent is a warning; the handshake then fails when the peer certificate cannot be verified. |
 | The device id comes from that certificate | `mtls_device_bind` defaults to `enforce`, including when the key is absent. DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`, or CN `device-<id>`. A mismatch is dropped. | The certificate does not carry a tenant id. REST, Hunt, and the database are not filtered by tenant. |
 | The REST API does not start without a credential | Empty token and the old shipped default token are refused. Loopback with `rest_allow_noauth` is an explicit opt-in. Login failures are throttled. | RBAC is off unless `rbac_enabled` is set. OIDC keys are not read. |
 | Chimera ingest and syslog collection are off | `chimera_ingest_enabled = false`. With it false, message `0x0D` is not parsed. There is no syslog listener in the tree this file describes. | An operator can turn chimera on. A TLS syslog listener is a separate unmerged change and is specified to ship off. |
-| Secrets in config are not logged as the feature | `docs/THREAT_MODEL.md` and the gitleaks rules for `rest_api_token`, `rbac_jwt_secret`, and `db_pass` | Application logs are files on the host. This repo does not ship a log pipeline for those files. |
+| Secret values are kept out of git | `secret-scan.yml` runs gitleaks. `.gitleaks.toml` flags a non-empty `rest_api_token`, `rbac_jwt_secret`, `rbac_secret`, `db_pass`, or `soar_api_key` in a `*.conf` file, and the old `changeme-*` defaults. | This scan covers the git tree and history. It does not read a running process log. The baseline file is described in the change-control table. |
+| No runtime log redaction of config secrets | The server and the client have no redaction filter. Startup lines record the config path, the PostgreSQL host, port, and database name, and whether REST auth is a token or RBAC. Those lines leave out `db_pass`, `rest_api_token`, and `rbac_jwt_secret`. `rbac/audit.log` stores a fixed detail (`bad password` or `token issued`) and leaves out the password. | Leaving a value out of today's messages is not a control. `--create-admin` writes a generated password once to standard output. `db_layer.h` puts `db_pass` in the libpq connection string and logs `PQerrorMessage` as libpq returns it. Application logs are files on the host. This repository does not ship a log pipeline. |
 
 ## Gaps with no control in this repository
 
