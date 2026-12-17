@@ -13,6 +13,11 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ### Added
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
+- **Chimera `session.end` reason `rate_limited`.** Ingest accepts this additive
+  `chimera.event/1` value when a decoy ends a session on a per-source or
+  per-prefix SSH key-exchange start rate limit. `max_attempts` remains the
+  per-session authentication attempt cap. Any other unknown `data.reason`
+  string is still rejected (FluffyHorizon1/chimera#273).
 
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
