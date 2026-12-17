@@ -588,6 +588,7 @@ write_crl() {
     log "Agent:  crl_path = $PREFIX/client/certs/crl.pem."
     log "Do not point crl_path at $CERT_DIR/crl.pem. That directory is mode 700 and the service user cannot read it."
     log "The CRL nextUpdate is 30 days out. Replace the published file before then. The server and the agent re-read it on the next handshake, so a restart is not required."
+    log "Replace a published crl.pem atomically: write a temporary file in the same directory, then mv it into place. A handshake can see a half-written overwrite."
 }
 
 ensure_initial_crl() {

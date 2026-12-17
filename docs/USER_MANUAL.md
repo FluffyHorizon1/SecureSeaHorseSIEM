@@ -260,7 +260,14 @@ The agent checks the server certificate against `server_ip` (an IP address). Tha
 
 `certs` writes `crl.pem` with no revoked certificates when that file is missing. CRL checking stays off while `crl_path` is empty. Set `crl_path` to the published copy: `/opt/seahorse/server/certs/crl.pem` on the server (that directory is owned by the `seahorse` user) and `/opt/seahorse/client/certs/crl.pem` on each agent. Do not point it at `/opt/seahorse/certs/crl.pem`. That directory is mode 700 and the service user cannot read it, so the process exits at startup. If `crl_path` is set and the file is missing or is not a PEM CRL, the process exits.
 
-The CRL's `nextUpdate` is 30 days after `certs crl`. Replace the published file before then, or every handshake fails once the CRL has expired. The server and the agent re-read the file on each new handshake, so copying a new `crl.pem` over the published path does not need a restart. A connection that is already up keeps the CRL it saw at its handshake until it reconnects. `certs revoke` updates `crl.pem` and the published copies when those directories already exist.
+The CRL's `nextUpdate` is 30 days after `certs crl`. Replace the published file before then, or every handshake fails once the CRL has expired. The server and the agent re-read the file on each new handshake, so a new `crl.pem` takes effect without a restart. Replace that file atomically. Write the new PEM to a temporary file in the same directory, then `mv` it onto `crl.pem`:
+
+```bash
+install -m 644 new-crl.pem /opt/seahorse/server/certs/crl.pem.tmp
+mv -f /opt/seahorse/server/certs/crl.pem.tmp /opt/seahorse/server/certs/crl.pem
+```
+
+Use the same pattern for `/opt/seahorse/client/certs/crl.pem` on each agent. A handshake reads the whole file. An in-place overwrite (`cp` onto the live path, or a write that truncates it) can be observed half-written, and that handshake then fails. A connection that is already up keeps the CRL it saw at its handshake until it reconnects. `certs revoke` updates `crl.pem` and the published copies when those directories already exist.
 
 **Place certificates:**
 
@@ -305,7 +312,7 @@ contain a `#`.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
-| `crl_path` | *(empty)* | PEM CRL under `server/certs/`, readable by the service user. Empty skips checking. If set, startup fails when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days). |
+| `crl_path` | *(empty)* | PEM CRL under `server/certs/`, readable by the service user. Empty skips checking. If set, startup fails when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days) by writing a temporary file in the same directory and renaming it onto `crl.pem`. |
 | `mtls_device_bind` | `enforce` (shipped value). The same value is used when the key is absent or unrecognised. Only `enforce`, `warn`, and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` are explicit opt-outs for a fleet that is still reissuing certificates: both log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. Set the key back to `enforce` after reissue. |
 
 #### Phase 3: Wire authentication
@@ -422,7 +429,7 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 | `client_crt` | `certs/client.crt` | Client TLS certificate |
 | `client_key` | `certs/client.key` | Client TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for server verification |
-| `crl_path` | *(empty)* | PEM CRL under `client/certs/`. Empty skips checking. If set, the agent exits when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days). |
+| `crl_path` | *(empty)* | PEM CRL under `client/certs/`. Empty skips checking. If set, the agent exits when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days) by writing a temporary file in the same directory and renaming it onto `crl.pem`. |
 
 #### Telemetry
 

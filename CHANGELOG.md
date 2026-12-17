@@ -11,6 +11,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
+### Fixed
+- **Each TLS handshake frees the CRL stack it built.** `X509_STORE_CTX_set0_crls()` does not take ownership of the `STACK_OF(X509_CRL)` or its `X509_CRL` elements. The verify callback clears that pointer and frees the stack after `X509_verify_cert`.
+
 ### Added
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
 

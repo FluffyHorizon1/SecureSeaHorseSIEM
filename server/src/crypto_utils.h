@@ -218,8 +218,9 @@ inline PacketHeaderV2 build_v2_header(MsgType type, uint32_t payload_len,
 // CRL LOADING -- PEM CRL, re-read on each handshake when the file changes
 // =============================================================================
 // The CRL is not stored on the X509_STORE. A verify callback supplies the
-// current file so a replacement (certs crl, then copy) takes effect on the
-// next handshake without a restart. A missing or unparsable file fails the
+// current file so a replacement takes effect on the next handshake without
+// a restart. Replace the file atomically (write a temporary PEM in the same
+// directory, then mv it into place). A missing or unparsable file fails the
 // handshake. default_crl_days is 30: replace the file before nextUpdate.
 // =============================================================================
 struct CrlWatch {
@@ -303,9 +304,22 @@ inline int crl_verify_cb(X509_STORE_CTX* store_ctx, void* arg) {
         X509_CRL_free(crl);
         return 0;
     }
-    sk_X509_CRL_push(sk, crl);
+    // sk_X509_CRL_push returns the new length, or 0 / -1 on failure.
+    if (sk_X509_CRL_push(sk, crl) <= 0) {
+        X509_CRL_free(crl);
+        sk_X509_CRL_free(sk);
+        return 0;
+    }
+    // set0_crls() stores ctx->crls. It does not take ownership of the stack
+    // or its X509_CRL elements (OpenSSL 3.0.13: the function assigns the
+    // pointer, and X509_STORE_CTX_cleanup does not free ctx->crls).
+    // X509_verify_cert up-refs the CRL it checks and releases that reference
+    // before it returns, so this stack is still the caller's afterwards.
     X509_STORE_CTX_set0_crls(store_ctx, sk);
-    return X509_verify_cert(store_ctx);
+    const int verified = X509_verify_cert(store_ctx);
+    X509_STORE_CTX_set0_crls(store_ctx, nullptr);
+    sk_X509_CRL_pop_free(sk, X509_CRL_free);
+    return verified;
 }
 
 inline bool load_crl(SSL_CTX* ctx, const std::string& crl_path) {
