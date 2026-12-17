@@ -517,6 +517,56 @@ int main() {
     slow.stop();
     pool3.join();
 
+    // No set_runner: the server path owns conn_threads_. Repeated
+    // connect/close must not leave one unreaped thread per cycle.
+    {
+        SSL_CTX* ctx_reap = create_syslog_tls_context(
+            srv_crt.string(), srv_key_path.string(), ca_crt.string());
+        CHECK(ctx_reap != nullptr);
+        SyslogIngestor reaper([](const SyslogEvent&) {});
+        SyslogIngestor::ListenerConfig reap_cfg = cfg;
+        reap_cfg.tls_ctx = ctx_reap;
+        reap_cfg.max_connections = 64;
+        reap_cfg.handshake_timeout_s = 5;
+        CHECK(reaper.add_listener(reap_cfg));
+        CHECK(reaper.start());
+        const int reap_port = reaper.bound_port();
+        CHECK(reap_port > 0);
+
+        int held = -1;
+        CHECK(tcp_connect(held, reap_port));
+        bool spawned = false;
+        for (int i = 0; i < 50 && !spawned; ++i) {
+            if (reaper.connection_thread_count() >= 1) spawned = true;
+            else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(spawned);
+        ::close(held);
+
+        constexpr int kCycles = 24;
+        for (int i = 0; i < kCycles; ++i) {
+            int fd = -1;
+            CHECK(tcp_connect(fd, reap_port));
+            ::close(fd);
+        }
+        bool reaped = false;
+        for (int i = 0; i < 100; ++i) {
+            const auto rejected = reaper.counters().rejected_handshake;
+            const auto live = reaper.connection_thread_count();
+            if (rejected >= static_cast<uint64_t>(kCycles + 1) && live <= 1) {
+                reaped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        CHECK(reaped);
+        CHECK(reaper.connection_thread_count() <= 1);
+        CHECK(reaper.connection_thread_count() < static_cast<size_t>(kCycles));
+        reaper.stop();
+        CHECK(reaper.connection_thread_count() == 0);
+        SSL_CTX_free(ctx_reap);
+    }
+
     // Non-loopback without allow_remote does not listen.
     SyslogIngestor closed([&](const SyslogEvent&) {});
     SyslogIngestor::ListenerConfig remote;

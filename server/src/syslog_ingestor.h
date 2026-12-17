@@ -60,6 +60,7 @@ inline void syslog_close_socket(SyslogSocket fd) {
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -149,6 +150,10 @@ public:
     void set_logger(LogFn logger) { logger_ = std::move(logger); }
     SyslogCounters counters() const;
     int bound_port() const;
+    // Entries still in conn_threads_: running connections plus any finished
+    // thread the accept loop has not joined yet. Finished threads are reaped
+    // while the listener is up, so this stays bounded across reconnects.
+    size_t connection_thread_count() const;
 
     // Parser — exposed for unit tests and for replay from the DB.
     static SyslogEvent parse(const std::string& raw);
@@ -166,6 +171,16 @@ private:
     void log_line(const std::string& line);
     bool admit(int max_connections);
     void release_slot();
+    // Join connection threads whose work has finished and drop them from
+    // conn_threads_. Safe to call from the accept loop; stop() joins the rest.
+    void reap_finished_connections();
+
+    // One owned connection thread. finished is set after serve_connection
+    // returns, and only then may another thread join it.
+    struct ConnThread {
+        std::thread thread;
+        std::atomic<bool> finished{false};
+    };
 
     SyslogSink                  sink_;
     Runner                      runner_;
@@ -176,8 +191,8 @@ private:
     mutable std::mutex          listeners_mu_;
     std::mutex                  admit_mu_;
     int                         active_ = 0;
-    std::mutex                  conn_mu_;
-    std::vector<std::thread>    conn_threads_;
+    mutable std::mutex          conn_mu_;
+    std::vector<std::unique_ptr<ConnThread>> conn_threads_;
     mutable std::mutex          counter_mu_;
     SyslogCounters              counters_{};
 };
@@ -530,6 +545,30 @@ inline int SyslogIngestor::bound_port() const {
     return 0;
 }
 
+inline size_t SyslogIngestor::connection_thread_count() const {
+    std::lock_guard<std::mutex> lock(conn_mu_);
+    return conn_threads_.size();
+}
+
+inline void SyslogIngestor::reap_finished_connections() {
+    std::vector<std::unique_ptr<ConnThread>> finished;
+    {
+        std::lock_guard<std::mutex> lock(conn_mu_);
+        std::vector<std::unique_ptr<ConnThread>> still;
+        still.reserve(conn_threads_.size());
+        for (auto& slot : conn_threads_) {
+            if (slot && slot->finished.load(std::memory_order_acquire))
+                finished.push_back(std::move(slot));
+            else if (slot)
+                still.push_back(std::move(slot));
+        }
+        conn_threads_.swap(still);
+    }
+    for (auto& slot : finished) {
+        if (slot && slot->thread.joinable()) slot->thread.join();
+    }
+}
+
 inline bool SyslogIngestor::add_listener(const ListenerConfig& cfg) {
     std::lock_guard<std::mutex> lock(listeners_mu_);
     if (running_) return false;
@@ -608,6 +647,9 @@ inline bool SyslogIngestor::start() {
 
 inline void SyslogIngestor::accept_loop(LiveListener* live) {
     while (running_) {
+        // Join collectors that already disconnected so reconnects do not
+        // accumulate thread stacks until stop().
+        reap_finished_connections();
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(live->fd, &rfds);
@@ -646,12 +688,19 @@ inline void SyslogIngestor::accept_loop(LiveListener* live) {
             release_slot();
         };
         // Own threads, capped by max_connections. The agent pool is not
-        // used, so a handshake cannot take an agent worker.
+        // used, so a handshake cannot take an agent worker. The slot is
+        // marked finished when the task returns; the accept loop joins it.
         if (runner_) {
             runner_(std::move(task));
         } else {
+            auto slot = std::make_unique<ConnThread>();
+            ConnThread* raw = slot.get();
+            slot->thread = std::thread([task = std::move(task), raw]() {
+                task();
+                raw->finished.store(true, std::memory_order_release);
+            });
             std::lock_guard<std::mutex> lock(conn_mu_);
-            conn_threads_.emplace_back(std::move(task));
+            conn_threads_.push_back(std::move(slot));
         }
     }
 }
@@ -830,13 +879,13 @@ inline void SyslogIngestor::stop() {
         }
         live_.clear();
     }
-    std::vector<std::thread> conns;
+    std::vector<std::unique_ptr<ConnThread>> conns;
     {
         std::lock_guard<std::mutex> lock(conn_mu_);
         conns.swap(conn_threads_);
     }
-    for (auto& t : conns) {
-        if (t.joinable()) t.join();
+    for (auto& slot : conns) {
+        if (slot && slot->thread.joinable()) slot->thread.join();
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (std::chrono::steady_clock::now() < deadline) {

@@ -747,7 +747,7 @@ UDP 514 and the CEF/LEEF forwarder are not started.
 | `syslog_max_events_per_sec` | `500` | Per connection; extra messages are counted and dropped |
 | `syslog_device_id` | `9000` | Fallback only when the certificate has no device id |
 
-`/api/stats` includes `syslog_accepted`, `syslog_rejected_handshake`, `syslog_frame_too_large`, `syslog_rate_limited`, and `syslog_parse_failures`.
+`/api/stats` includes `syslog_accepted`, `syslog_rejected_handshake`, `syslog_frame_too_large`, `syslog_frames_malformed`, `syslog_rate_limited`, `syslog_parse_failures`, and `syslog_refused_connections`.
 
 ---
 

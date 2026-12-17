@@ -15,6 +15,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set. RFC 6587 octet counting, with newline framing as a fallback. Device id comes from the collector certificate. `syslog_device_id` (9000) is used only when the certificate has no device id; an ambiguous or invalid device id is rejected. Collector connections use their own threads, not the agent pool. UDP 514 and the CEF/LEEF forwarder are still unwired.
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
 
+### Fixed
+- **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
+
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
   DNS SAN `device-<id>.agent.seahorse`, URI SAN `urn:seahorse:device:<id>`,
