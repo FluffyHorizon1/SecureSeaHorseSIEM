@@ -20,7 +20,7 @@ name: CI
 
 on:
   push:
-    branches: [ "**" ]
+    branches: [main]
   pull_request:
     branches: [ "main" ]
 
@@ -29,14 +29,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Cancel a superseded push on a branch or pull request. A push to main
-  # keeps the run that is already going.
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # linux-server-fetch builds the pinned private server. Fork pull requests
-# do not receive SEAHORSE_SERVER_READ_TOKEN and skip. A same-repository
-# push or pull request with an empty token fails, so ci-pass does not go
-# green without the fetch.
+# and Dependabot runs do not receive SEAHORSE_SERVER_READ_TOKEN and skip.
+# A same-repository push or pull request from any other actor with an empty
+# token fails, so ci-pass does not go green without the fetch.
 jobs:
   linux:
     name: Linux (build + test)
@@ -211,8 +209,9 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
   # Builds the analysis server from the private SecureSeaHorseServer pin
-  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests skip. Every other run
-  # needs SEAHORSE_SERVER_READ_TOKEN.
+  # (SIEM_SERVER_SOURCE=fetch). Fork pull requests and Dependabot runs skip.
+  # Every other run needs SEAHORSE_SERVER_READ_TOKEN. The job itself still
+  # runs on a skip so ci-pass sees success rather than a skipped result.
   linux-server-fetch:
     name: Linux (server fetch)
     runs-on: ubuntu-24.04
@@ -223,14 +222,20 @@ jobs:
         env:
           SEAHORSE_SERVER_READ_TOKEN: ${{ secrets.SEAHORSE_SERVER_READ_TOKEN }}
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          IS_DEPENDABOT: ${{ github.actor == 'dependabot[bot]' }}
         run: |
+          if [ "${IS_DEPENDABOT}" = "true" ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Fetch-mode server build skipped::Dependabot runs do not receive SEAHORSE_SERVER_READ_TOKEN."
+            exit 0
+          fi
           if [ "${IS_FORK}" = "true" ]; then
             echo "mode=skip" >> "$GITHUB_OUTPUT"
             echo "::notice title=Fetch-mode server build skipped::Fork pull requests do not receive SEAHORSE_SERVER_READ_TOKEN."
             exit 0
           fi
           if [ -z "${SEAHORSE_SERVER_READ_TOKEN}" ]; then
-            echo "SEAHORSE_SERVER_READ_TOKEN is empty. Same-repository pushes and pull requests must fetch the pinned server."
+            echo "SEAHORSE_SERVER_READ_TOKEN is empty. Same-repository pushes and pull requests that are not from Dependabot must fetch the pinned server."
             exit 1
           fi
           echo "mode=fetch" >> "$GITHUB_OUTPUT"
