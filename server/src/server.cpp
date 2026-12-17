@@ -1076,9 +1076,15 @@ static std::string chimera_log_id(const std::string& s) {
 }
 
 void process_deception_batch(const char* data, uint32_t len, AgentSession& session) {
-    if (!g_chimera_enabled || !chimera_pipeline || !data || len == 0) return;
     try {
-        const auto result = chimera_pipeline->ingest(std::string(data, len), wall_clock_ms());
+        seahorse::chimera::IngestResult result;
+        if (!seahorse::chimera::apply_deception_batch(
+                g_chimera_enabled,
+                chimera_pipeline ? chimera_pipeline.get() : nullptr,
+                correlator ? correlator.get() : nullptr,
+                data, len, wall_clock_ms(), result)) {
+            return;
+        }
         if (!logger) return;
         if (!result.envelope_ok) {
             logger->log(AsyncLogger::WARN,
@@ -1121,9 +1127,7 @@ void process_deception_batch(const char* data, uint32_t len, AgentSession& sessi
                 " hassh=" + chimera_log_id(note.hassh));
         }
         // TODO(v5.2 item 3): HIGH-A/HIGH-B, tenant on CorrEvent, response playbooks.
-        if (correlator) {
-            for (const auto& ev : result.for_correlation) correlator->ingest(ev);
-        }
+        // for_correlation is handed to the correlator inside apply_deception_batch.
     } catch (...) {
         if (logger) logger->log(AsyncLogger::WARN, "[CHIMERA] ingest failed");
     }
