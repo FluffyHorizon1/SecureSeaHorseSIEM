@@ -14,7 +14,7 @@ SecureSeaHorse SIEM comprises:
 2. **Ingest & Analysis Server (`SeaHorseServer`)**: Terminates mTLS (`OpenSSL 3.x`), dispatches telemetry across a dynamic thread pool (`pool_min`..`pool_max`) through regex/threshold alerting, traffic classifier, threat-intel IoC matcher, FIM monitor, network inspector, correlation engine, IR playbooks, and unsupervised ML anomaly detector (`ml_anomaly.h`).
 3. **Control Plane / REST API & Dashboard (`rest_server.h`, `dashboard_html.h`)**: HTTP server (`port 8080`, loopback default) exposing JSON endpoints, Hunt DSL (`POST /api/hunt`), alert dispositioning (`POST /api/alerts/disposition`), and JWT auth (`/api/auth/login`, `/api/auth/me`) via `RbacManager` (`rbac.h`).
 4. **Persistence Layer (`db_layer.h`)**: PostgreSQL (`libpq`) primary store with CSV fallback (`s_log.csv`), plus file-backed RBAC stores (`rbac/users.db`, `rbac/tenants.db`, `rbac/audit.log`).
-5. **Planned / Unwired Subsystems (v5.2+)**: Sigma YAML engine (`sigma_engine.h`), signed agent auto-update & self-protection (`agent_updater.h`, `agent_selfprotect.h`), WebSocket live stream (`websocket_stream.h`), syslog ingest/forward (`syslog_ingestor.h`), SOAR connectors (`soar_connector.h`), USB monitor (`usb_monitor.h`), compliance reports (`report_generator.h`).
+5. **Planned / Unwired Subsystems (v5.2+)**: Sigma YAML engine (`sigma_engine.h`), signed agent auto-update & self-protection (`agent_updater.h`, `agent_selfprotect.h`), WebSocket live stream (`websocket_stream.h`), syslog UDP and the CEF/LEEF forwarder (the TLS listener on TCP 6514 is wired and off by default), SOAR connectors (`soar_connector.h`), USB monitor (`usb_monitor.h`), compliance reports (`report_generator.h`).
 
 ---
 

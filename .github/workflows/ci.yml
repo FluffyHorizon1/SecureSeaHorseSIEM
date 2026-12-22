@@ -45,8 +45,26 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Configure (superbuild, server + client + tests)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIEM_WERROR=ON
@@ -78,8 +96,26 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake clang libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake clang libssl-dev libpq-dev
 
       - name: Configure
         run: >
@@ -112,8 +148,26 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Configure (ASan + UBSan)
         run: >
@@ -141,11 +195,29 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake clang libssl-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y cmake clang libssl-dev
           # compiler-rt must match this clang, not the newest rt package in apt.
           clang_major="$(clang++ --version | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p' | head -1)"
-          sudo apt-get install -y "libclang-rt-${clang_major}-dev"
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y "libclang-rt-${clang_major}-dev"
 
       - name: Configure (Clang, fuzz target only)
         run: >
@@ -246,8 +318,26 @@ jobs:
       - name: Install dependencies
         if: steps.token.outputs.mode == 'fetch'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libssl-dev libpq-dev
 
       - name: Authenticate git for SecureSeaHorseServer
         if: steps.token.outputs.mode == 'fetch'
@@ -305,8 +395,26 @@ jobs:
 
       - name: Install OpenSSL and libpq
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y libssl-dev libpq-dev
 
       - name: Print versions and compare to floors
         run: python3 scripts/check_dependency_versions.py
@@ -323,16 +431,39 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake gcovr libssl-dev libpq-dev
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake gcovr libssl-dev libpq-dev
 
+      # gcov's default counters are not atomic. The syslog listener runs
+      # the accept loop and each connection on their own threads, and a
+      # torn counter makes gcov print "branch taken -1". gcovr 7 treats
+      # that as a fatal parse error (GCC bug 68080) and drops the report.
+      # Atomic updates keep server/src/syslog_ingestor.h in the numbers.
       - name: Configure (gcc coverage)
         run: >
           cmake -S . -B build-cov
           -DCMAKE_BUILD_TYPE=Debug
           -DSIEM_WERROR=ON
           -DCMAKE_CXX_COMPILER=g++
-          -DCMAKE_CXX_FLAGS=--coverage
+          -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic"
           -DCMAKE_EXE_LINKER_FLAGS=--coverage
 
       - name: Build
@@ -399,8 +530,26 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake libssl-dev libpq-dev postgresql-client
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libssl-dev libpq-dev postgresql-client
 
       - name: Configure (server + client)
         run: >

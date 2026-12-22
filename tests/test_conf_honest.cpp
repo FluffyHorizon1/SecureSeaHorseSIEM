@@ -42,8 +42,9 @@ int main() {
     auto server = load_conf(root + "/server/config/server.conf");
     auto client = load_conf(root + "/client/config/client.conf");
 
-    // These keys are not read by the v5.1.1-prep server/client. They must not
-    // default to true in the shipped files.
+    // Shipped false. syslog_listener_enabled is read and stays off until an
+    // operator turns the TLS listener on. The other keys are not a default-on
+    // feature.
     const char* server_false[] = {
         "sigma_enabled", "sigma_auto_reload", "chimera_ingest_enabled",
         "reports_enabled", "usb_enabled", "ws_enabled",
