@@ -12,7 +12,17 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 ## [Unreleased]
 
 ### Added
+- **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set. RFC 6587 octet counting, with newline framing as a fallback. Device id comes from the collector certificate. `syslog_device_id` (9000) is used only when the certificate has no device id; an ambiguous or invalid device id is rejected. Collector connections use their own threads, not the agent pool. UDP 514 and the CEF/LEEF forwarder are still unwired.
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
+- **Chimera `session.end` reason `rate_limited`.** Ingest accepts this additive
+  `chimera.event/1` value when a decoy ends a session on a per-source or
+  per-prefix SSH key-exchange start rate limit. `max_attempts` remains the
+  per-session authentication attempt cap. Any other unknown `data.reason`
+  string is still rejected (FluffyHorizon1/chimera#273).
+
+### Fixed
+- **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
+- **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
@@ -34,6 +44,20 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   whatever the agent sent.
 - **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
   that disconnects mid-write no longer kills the server. No-op on Windows.
+
+## [5.1.2] — 2026-11-29 — Certificate issuance and CRL loading
+
+### Changed
+- Linux `certs` keeps an existing CA. It creates `ca.crt` / `ca.key` only when they are missing, and stores `serial`, `index.txt`, and `openssl.cnf` so a certificate can be revoked and a CRL written. `certs init-ca` replaces a CA only when `SEAHORSE_CERT_CONFIRM=replace-ca`.
+- Leaf certificates are issued with `basicConstraints=CA:FALSE`, key usage, and extended key usage (`serverAuth` for the server, `clientAuth` for a client). The server certificate includes subjectAltName DNS and IP entries (hostname, `localhost`, `seahorse-server`, `127.0.0.1`, plus `SEAHORSE_SERVER_SANS`). The default client leaf is `device-7001` with DNS `device-7001.agent.seahorse` and URI `urn:seahorse:device:7001`. `certs issue-client <name>` issues another client certificate.
+- Re-running `certs` does not replace an existing CA or existing leaves. `certs reissue-server` issues a new server leaf from the current CA. The installer writes an initial CRL with no revoked certificates. `crl_path` stays empty unless an operator sets it.
+- When `crl_path` is set and the CRL cannot be opened or parsed, the server exits and the agent exits instead of continuing. An empty `crl_path` still skips CRL checking. A loaded CRL is re-read when the file changes, so `certs crl` takes effect on the next handshake. The CRL expires 30 days after it is written; replace the published file before `nextUpdate`.
+- `certs` leaves the install prefix mode 755, and mode 700 only on `certs/` and `ca/`. `certs revoke` refuses a certificate this CA did not issue. The CRL hint points at `server/certs/crl.pem` and `client/certs/crl.pem`, which the service user can read.
+- **Upgrade.** Deployments whose agents connect to the server by an IP other than `127.0.0.1` must set `SEAHORSE_SERVER_SANS` to that address (and any DNS names the agents use) and run `certs reissue-server` after upgrading. The agent checks `server_ip` against the server subjectAltName. Reissue from the existing CA so agents that already trust it keep their client certificates. Update `cert_pin_sha256` when it is set and the server leaf changes.
+
+### Fixed
+- Documented the TLS exporter label length as 22 bytes (the label `SEAHORSE_SIEM_HMAC_V1` plus its trailing NUL) and pinned that length with `static_assert`. The value passed to `SSL_export_keying_material` is unchanged.
+- **Each TLS handshake frees the CRL stack it built.** `X509_STORE_CTX_set0_crls()` does not take ownership of the `STACK_OF(X509_CRL)` or its `X509_CRL` elements. The verify callback clears that pointer and frees the stack after `X509_verify_cert`.
 
 ## [5.1.1] — 2026-11-25 — Windows CI Fix & Docs Truth-Up
 

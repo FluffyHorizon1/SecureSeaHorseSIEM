@@ -37,6 +37,7 @@ set(SEAHORSE_TESTS
     test_mtls_x509
     test_wire_auth
     test_wire_auth_log
+    test_syslog_listener
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -66,10 +67,23 @@ endforeach()
 # test_deserializers pulls in fim_common.h, which includes OpenSSL for the
 # file hasher. Linking the imported target supplies the include path (vcpkg
 # on Windows does not put those headers on the default search path).
-if(TARGET test_deserializers)
+# test_parsers and test_syslog_listener include syslog_ingestor.h, which
+# includes OpenSSL for the TLS listener.
+if(TARGET test_deserializers OR TARGET test_parsers OR TARGET test_syslog_listener)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
+endif()
+if(TARGET test_deserializers)
     target_link_libraries(test_deserializers PRIVATE OpenSSL::Crypto)
+endif()
+if(TARGET test_parsers)
+    target_link_libraries(test_parsers PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+if(TARGET test_syslog_listener)
+    target_link_libraries(test_syslog_listener PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(test_syslog_listener PRIVATE ws2_32)
+    endif()
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.
@@ -116,6 +130,16 @@ endif()
 if(TARGET test_sigma)
     target_compile_definitions(test_sigma PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# Certificate issuance, CRL, and mTLS startup checks. OpenSSL CLI and bash.
+if(UNIX AND TARGET SeaHorseServer AND TARGET SeaHorseClient
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_pki.sh")
+    add_test(NAME test_pki
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_pki.sh"
+                "$<TARGET_FILE:SeaHorseServer>"
+                "$<TARGET_FILE:SeaHorseClient>")
+    set_tests_properties(test_pki PROPERTIES TIMEOUT 180)
 endif()
 
 if(TARGET test_chimera_ingest)

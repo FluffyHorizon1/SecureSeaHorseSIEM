@@ -13,6 +13,7 @@
 #include "software_inventory.h"
 #include "fim_common.h"
 #include "log_batch.h"
+#include "syslog_ingestor.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,5 +31,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)FimReport::deserialize(payload, fim);
 
     (void)deserialize_log_batch(payload);
+    (void)seahorse::syslog::take_syslog_frame(payload, 64 * 1024);
+    (void)seahorse::syslog::SyslogIngestor::parse(payload);
     return 0;
 }
