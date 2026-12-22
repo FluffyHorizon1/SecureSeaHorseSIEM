@@ -37,6 +37,8 @@ A single mapped event is `low` or `medium`. An unmapped kind is rejected and cou
 
 `ssh.handshake` rev 1 truncation flags are `true` or omitted. `client_version` is sanitised (lossy UTF-8; C0, DEL, C1, and bidi characters become U+FFFD) and is not copied into `CorrEvent.detail`. One handshake is counted per session. The same `hassh` from at least 10 distinct source prefixes (IPv4 `/32`, IPv6 `/64`) within 24 h raises one `deception.ssh.hassh` notice at `medium`, once per (`tenant`, `hassh`) per 24 h. The store holds at most 4,096 `hassh` values per tenant. The notice is not fed to correlation and is not `critical`.
 
+`session.end` `data.reason` is a closed set. Accepted values are `client_closed`, `idle_timeout`, `session_timeout`, `max_attempts`, `byte_limit`, `sensor_shutdown`, `io_error`, `protocol_error`, `max_requests`, and `rate_limited`. `rate_limited` means the decoy ended the session because a per-source or per-prefix SSH key-exchange start rate limit was hit. `max_attempts` remains the per-session authentication attempt cap. Any other string, including `session.rejected`'s `rate_limit`, is rejected. The mapped `deception.session.end` detail copies the accepted reason unchanged.
+
 `session.end` `ssh`, with no revision on the wire, accepts only:
 
 - `kexinit_bytes`: JSON integer 1..2^32−1. Absent means 0. An explicit 0 fails parse.
