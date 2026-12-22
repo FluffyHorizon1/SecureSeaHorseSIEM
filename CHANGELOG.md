@@ -22,6 +22,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ### Fixed
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
+- **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 
 ### Security
 - **Agent `device_id` is taken from the verified mTLS client certificate.**
