@@ -727,6 +727,28 @@ Correlated incidents are assigned IDs, tracked as active/resolved, and available
 | `chimera_heartbeat_missed_periods` | `2` | Silence periods, 2..24. Override per tenant with `chimera_heartbeat_missed_periods_<tenant>` |
 | `chimera_retired_sensors` | empty | Comma-separated `tenant/sensor_id` values that stop silence notices |
 
+### 7.15 Syslog over TLS (off by default)
+
+`syslog_listener_enabled` defaults to false. While it is false the server does not open TCP 6514. When it is true, the server accepts RFC 5424 on that port with mutual TLS (TLS 1.2 or newer, a client certificate from `ca_path`). The bind address defaults to `127.0.0.1`. A different address is refused unless `syslog_allow_remote` is true. Frames are RFC 6587 octet counting, with a newline-terminated frame accepted as a fallback. A frame over 64 KiB closes the connection. Each connection is limited to `syslog_max_events_per_sec` (default 500) and to `syslog_max_connections` (default 16).
+
+The device id is taken from the collector certificate (`device-<id>.agent.seahorse`, `urn:seahorse:device:<id>`, or CN `device-<id>`). `syslog_device_id` (default 9000) is used only when that certificate has no device id. A certificate with an ambiguous or invalid device id is rejected. The hostname and app-name in the syslog header are stored as message fields and are not the device identity. Collector connections run on their own threads, capped by `syslog_max_connections`, and a handshake that does not finish is closed after 10 seconds. They do not use the agent thread pool.
+
+UDP 514 and the CEF/LEEF forwarder are not started.
+
+| Key | Default | Description |
+|---|---|---|
+| `syslog_listener_enabled` | `false` | Open the TLS listener |
+| `syslog_tcp_tls_port` | `6514` | TCP port |
+| `syslog_bind` | `127.0.0.1` | Bind address |
+| `syslog_allow_remote` | `false` | Allow a non-loopback bind |
+| `syslog_tls_cert` | `certs/syslog.crt` | Listener certificate |
+| `syslog_tls_key` | `certs/syslog.key` | Listener private key |
+| `syslog_max_connections` | `16` | Simultaneous collectors |
+| `syslog_max_events_per_sec` | `500` | Per connection; extra messages are counted and dropped |
+| `syslog_device_id` | `9000` | Fallback only when the certificate has no device id |
+
+`/api/stats` includes `syslog_accepted`, `syslog_rejected_handshake`, `syslog_frame_too_large`, `syslog_frames_malformed`, `syslog_rate_limited`, `syslog_parse_failures`, and `syslog_refused_connections`.
+
 ---
 
 ## 8. REST API Reference
