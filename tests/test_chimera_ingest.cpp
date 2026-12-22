@@ -941,5 +941,40 @@ int main() {
                                   "lab", "ssh", "openssh")).ok);
     }
 
+    // session.end reason rate_limited (chimera#273) is accepted and mapped.
+    // Unknown reason strings, including session.rejected's rate_limit, stay rejected.
+    {
+        const char* limited =
+            "{\"reason\":\"rate_limited\",\"duration_ms\":1,\"bytes_in\":0,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":0,"
+            "\"sha256\":\"\"}}";
+        ValidateResult vr = must_parse(minimal("session.end", limited, "lab", "ssh", "openssh"));
+        CHECK(vr.ok);
+        CHECK(vr.view.reason == "rate_limited");
+        if (vr.ok) {
+            MappedEvent m = map_event(vr.view, dev, 0);
+            CHECK(m.mapped);
+            CHECK(m.event.category == "deception.session.end");
+            CHECK(m.event.severity == "low");
+            CHECK(m.event.detail.find("\"reason\":\"rate_limited\"") != std::string::npos);
+        }
+        ValidateResult unknown = must_parse(minimal(
+            "session.end",
+            "{\"reason\":\"not_a_reason\",\"duration_ms\":1,\"bytes_in\":0,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":0,"
+            "\"sha256\":\"\"}}",
+            "lab", "ssh", "openssh"));
+        CHECK(!unknown.ok);
+        CHECK(unknown.error == "reason");
+        ValidateResult near = must_parse(minimal(
+            "session.end",
+            "{\"reason\":\"rate_limit\",\"duration_ms\":1,\"bytes_in\":0,\"bytes_out\":0,"
+            "\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,\"total_bytes\":0,"
+            "\"sha256\":\"\"}}",
+            "lab", "ssh", "openssh"));
+        CHECK(!near.ok);
+        CHECK(near.error == "reason");
+    }
+
     TEST_MAIN_RETURN();
 }
