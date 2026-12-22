@@ -18,9 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <vector>
-#include <iostream>
 
 #include "wire_auth_log.h"
 
@@ -49,10 +52,14 @@
 constexpr size_t HMAC_KEY_LEN    = 32;  // 256-bit key
 constexpr size_t HMAC_DIGEST_LEN = 32;  // SHA-256 output = 32 bytes
 
-// TLS Exported Keying Material label (RFC 5705)
-// Both sides derive the same key from the TLS master secret
+// TLS Exported Keying Material label (RFC 5705).
+// Both sides derive the same HMAC key from the TLS master secret.
+// The length on the wire is 22 bytes: the 21-character label plus the
+// trailing NUL counted by sizeof. strlen("SEAHORSE_SIEM_HMAC_V1") is 21
+// and is not the value passed to SSL_export_keying_material.
 static const char* const EKM_LABEL = "SEAHORSE_SIEM_HMAC_V1";
-constexpr size_t EKM_LABEL_LEN = 22;  // strlen("SEAHORSE_SIEM_HMAC_V1")
+constexpr size_t EKM_LABEL_LEN = sizeof("SEAHORSE_SIEM_HMAC_V1");
+static_assert(EKM_LABEL_LEN == 22, "EKM label length includes the trailing NUL");
 
 // =============================================================================
 // PROTOCOL V2 -- Message Types
@@ -208,46 +215,136 @@ inline PacketHeaderV2 build_v2_header(MsgType type, uint32_t payload_len,
 }
 
 // =============================================================================
-// CRL LOADING -- Add Certificate Revocation List to SSL_CTX
+// CRL LOADING -- PEM CRL, re-read on each handshake when the file changes
 // =============================================================================
-// Loads a PEM-formatted CRL file and enables CRL checking on the
-// X509 verification store. Returns true on success.
+// The CRL is not stored on the X509_STORE. A verify callback supplies the
+// current file so a replacement takes effect on the next handshake without
+// a restart. Replace the file atomically (write a temporary PEM in the same
+// directory, then mv it into place). A missing or unparsable file fails the
+// handshake. default_crl_days is 30: replace the file before nextUpdate.
 // =============================================================================
-inline bool load_crl(SSL_CTX* ctx, const std::string& crl_path) {
-    if (crl_path.empty()) return false;
+struct CrlWatch {
+    std::mutex mu;
+    std::string path;
+    std::string bytes;
+    X509_CRL* crl = nullptr;
+    bool good = false;
+    ~CrlWatch() { if (crl) X509_CRL_free(crl); }
+};
 
-    FILE* fp = fopen(crl_path.c_str(), "r");
-    if (!fp) {
-        std::cerr << "[CRL] Cannot open CRL file: " << crl_path << "\n";
+inline void crl_watch_free(void* /*parent*/, void* ptr, CRYPTO_EX_DATA* /*ad*/,
+                           int /*idx*/, long /*argl*/, void* /*argp*/) {
+    delete static_cast<CrlWatch*>(ptr);
+}
+
+inline int crl_watch_index() {
+    static const int idx = SSL_CTX_get_ex_new_index(
+        0, nullptr, nullptr, nullptr, crl_watch_free);
+    return idx;
+}
+
+inline void crl_log_next_update(X509_CRL* crl) {
+    const ASN1_TIME* when = X509_CRL_get0_nextUpdate(crl);
+    if (!when) {
+        std::cerr << "[CRL] loaded; no nextUpdate in the file\n";
+        return;
+    }
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (!bio) return;
+    ASN1_TIME_print(bio, when);
+    char* data = nullptr;
+    const long n = BIO_get_mem_data(bio, &data);
+    std::string text = (data && n > 0) ? std::string(data, static_cast<size_t>(n)) : std::string("?");
+    BIO_free(bio);
+    std::cerr << "[CRL] loaded; nextUpdate " << text
+              << ". Replace the file before then. The next handshake re-reads it.\n";
+}
+
+// Caller holds w->mu. Returns false when the file cannot be used.
+inline bool crl_watch_refresh(CrlWatch* w) {
+    std::ifstream in(w->path, std::ios::binary);
+    if (!in) {
+        std::cerr << "[CRL] Cannot open CRL file: " << w->path << "\n";
+        w->good = false;
         return false;
     }
-
-    X509_CRL* crl = PEM_read_X509_CRL(fp, nullptr, nullptr, nullptr);
-    fclose(fp);
-
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (w->good && w->crl && bytes == w->bytes) return true;
+    BIO* bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+    if (!bio) {
+        w->good = false;
+        return false;
+    }
+    X509_CRL* crl = PEM_read_bio_X509_CRL(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
     if (!crl) {
-        std::cerr << "[CRL] Failed to parse CRL from: " << crl_path << "\n";
+        std::cerr << "[CRL] Failed to parse CRL from: " << w->path << "\n";
+        w->good = false;
         return false;
     }
+    if (w->crl) X509_CRL_free(w->crl);
+    w->crl = crl;
+    w->bytes = std::move(bytes);
+    w->good = true;
+    crl_log_next_update(w->crl);
+    return true;
+}
 
+inline int crl_verify_cb(X509_STORE_CTX* store_ctx, void* arg) {
+    auto* w = static_cast<CrlWatch*>(arg);
+    X509_CRL* crl = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(w->mu);
+        if (!crl_watch_refresh(w) || !w->crl) return 0;
+        if (!X509_CRL_up_ref(w->crl)) return 0;
+        crl = w->crl;
+    }
+    STACK_OF(X509_CRL)* sk = sk_X509_CRL_new_null();
+    if (!sk) {
+        X509_CRL_free(crl);
+        return 0;
+    }
+    // sk_X509_CRL_push returns the new length, or 0 / -1 on failure.
+    if (sk_X509_CRL_push(sk, crl) <= 0) {
+        X509_CRL_free(crl);
+        sk_X509_CRL_free(sk);
+        return 0;
+    }
+    // set0_crls() stores ctx->crls. It does not take ownership of the stack
+    // or its X509_CRL elements (OpenSSL 3.0.13: the function assigns the
+    // pointer, and X509_STORE_CTX_cleanup does not free ctx->crls).
+    // X509_verify_cert up-refs the CRL it checks and releases that reference
+    // before it returns, so this stack is still the caller's afterwards.
+    X509_STORE_CTX_set0_crls(store_ctx, sk);
+    const int verified = X509_verify_cert(store_ctx);
+    X509_STORE_CTX_set0_crls(store_ctx, nullptr);
+    sk_X509_CRL_pop_free(sk, X509_CRL_free);
+    return verified;
+}
+
+inline bool load_crl(SSL_CTX* ctx, const std::string& crl_path) {
+    if (!ctx || crl_path.empty()) return false;
     X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-    if (!store) {
-        X509_CRL_free(crl);
+    if (!store) return false;
+
+    auto* watch = new CrlWatch();
+    watch->path = crl_path;
+    {
+        std::lock_guard<std::mutex> lock(watch->mu);
+        if (!crl_watch_refresh(watch)) {
+            delete watch;
+            return false;
+        }
+    }
+    const int idx = crl_watch_index();
+    CrlWatch* previous = static_cast<CrlWatch*>(SSL_CTX_get_ex_data(ctx, idx));
+    if (SSL_CTX_set_ex_data(ctx, idx, watch) != 1) {
+        delete watch;
         return false;
     }
-
-    if (X509_STORE_add_crl(store, crl) != 1) {
-        std::cerr << "[CRL] Failed to add CRL to store\n";
-        X509_CRL_free(crl);
-        return false;
-    }
-
-    // Enable CRL checking flags
-    X509_STORE_set_flags(store,
-        X509_V_FLAG_CRL_CHECK |          // Check CRL for leaf cert
-        X509_V_FLAG_CRL_CHECK_ALL);      // Check CRL for entire chain
-
-    X509_CRL_free(crl);
+    delete previous;
+    X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+    SSL_CTX_set_cert_verify_callback(ctx, crl_verify_cb, watch);
     return true;
 }
 
