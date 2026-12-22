@@ -258,6 +258,13 @@ The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and ke
 
 The agent checks the server certificate against `server_ip` (an IP address). That IP has to be in the server subjectAltName. Clients that match a DNS name and do not use the common name need that DNS name in the same extension. Re-issue the server leaf from the existing CA after the names change. If `cert_pin_sha256` is set, update the pin after re-issuing the server certificate.
 
+**Upgrading to 5.1.2.** A deployment whose agents connect to the server by an IP other than `127.0.0.1` must put that address in `SEAHORSE_SERVER_SANS` and run `certs reissue-server` after upgrading. The new leaf is signed by the current CA, so agents that already trust it keep their client certificates.
+
+```bash
+sudo SEAHORSE_SERVER_SANS="IP:10.0.0.5" \
+  ./installer/install_linux.sh certs reissue-server
+```
+
 `certs` writes `crl.pem` with no revoked certificates when that file is missing. CRL checking stays off while `crl_path` is empty. Set `crl_path` to the published copy: `/opt/seahorse/server/certs/crl.pem` on the server (that directory is owned by the `seahorse` user) and `/opt/seahorse/client/certs/crl.pem` on each agent. Do not point it at `/opt/seahorse/certs/crl.pem`. That directory is mode 700 and the service user cannot read it, so the process exits at startup. If `crl_path` is set and the file is missing or is not a PEM CRL, the process exits.
 
 The CRL's `nextUpdate` is 30 days after `certs crl`. Replace the published file before then, or every handshake fails once the CRL has expired. The server and the agent re-read the file on each new handshake, so a new `crl.pem` takes effect without a restart. Replace that file atomically. Write the new PEM to a temporary file in the same directory, then `mv` it onto `crl.pem`:

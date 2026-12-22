@@ -11,9 +11,6 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
-### Fixed
-- **Each TLS handshake frees the CRL stack it built.** `X509_STORE_CTX_set0_crls()` does not take ownership of the `STACK_OF(X509_CRL)` or its `X509_CRL` elements. The verify callback clears that pointer and frees the stack after `X509_verify_cert`.
-
 ### Added
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
 - **Chimera `session.end` reason `rate_limited`.** Ingest accepts this additive
@@ -51,9 +48,11 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - Re-running `certs` does not replace an existing CA or existing leaves. `certs reissue-server` issues a new server leaf from the current CA. The installer writes an initial CRL with no revoked certificates. `crl_path` stays empty unless an operator sets it.
 - When `crl_path` is set and the CRL cannot be opened or parsed, the server exits and the agent exits instead of continuing. An empty `crl_path` still skips CRL checking. A loaded CRL is re-read when the file changes, so `certs crl` takes effect on the next handshake. The CRL expires 30 days after it is written; replace the published file before `nextUpdate`.
 - `certs` leaves the install prefix mode 755, and mode 700 only on `certs/` and `ca/`. `certs revoke` refuses a certificate this CA did not issue. The CRL hint points at `server/certs/crl.pem` and `client/certs/crl.pem`, which the service user can read.
+- **Upgrade.** Deployments whose agents connect to the server by an IP other than `127.0.0.1` must set `SEAHORSE_SERVER_SANS` to that address (and any DNS names the agents use) and run `certs reissue-server` after upgrading. The agent checks `server_ip` against the server subjectAltName. Reissue from the existing CA so agents that already trust it keep their client certificates. Update `cert_pin_sha256` when it is set and the server leaf changes.
 
 ### Fixed
 - Documented the TLS exporter label length as 22 bytes (the label `SEAHORSE_SIEM_HMAC_V1` plus its trailing NUL) and pinned that length with `static_assert`. The value passed to `SSL_export_keying_material` is unchanged.
+- **Each TLS handshake frees the CRL stack it built.** `X509_STORE_CTX_set0_crls()` does not take ownership of the `STACK_OF(X509_CRL)` or its `X509_CRL` elements. The verify callback clears that pointer and frees the stack after `X509_verify_cert`.
 
 ## [5.1.1] — 2026-11-25 — Windows CI Fix & Docs Truth-Up
 

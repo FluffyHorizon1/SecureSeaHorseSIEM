@@ -541,14 +541,34 @@ issue_leaf() {
     rm -f "$csr"
 }
 
+# Publish one file by writing a temporary file in the destination directory
+# and renaming it into place. Readers of the destination never see a partial file.
+copy_atomic() {
+    local src="$1" dest="$2" mode="$3"
+    local dir base tmp
+    dir="$(dirname "$dest")"
+    base="$(basename "$dest")"
+    tmp="$(mktemp "$dir/.${base}.XXXXXX")"
+    if ! cp -f "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if ! chmod "$mode" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest"
+}
+
 publish_copies() {
     if [ -d "$PREFIX/server/certs" ]; then
-        cp -f "$CERT_DIR/ca.crt" "$PREFIX/server/certs/"
+        copy_atomic "$CERT_DIR/ca.crt" "$PREFIX/server/certs/ca.crt" 644
         if [ -f "$CERT_DIR/server.crt" ] && [ -f "$CERT_DIR/server.key" ]; then
-            cp -f "$CERT_DIR/server.crt" "$CERT_DIR/server.key" "$PREFIX/server/certs/"
+            copy_atomic "$CERT_DIR/server.crt" "$PREFIX/server/certs/server.crt" 644
+            copy_atomic "$CERT_DIR/server.key" "$PREFIX/server/certs/server.key" 600
         fi
         if [ -f "$CERT_DIR/crl.pem" ]; then
-            cp -f "$CERT_DIR/crl.pem" "$PREFIX/server/certs/"
+            copy_atomic "$CERT_DIR/crl.pem" "$PREFIX/server/certs/crl.pem" 644
         fi
         chmod 600 "$PREFIX/server/certs/"*.key 2>/dev/null || true
         chmod 644 "$PREFIX/server/certs/"*.crt 2>/dev/null || true
@@ -558,12 +578,13 @@ publish_copies() {
         fi
     fi
     if [ -d "$PREFIX/client/certs" ]; then
-        cp -f "$CERT_DIR/ca.crt" "$PREFIX/client/certs/"
+        copy_atomic "$CERT_DIR/ca.crt" "$PREFIX/client/certs/ca.crt" 644
         if [ -f "$CERT_DIR/client.crt" ] && [ -f "$CERT_DIR/client.key" ]; then
-            cp -f "$CERT_DIR/client.crt" "$CERT_DIR/client.key" "$PREFIX/client/certs/"
+            copy_atomic "$CERT_DIR/client.crt" "$PREFIX/client/certs/client.crt" 644
+            copy_atomic "$CERT_DIR/client.key" "$PREFIX/client/certs/client.key" 600
         fi
         if [ -f "$CERT_DIR/crl.pem" ]; then
-            cp -f "$CERT_DIR/crl.pem" "$PREFIX/client/certs/"
+            copy_atomic "$CERT_DIR/crl.pem" "$PREFIX/client/certs/crl.pem" 644
         fi
         chmod 600 "$PREFIX/client/certs/"*.key 2>/dev/null || true
         chmod 644 "$PREFIX/client/certs/"*.crt 2>/dev/null || true
