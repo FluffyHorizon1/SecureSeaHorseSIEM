@@ -16,6 +16,7 @@
 //   - Warm-up period to avoid false positives on cold start
 // =============================================================================
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -108,6 +109,11 @@ struct DeviceBaseline {
     int64_t  prev_timestamp_ms  = 0;
     bool     has_prev           = false;
 
+    // False when the latest report's byte deltas were not fed to the volume
+    // and ratio baselines (first report, a counter went backwards, or a
+    // reporting gap). The classifier skips its volume and ratio checks then.
+    bool     net_comparable     = false;
+
     // Initialize all metrics with the same alpha and warmup
     void init(double alpha, int warmup) {
         net_bytes_in_rate  = EwmaMetric(alpha, warmup);
@@ -134,6 +140,10 @@ public:
         double z_high     = 3.0;   // High confidence anomaly
         double z_medium   = 2.5;   // Medium confidence
         double z_low      = 2.0;   // Low confidence (informational)
+
+        // A report more than gap_factor x the device's usual report interval
+        // after the previous one is a reporting gap (see update()).
+        double gap_factor = 2.0;
     };
 
     explicit BaselineTracker(const Config& cfg) : config_(cfg) {}
@@ -162,6 +172,7 @@ public:
             bl.prev_net_bytes_out = net_bytes_out;
             bl.prev_timestamp_ms  = timestamp_ms;
             bl.has_prev = true;
+            bl.net_comparable = false;   // no delta yet
 
             // Feed initial system metrics
             bl.cpu_usage.update(cpu_pct);
@@ -169,32 +180,45 @@ public:
             return bl;
         }
 
-        // --- Compute deltas ---
-        // Network deltas (handle counter wraps gracefully)
-        double delta_in  = 0.0;
-        double delta_out = 0.0;
-        if (net_bytes_in >= bl.prev_net_bytes_in)
-            delta_in = static_cast<double>(net_bytes_in - bl.prev_net_bytes_in);
-        if (net_bytes_out >= bl.prev_net_bytes_out)
-            delta_out = static_cast<double>(net_bytes_out - bl.prev_net_bytes_out);
-
         // Time delta
         double dt_ms = static_cast<double>(timestamp_ms - bl.prev_timestamp_ms);
         if (dt_ms < 1.0) dt_ms = 1.0;  // Prevent division by zero
 
-        // Update baselines
-        bl.net_bytes_in_rate.update(delta_in);
-        bl.net_bytes_out_rate.update(delta_out);
+        // The byte deltas are per report, so they are only comparable with
+        // the baseline when both counters moved forward and the report came
+        // on the device's usual cadence. After a counter restart (reboot,
+        // interface reset) or a reporting gap (reconnect, outage) the report
+        // only re-seeds the counters below; the volume and ratio baselines
+        // are left as they were.
+        const bool counter_back = net_bytes_in < bl.prev_net_bytes_in ||
+                                  net_bytes_out < bl.prev_net_bytes_out;
+        const double gap_limit_ms = config_.gap_factor * bl.report_interval_ms.mean;
+        const bool gap = bl.report_interval_ms.is_ready() && dt_ms > gap_limit_ms;
+        bl.net_comparable = !counter_back && !gap;
 
-        // In/out ratio (protect against zero outbound)
-        double ratio = (delta_out > 1.0) ? (delta_in / delta_out) : 0.0;
-        bl.net_in_out_ratio.update(ratio);
+        if (bl.net_comparable) {
+            // --- Compute deltas ---
+            double delta_in  = static_cast<double>(net_bytes_in - bl.prev_net_bytes_in);
+            double delta_out = static_cast<double>(net_bytes_out - bl.prev_net_bytes_out);
+
+            // Update baselines
+            bl.net_bytes_in_rate.update(delta_in);
+            bl.net_bytes_out_rate.update(delta_out);
+
+            // In/out ratio (protect against zero outbound)
+            double ratio = (delta_out > 1.0) ? (delta_in / delta_out) : 0.0;
+            bl.net_in_out_ratio.update(ratio);
+        }
 
         bl.cpu_usage.update(cpu_pct);
         bl.ram_usage_pct.update(ram_pct);
         bl.auth_failure_rate.update(static_cast<double>(auth_failures));
         bl.total_event_rate.update(static_cast<double>(total_events));
-        bl.report_interval_ms.update(dt_ms);
+        // A gap is learned as the gap limit, so one long outage cannot
+        // stretch the usual interval and let the next, shorter gap through;
+        // a lasting change of cadence is still picked up over a few dozen
+        // reports.
+        bl.report_interval_ms.update(gap ? gap_limit_ms : dt_ms);
 
         // Store current as previous for next delta
         bl.prev_net_bytes_in  = net_bytes_in;

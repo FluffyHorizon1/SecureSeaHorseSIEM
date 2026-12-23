@@ -552,11 +552,11 @@ void process_report(RawTelemetry& current, AgentSession& session) {
             feat.ram_pct        = (current.ram_total_bytes > 0)
                 ? 100.0 * (1.0 - (double)current.ram_avail_bytes / (double)current.ram_total_bytes)
                 : 0.0;
-            feat.net_in_rate    = static_cast<double>(current.net_bytes_in);
-            feat.net_out_rate   = static_cast<double>(current.net_bytes_out);
+            feat.interval_ms    = static_cast<double>(current.timestamp_ms - last.timestamp_ms);
+            feat.net_in_rate    = counter_rate_per_s(last.net_bytes_in, current.net_bytes_in, feat.interval_ms);
+            feat.net_out_rate   = counter_rate_per_s(last.net_bytes_out, current.net_bytes_out, feat.interval_ms);
             feat.event_rate     = static_cast<double>(sec_events.size());
             feat.auth_fail_rate = static_cast<double>(new_fails);
-            feat.interval_ms    = static_cast<double>(current.timestamp_ms - last.timestamp_ms);
 
             auto ml_findings = ml->observe(current.device_id, current.timestamp_ms,
                                            machine_ip, feat);

@@ -47,7 +47,10 @@ set(SEAHORSE_TESTS
     test_syslog_listener
     test_ir_guardrails
     test_traffic_classifier
+    test_classifier_false_alarms
     test_rbac
+    test_baseline
+    test_ml_features
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -188,6 +191,12 @@ if(TARGET test_fim_severity)
     find_package(OpenSSL REQUIRED)
     find_package(Threads REQUIRED)
     target_link_libraries(test_fim_severity PRIVATE OpenSSL::Crypto Threads::Threads)
+endif()
+
+# test_ml_features reads server.cpp to check what process_report feeds the forest.
+if(TARGET test_ml_features)
+    target_compile_definitions(test_ml_features PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).

@@ -157,6 +157,12 @@ Uses per-device baselines plus the raw log and regex events:
   or sent to incident response.
 - `detect_lateral_movement` — log-pattern heuristics
 
+The volume and in/out ratio checks score byte deltas per report. A report
+whose counters went backwards (reboot, interface reset), or that arrives
+more than twice the device's usual report interval after the previous one
+(reconnect, outage), is not scored; it only becomes the reference point
+for the next report.
+
 Threshold keys are `cls_*` in `server.conf`. Findings can carry a MITRE
 technique from a lookup table in the same header.
 
