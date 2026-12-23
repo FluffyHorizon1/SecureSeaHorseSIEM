@@ -1858,6 +1858,22 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // These two keys were regular expressions before they became literal
+        // path fragments; say so once per entry that still looks like one.
+        auto warn_regex_syntax = [](const char* key, const std::vector<std::string>& entries) {
+            for (const auto& e : entries) {
+                if (fim_fragment_has_regex_syntax(e)) {
+                    logger->log(AsyncLogger::WARN,
+                        std::string("FIM Monitor: ") + key + " entry '" + e +
+                        "' looks like a regular expression. Entries are matched as"
+                        " literal path fragments (case-insensitive, '\\' and '/' alike);"
+                        " if it was written as a pattern, rewrite it as a plain fragment.");
+                }
+            }
+        };
+        warn_regex_syntax("fim_critical_paths", fim_cfg.critical_paths);
+        warn_regex_syntax("fim_high_paths", fim_cfg.high_paths);
+
         fim_monitor = std::make_unique<FimMonitor>(fim_cfg);
 
         if (fim_cfg.enabled) {

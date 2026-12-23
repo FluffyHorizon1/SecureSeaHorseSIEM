@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <regex>
 
 #include "fim_common.h"
 #include "fim_scanner.h"   // For FimScanner::diff()
@@ -48,6 +47,24 @@ struct FimAlert {
     std::string mitre_tactic;
     std::string description;
 };
+
+// fim_critical_paths / fim_high_paths entries are matched as literal path
+// fragments. They were regular expressions before, so an entry written with
+// regex syntax ('.*', an escaped dot or backslash, a character class,
+// alternation, anchors) no longer means what its author intended. The server
+// warns about such entries at startup instead of letting them stop matching
+// in silence.
+inline bool fim_fragment_has_regex_syntax(const std::string& fragment) {
+    if (fragment.empty()) return false;
+    if (fragment.front() == '^' || fragment.back() == '$') return true;
+    static const char* const markers[] = {
+        ".*", ".+", "\\.", "\\\\", "[", "]", "|", "(?",
+    };
+    for (const char* m : markers) {
+        if (fragment.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
 
 // =============================================================================
 // FIM MONITOR CONFIG
@@ -162,62 +179,77 @@ private:
     std::atomic<size_t> total_changes_{0};
     std::atomic<size_t> total_alerts_{0};
 
-    // Compiled critical/high path patterns
-    std::vector<std::regex> critical_patterns_;
-    std::vector<std::regex> high_patterns_;
+    // Critical/high path patterns: path fragments in normalise_path() form,
+    // matched as plain substrings of the normalised path. The path is
+    // agent-supplied and unbounded; std::regex recursed once per character a
+    // '.*' consumed, so one long path overflowed a pool worker's stack.
+    std::vector<std::string> critical_patterns_;
+    std::vector<std::string> high_patterns_;
+
+    // Lower case, with '\' read as '/'. FimScanner::scan_file turns a Windows
+    // agent's separators into '/' before sending, so the patterns are
+    // written with '/' and either form of a path or fragment matches.
+    static std::string normalise_path(std::string p) {
+        std::transform(p.begin(), p.end(), p.begin(), seahorse_ascii_tolower);
+        std::replace(p.begin(), p.end(), '\\', '/');
+        return p;
+    }
 
     void init_default_paths() {
-        auto compile = [](const std::string& pattern) -> std::regex {
-            try {
-                return std::regex(pattern,
-                    std::regex_constants::icase | std::regex_constants::optimize);
-            } catch (...) {
-                return std::regex("(?!)");
-            }
-        };
-
         // Built-in critical patterns (OS core, auth, boot)
         std::vector<std::string> default_critical = {
             // Linux
-            R"(/etc/passwd)", R"(/etc/shadow)", R"(/etc/sudoers)",
-            R"(/etc/ssh/sshd_config)", R"(/etc/pam\.d/)",
-            R"(/boot/)", R"(/usr/sbin/)",
-            R"(/etc/crontab)", R"(/etc/cron\.d/)",
+            "/etc/passwd", "/etc/shadow", "/etc/sudoers",
+            "/etc/ssh/sshd_config", "/etc/pam.d/",
+            "/boot/", "/usr/sbin/",
+            "/etc/crontab", "/etc/cron.d/",
             // Windows
-            R"(system32\\config\\)", R"(system32\\drivers\\)",
-            R"(\\windows\\system32\\)", R"(\\windows\\syswow64\\)",
-            R"(\\boot\\bcd)", R"(boot\.ini)",
+            "system32/config/", "system32/drivers/",
+            "/windows/system32/", "/windows/syswow64/",
+            "/boot/bcd", "boot.ini",
         };
 
-        // Built-in high patterns (config, services, web roots)
+        // Built-in high patterns (config, services, web roots). The roaming
+        // profile pair is in_roaming_profile().
         std::vector<std::string> default_high = {
             // Linux
-            R"(/etc/nginx/)", R"(/etc/apache2/)", R"(/etc/httpd/)",
-            R"(/etc/systemd/)", R"(/usr/lib/systemd/)",
-            R"(/var/www/)", R"(/opt/)",
-            R"(/etc/hosts)", R"(/etc/resolv\.conf)",
+            "/etc/nginx/", "/etc/apache2/", "/etc/httpd/",
+            "/etc/systemd/", "/usr/lib/systemd/",
+            "/var/www/", "/opt/",
+            "/etc/hosts", "/etc/resolv.conf",
             // Windows
-            R"(\\inetpub\\)", R"(\\program files\\)",
-            R"(\\programdata\\)", R"(\\users\\.*\\appdata\\roaming\\)",
+            "/inetpub/", "/program files/",
+            "/programdata/",
         };
 
-        // Merge user-configured paths with defaults
-        for (const auto& p : default_critical)       critical_patterns_.push_back(compile(p));
-        for (const auto& p : config_.critical_paths)  critical_patterns_.push_back(compile(p));
-        for (const auto& p : default_high)            high_patterns_.push_back(compile(p));
-        for (const auto& p : config_.high_paths)      high_patterns_.push_back(compile(p));
+        // Merge user-configured paths with defaults. fim_critical_paths /
+        // fim_high_paths entries are matched the same way: case-insensitive
+        // substrings, either separator, not regular expressions.
+        for (const auto& p : default_critical)       critical_patterns_.push_back(p);
+        for (const auto& p : config_.critical_paths)  critical_patterns_.push_back(normalise_path(p));
+        for (const auto& p : default_high)            high_patterns_.push_back(p);
+        for (const auto& p : config_.high_paths)      high_patterns_.push_back(normalise_path(p));
+    }
+
+    // /users/<any depth>/appdata/roaming/ in a normalised path: two finds,
+    // the second after the first.
+    static bool in_roaming_profile(const std::string& lower) {
+        static const std::string users = "/users/";
+        const size_t u = lower.find(users);
+        return u != std::string::npos &&
+               lower.find("/appdata/roaming/", u + users.size()) != std::string::npos;
     }
 
     std::string classify_severity(const std::string& path) const {
-        std::string lower = path;
-        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
+        const std::string lower = normalise_path(path);
 
         for (const auto& pat : critical_patterns_) {
-            if (std::regex_search(lower, pat)) return "critical";
+            if (lower.find(pat) != std::string::npos) return "critical";
         }
         for (const auto& pat : high_patterns_) {
-            if (std::regex_search(lower, pat)) return "high";
+            if (lower.find(pat) != std::string::npos) return "high";
         }
+        if (in_roaming_profile(lower)) return "high";
         return config_.default_severity;
     }
 

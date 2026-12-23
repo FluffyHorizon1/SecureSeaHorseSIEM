@@ -1,0 +1,17 @@
+SSH-LOGBATCH/1
+device_id=7001
+timestamp_ms=42
+record_count=3
+
+source=linux-auth
+ts=42
+95
+Dec  3 10:00:00 box sshd[1]: Failed password for invalid user root from 192.0.2.10 port 22 ssh2
+source=linux-syslog
+ts=42
+98
+Dec  3 10:00:01 box sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id
+source=windows-security
+ts=42
+172
+<Event><System><EventID Qualifiers="0">4625</EventID></System><EventData><Data Name="TargetUserName">bob</Data><Data Name="IpAddress">203.0.113.5</Data></EventData></Event>
