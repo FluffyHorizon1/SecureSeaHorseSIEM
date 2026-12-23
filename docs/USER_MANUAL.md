@@ -637,7 +637,7 @@ The traffic classifier analyzes telemetry for six attack categories, each with M
 | Category | Description | MITRE |
 |---|---|---|
 | Brute Force | Failed auth patterns, high connection rates | T1110 |
-| C2 Beacon | Periodic outbound, unusual timing patterns | T1071 |
+| C2 Beacon | Known C2 framework, beacon and DNS-tunnel signatures in logs | T1071 |
 | Data Exfiltration | Abnormal outbound volume, burst transfers | T1048 |
 | Port Scan | High connection count, sequential port patterns | T1046 |
 | Cryptomining | Sustained high CPU, known pool connections | T1496 |

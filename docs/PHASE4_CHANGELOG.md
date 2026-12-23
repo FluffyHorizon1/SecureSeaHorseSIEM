@@ -19,6 +19,12 @@ Phase 4 adds an adaptive traffic classification engine that categorizes network 
 | **C2 Beaconing** | Periodic beacon, DNS beacon, known frameworks | Command and Control | Report interval regularity (CoV) + framework signatures |
 | **Lateral Movement** | Internal scan, pass-the-hash, PtT, SMB, RDP, WMI | Lateral Movement | Internal IP scan patterns + credential abuse signatures |
 
+> **Later change:** the report-interval half of C2 Beaconing (the CoV of the
+> time between telemetry reports) has been removed. That interval is the
+> agent's own fixed 2 s sleep, so the check flagged every healthy agent. C2
+> detection in the classifier is log signatures only, and `cls_c2_jitter_max`
+> is no longer read.
+
 ---
 
 ### Architecture
@@ -117,7 +123,7 @@ cls_portscan_refused_min   = 10
 cls_brute_min_failures     = 5
 cls_exfil_outbound_z       = 3.0
 cls_exfil_outbound_abs_bytes = 50000000
-cls_c2_jitter_max          = 0.15
+cls_c2_jitter_max          = 0.15   # removed later; no longer read
 ```
 
 ---
@@ -143,7 +149,7 @@ cls_c2_jitter_max          = 0.15
 6. **Tuning guide:**
    - Start with defaults — they're calibrated for a typical enterprise environment.
    - If you get too many DDoS false positives, increase `cls_ddos_inbound_z` or `cls_ddos_inbound_abs_bytes`.
-   - If you get too many C2 beaconing alerts on legitimate monitoring agents, increase `cls_c2_jitter_max` (e.g. to 0.25).
+   - C2 beaconing detections come from log signatures only, so there is no interval threshold to tune. The former `cls_c2_jitter_max` check scored the agent's own report cadence and has been removed.
    - The warmup period prevents cold-start false positives. Reduce `cls_baseline_warmup` for faster (but noisier) detection.
 
 ---

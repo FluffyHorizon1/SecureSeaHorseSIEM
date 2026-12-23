@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <iomanip>
 #include <algorithm>
 #include <cstdint>
 
@@ -80,11 +81,6 @@ struct ClassifierConfig {
     double exfil_outbound_z          = 3.0;  // Z-score for outbound spike
     double exfil_outbound_abs_bytes  = 50e6; // Absolute: 50MB/interval outbound
     double exfil_ratio_z             = 2.5;  // In/out ratio anomaly
-
-    // --- C2 Beaconing thresholds ---
-    double c2_interval_jitter_max    = 0.15; // Max CoV (coefficient of variation)
-                                              // of report intervals to flag beaconing
-    int    c2_min_samples            = 10;   // Min intervals before checking
 
     // --- Lateral Movement thresholds ---
     int    lateral_internal_scan_min = 5;    // Min internal scan indicators in logs
@@ -175,14 +171,17 @@ private:
     struct Patterns {
         // DDoS
         std::regex syn_flood;
+        std::regex syncookies;       // whole token, case as written
         std::regex conn_table_full;
         std::regex amplification;
 
         // Port scan
         std::regex conn_refused;
         std::regex conn_reset;
+        std::regex rst_flag;         // whole token, case as written
         std::regex nmap_scan;
         std::regex service_probe;
+        std::regex fingerprint;      // whole token, case as written
 
         // C2 beaconing
         std::regex c2_cobalt_strike;
@@ -209,27 +208,44 @@ private:
     } pat_;
 
     void compile_patterns() {
-        auto rx = [](const char* pattern) -> std::regex {
+        auto compile = [](const std::string& pattern, bool icase) -> std::regex {
+            auto flags = std::regex_constants::ECMAScript | std::regex_constants::optimize;
+            if (icase) flags |= std::regex_constants::icase;
             try {
-                return std::regex(pattern,
-                    std::regex_constants::ECMAScript |
-                    std::regex_constants::icase |
-                    std::regex_constants::optimize);
+                return std::regex(pattern, flags);
             } catch (...) {
                 return std::regex("(?!)");
             }
         };
+        auto rx       = [&](const std::string& p) { return compile(p, true); };   // any case
+        auto rx_exact = [&](const std::string& p) { return compile(p, false); };  // case as written
+
+        // A keyword counts only as a whole token: not touching a letter,
+        // digit, '_' or '-' on either side, so "RST" is not found in "first",
+        // "nmap" not in "munmap", "fingerprint" not in "gdm-fingerprint" and
+        // "syncookies" not in "tcp_syncookies". ECMAScript regex has no
+        // look-behind, so the left edge consumes the character before the
+        // keyword; counts are unaffected, as each match needs its own edge.
+        auto token = [](const std::string& alternatives) {
+            return "(?:^|[^A-Za-z0-9_-])(?:" + alternatives + ")(?![A-Za-z0-9_-])";
+        };
 
         // --- DDoS ---
-        pat_.syn_flood       = rx(R"(syn flood|syncookies|possible syn flooding|tcp.*backlog)");
+        pat_.syn_flood       = rx(R"(syn flood|possible syn flooding|tcp.*backlog)");
+        pat_.syncookies      = rx_exact(token("syncookies"));
         pat_.conn_table_full = rx(R"(connection table full|nf_conntrack.*table full|too many open)");
         pat_.amplification   = rx(R"(amplification|reflected.*attack|dns.*amplif|ntp.*monlist|ssdp.*reflect)");
 
         // --- Port Scan ---
+        // The TCP flag is upper case in kernel firewall logs ("ACK RST URGP=0");
+        // tool names appear as nmap, Nmap and NMAP, so they stay any case; the
+        // scanners' "fingerprint" is lower case, fprintd's daemon is not.
         pat_.conn_refused    = rx(R"(connection refused|refused connect|ECONNREFUSED)");
-        pat_.conn_reset      = rx(R"(connection reset by peer|RST|reset by [\d.]+)");
-        pat_.nmap_scan       = rx(R"(nmap|masscan|zmap|port scan detected|portscan)");
-        pat_.service_probe   = rx(R"(service probe|banner grab|version detection|fingerprint)");
+        pat_.conn_reset      = rx(R"(connection reset by peer|reset by [\d.]+)");
+        pat_.rst_flag        = rx_exact(token("RST"));
+        pat_.nmap_scan       = rx(token("nmap|masscan|zmap") + "|port scan detected|portscan");
+        pat_.service_probe   = rx(R"(service probe|banner grab|version detection)");
+        pat_.fingerprint     = rx_exact(token("fingerprint"));
 
         // --- C2 Beaconing ---
         pat_.c2_cobalt_strike = rx(R"(cobalt\s*strike|beacon\.dll|cobaltstrike)");
@@ -296,7 +312,9 @@ private:
                      double cpu_pct)
     {
         // --- Statistical: inbound volume spike ---
-        if (bl.net_bytes_in_rate.is_ready()) {
+        // Not for a report whose byte delta was not comparable (counter
+        // restart, reporting gap): it was not fed to the baseline.
+        if (bl.net_comparable && bl.net_bytes_in_rate.is_ready()) {
             double z = bl.net_bytes_in_rate.z_score();
             double abs_val = bl.net_bytes_in_rate.last_value;
 
@@ -323,7 +341,7 @@ private:
         }
 
         // --- Log-based: SYN flood ---
-        if (count_matches(log, pat_.syn_flood) > 0) {
+        if (count_matches(log, pat_.syn_flood) + count_matches(log, pat_.syncookies) > 0) {
             threats.push_back(make_threat(
                 "ddos", "ddos_syn_flood", "critical", 0.85, dev, ts, ip,
                 "SYN flood indicators detected in system logs",
@@ -356,9 +374,9 @@ private:
     {
         (void)bl;  // baseline not used by this detector (kept for signature symmetry)
         int refused = count_matches(log, pat_.conn_refused);
-        int resets  = count_matches(log, pat_.conn_reset);
+        int resets  = count_matches(log, pat_.conn_reset) + count_matches(log, pat_.rst_flag);
         int nmap    = count_matches(log, pat_.nmap_scan);
-        int probes  = count_matches(log, pat_.service_probe);
+        int probes  = count_matches(log, pat_.service_probe) + count_matches(log, pat_.fingerprint);
 
         // Direct tool signature
         if (nmap > 0) {
@@ -470,7 +488,8 @@ private:
                              const DeviceBaseline& bl, const std::string& log)
     {
         // --- Statistical: outbound volume spike ---
-        if (bl.net_bytes_out_rate.is_ready()) {
+        // Skipped like the inbound check when the delta was not comparable.
+        if (bl.net_comparable && bl.net_bytes_out_rate.is_ready()) {
             double z = bl.net_bytes_out_rate.z_score();
             double abs_val = bl.net_bytes_out_rate.last_value;
 
@@ -491,7 +510,7 @@ private:
         }
 
         // --- Statistical: in/out ratio anomaly (sudden reversal) ---
-        if (bl.net_in_out_ratio.is_ready()) {
+        if (bl.net_comparable && bl.net_in_out_ratio.is_ready()) {
             // Normally servers have higher inbound. If outbound suddenly
             // exceeds inbound drastically, that's suspicious.
             double z = bl.net_in_out_ratio.z_score();
@@ -521,34 +540,11 @@ private:
                              int32_t dev, int64_t ts, const std::string& ip,
                              const DeviceBaseline& bl, const std::string& log)
     {
-        // --- Statistical: low-jitter periodic reporting (beaconing indicator) ---
-        // A legitimate host has variable report intervals.
-        // C2 beacons have very regular intervals (low coefficient of variation).
-        if (bl.report_interval_ms.is_ready() &&
-            bl.report_interval_ms.samples >= config_.c2_min_samples)
-        {
-            double mean = bl.report_interval_ms.mean;
-            double sd   = bl.report_interval_ms.stddev();
-
-            if (mean > 0) {
-                double cov = sd / mean;  // Coefficient of variation
-
-                if (cov < config_.c2_interval_jitter_max && cov > 0.001) {
-                    // Very regular intervals -- suspicious
-                    double conf = 0.4 + (config_.c2_interval_jitter_max - cov) / config_.c2_interval_jitter_max * 0.4;
-
-                    std::stringstream evidence;
-                    evidence << "interval_mean=" << std::fixed << std::setprecision(0) << mean
-                             << "ms stddev=" << std::setprecision(0) << sd
-                             << "ms CoV=" << std::setprecision(4) << cov;
-
-                    threats.push_back(make_threat(
-                        "c2_beaconing", "c2_periodic_beacon", "high", conf, dev, ts, ip,
-                        "Periodic callback pattern detected -- low jitter interval (possible C2 beacon)",
-                        evidence.str()));
-                }
-            }
-        }
+        (void)bl;  // baseline not used by this detector (kept for signature symmetry)
+        // Log signatures only. The time between telemetry reports is the
+        // agent's own fixed sleep (CLIENT_SLEEP_MS), not the host's outbound
+        // traffic, so its regularity says nothing about beaconing; spotting a
+        // beacon needs per-destination connection timing.
 
         // --- Log-based: Known C2 framework signatures ---
         if (count_matches(log, pat_.c2_cobalt_strike) > 0) {
