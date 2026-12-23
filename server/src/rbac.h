@@ -495,12 +495,20 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return tenants_.size();
     }
+    // True when users.db or tenants.db exists but could not be read at
+    // start-up. Its accounts are not loaded and nothing is written while
+    // this holds (see load()).
+    bool store_unreadable() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return store_unreadable_;
+    }
 
 private:
     Config config_;
     mutable std::mutex mutex_;
     std::map<std::string, User>   users_;
     std::map<std::string, Tenant> tenants_;
+    bool store_unreadable_ = false;   // set by load(); blocks every store write
     std::deque<AuditEntry>        audit_ring_;
 
     static int64_t now_ms() {
@@ -612,8 +620,12 @@ private:
     }
 
     // Both stores are replaced whole through rbac_store::replace_file(); false
-    // means the file on disk is unchanged.
+    // means the file on disk is unchanged. Nothing is written while a store
+    // file exists that load() could not read: the replace is a rename, which
+    // needs only the directory, and would swap every account in that file for
+    // the ones this process knows.
     bool save_users_locked() {
+        if (store_unreadable_) return false;
         std::ostringstream f;
         f << "# username|tenant|role|salt|hash|disabled|created|last_login\n";
         for (const auto& kv : users_) {
@@ -626,6 +638,7 @@ private:
         return rbac_store::replace_file(config_.users_file, temp_path(config_.users_file), f.str());
     }
     bool save_tenants_locked() {
+        if (store_unreadable_) return false;
         std::ostringstream f;
         f << "# id|display|created|enabled|device_limit\n";
         for (const auto& kv : tenants_) {
@@ -640,43 +653,54 @@ private:
         return path + ".tmp-" + random_hex(8);
     }
 
+    // Feed every record line of one store file to on_line. Returns false when
+    // the file exists but could not be opened or read to its end (ownership,
+    // mode, an I/O error). A file that does not exist is an empty store.
+    template <typename OnLine>
+    static bool read_store(const std::string& path, OnLine&& on_line) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) return false;
+        std::ifstream f(path);
+        if (!f.is_open()) {
+            const bool exists = std::filesystem::exists(path, ec);
+            return !exists && !ec;
+        }
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            on_line(line);
+        }
+        return !f.bad();
+    }
+
     void load() {
         std::lock_guard<std::mutex> lock(mutex_);
-        {
-            std::ifstream f(config_.tenants_file);
-            std::string line;
-            while (std::getline(f, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                std::istringstream iss(line);
-                std::string t;
-                Tenant tn;
-                if (std::getline(iss, t, '|')) tn.id = t;
-                if (std::getline(iss, t, '|')) tn.display_name = t;
-                if (std::getline(iss, t, '|')) { try { tn.created_ms = std::stoll(t); } catch (...) {} }
-                if (std::getline(iss, t, '|')) tn.enabled = (t == "1");
-                if (std::getline(iss, t, '|')) { try { tn.device_limit = std::stoull(t); } catch (...) {} }
-                if (!tn.id.empty()) tenants_[tn.id] = tn;
-            }
-        }
-        {
-            std::ifstream f(config_.users_file);
-            std::string line;
-            while (std::getline(f, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                std::istringstream iss(line);
-                std::string t;
-                User u;
-                if (std::getline(iss, t, '|')) u.username = t;
-                if (std::getline(iss, t, '|')) u.tenant_id = t;
-                if (std::getline(iss, t, '|')) u.role = role_from_str(t);
-                if (std::getline(iss, t, '|')) u.pw_salt = t;
-                if (std::getline(iss, t, '|')) u.pw_hash = t;
-                if (std::getline(iss, t, '|')) u.disabled = (t == "1");
-                if (std::getline(iss, t, '|')) { try { u.created_ms = std::stoll(t); } catch (...) {} }
-                if (std::getline(iss, t, '|')) { try { u.last_login_ms = std::stoll(t); } catch (...) {} }
-                if (!u.username.empty()) users_[u.username] = u;
-            }
-        }
+        const bool tenants_read = read_store(config_.tenants_file, [this](const std::string& line) {
+            std::istringstream iss(line);
+            std::string t;
+            Tenant tn;
+            if (std::getline(iss, t, '|')) tn.id = t;
+            if (std::getline(iss, t, '|')) tn.display_name = t;
+            if (std::getline(iss, t, '|')) { try { tn.created_ms = std::stoll(t); } catch (...) {} }
+            if (std::getline(iss, t, '|')) tn.enabled = (t == "1");
+            if (std::getline(iss, t, '|')) { try { tn.device_limit = std::stoull(t); } catch (...) {} }
+            if (!tn.id.empty()) tenants_[tn.id] = tn;
+        });
+        const bool users_read = read_store(config_.users_file, [this](const std::string& line) {
+            std::istringstream iss(line);
+            std::string t;
+            User u;
+            if (std::getline(iss, t, '|')) u.username = t;
+            if (std::getline(iss, t, '|')) u.tenant_id = t;
+            if (std::getline(iss, t, '|')) u.role = role_from_str(t);
+            if (std::getline(iss, t, '|')) u.pw_salt = t;
+            if (std::getline(iss, t, '|')) u.pw_hash = t;
+            if (std::getline(iss, t, '|')) u.disabled = (t == "1");
+            if (std::getline(iss, t, '|')) { try { u.created_ms = std::stoll(t); } catch (...) {} }
+            if (std::getline(iss, t, '|')) { try { u.last_login_ms = std::stoll(t); } catch (...) {} }
+            if (!u.username.empty()) users_[u.username] = u;
+        });
+        store_unreadable_ = !(tenants_read && users_read);
     }
 };
 

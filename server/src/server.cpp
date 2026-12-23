@@ -1584,6 +1584,13 @@ int main(int argc, char* argv[]) {
             rbac_ensure_parent_dir(rc.tenants_file);
             rbac_ensure_parent_dir(rc.audit_log);
             rbac = std::make_unique<RbacManager>(rc);
+            if (rbac->store_unreadable()) {
+                std::cerr << "[ERROR] The RBAC store exists but this account cannot read it ("
+                          << rc.users_file << ", " << rc.tenants_file << "). Nothing was changed.\n"
+                             "        Run --create-admin as the account that owns the store, "
+                             "or fix its owner and mode first.\n";
+                return 1;
+            }
             std::string tenant = conf.get("rbac_default_tenant", "default");
             rbac->create_tenant(tenant, "Default Tenant");   // no-op if it exists
             std::string pw = cli.admin_password;
@@ -1621,7 +1628,12 @@ int main(int argc, char* argv[]) {
                 "RBAC: ENABLED | users=" + std::to_string(rbac->user_count())
                 + " tenants=" + std::to_string(rbac->tenant_count())
                 + " token_ttl=" + std::to_string(rc.token_lifetime_s) + "s");
-            if (rbac->user_count() == 0)
+            if (rbac->store_unreadable())
+                logger->log(AsyncLogger::ERROR_LOG,
+                    "RBAC: the user or tenant store exists but cannot be read (" + rc.users_file
+                    + ", " + rc.tenants_file + "). Its accounts are not loaded. Check the owner "
+                    "and mode of the files and of their directory, then restart.");
+            else if (rbac->user_count() == 0)
                 logger->log(AsyncLogger::WARN,
                     "RBAC: no users exist. Bootstrap one: SeaHorseServer --create-admin <email>");
         } else {

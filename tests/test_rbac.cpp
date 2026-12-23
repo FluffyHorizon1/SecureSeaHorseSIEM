@@ -141,16 +141,70 @@ int main() {
             CHECK(rbac.tenant_count() == 0u);
         }
     }
-    {   // users.db is a directory: the temporary file is written, the rename
-        // fails, and the temporary file is removed again
+    {   // users.db turns into a directory after start-up: the temporary file
+        // is written, the rename fails, and the temporary file is removed again
         const std::string dir = fresh_dir("rbac_test_rename");
         const auto rc = cfg_in(dir);
-        fs::create_directories(rc.users_file);
         RbacManager rbac(rc);
+        CHECK(!rbac.store_unreadable());             // no files yet: an empty store
         CHECK(rbac.create_tenant("default", "Default"));
+        fs::create_directories(rc.users_file);
         CHECK(!rbac.create_user("admin@example.test", "admin-password", "default", Role::ADMIN));
         CHECK(strays(dir).empty());
     }
+
+    // ---- a store that exists but cannot be read is never replaced ------------
+    // A users.db the process could not read used to load as an empty store,
+    // and the replace-by-rename needs only the directory: --create-admin run
+    // by an account that could write rbac/ but not read its files deleted
+    // every other account and tenant and still printed [OK].
+    {   // a users.db that is a directory cannot be read at start-up
+        const std::string dir = fresh_dir("rbac_test_isdir");
+        const auto rc = cfg_in(dir);
+        fs::create_directories(rc.users_file);
+        RbacManager rbac(rc);
+        CHECK(rbac.store_unreadable());
+        CHECK(!rbac.create_tenant("default", "Default"));
+        CHECK(!fs::exists(rc.tenants_file));
+        CHECK(strays(dir).empty());
+    }
+#ifndef _WIN32
+    {   // a users.db this account may not read
+        const std::string dir = fresh_dir("rbac_test_unreadable");
+        const auto rc = cfg_in(dir);
+        {
+            RbacManager seed(rc);
+            CHECK(seed.create_tenant("default", "Default"));
+            CHECK(seed.create_tenant("acme", "Acme"));
+            CHECK(seed.create_user("first@example.test", "first-password", "default", Role::ADMIN));
+            CHECK(seed.create_user("second@example.test", "second-password", "acme", Role::VIEWER));
+        }
+        const std::vector<std::string> users_before = read_lines(rc.users_file);
+        const std::vector<std::string> tenants_before = read_lines(rc.tenants_file);
+        CHECK(users_before.size() == 3u);             // header + two accounts
+        CHECK(::chmod(rc.users_file.c_str(), 0) == 0);
+        if (std::ifstream(rc.users_file).is_open()) {
+            // root, or an account that may override file permissions
+            std::printf("    skipped: this account can read a mode-000 file\n");
+        } else {
+            RbacManager rbac(rc);
+            std::printf("    unreadable users.db: store_unreadable=%d users=%zu tenants=%zu\n",
+                        rbac.store_unreadable() ? 1 : 0, rbac.user_count(), rbac.tenant_count());
+            CHECK(rbac.store_unreadable());
+            CHECK(rbac.user_count() == 0u);
+            CHECK(!rbac.create_tenant("other", "Other"));
+            CHECK(!rbac.create_user("admin@example.test", "admin-password", "default", Role::ADMIN));
+            CHECK(strays(dir).empty());
+        }
+        CHECK(::chmod(rc.users_file.c_str(), 0600) == 0);
+        CHECK(read_lines(rc.users_file) == users_before);       // both accounts still there
+        CHECK(read_lines(rc.tenants_file) == tenants_before);
+        RbacManager readable(rc);
+        CHECK(!readable.store_unreadable());
+        CHECK(readable.user_count() == 2u);
+        CHECK(readable.tenant_count() == 2u);
+    }
+#endif
 
     // ---- audit.log: one event, one record -----------------------------------
     // The username of a failed login reached audit.log as received. It comes

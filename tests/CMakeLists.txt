@@ -168,6 +168,7 @@ endif()
 # test_rbac drives RbacManager, which hashes with PBKDF2 and signs with HMAC.
 if(TARGET test_rbac)
     find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
     target_link_libraries(test_rbac PRIVATE OpenSSL::Crypto)
 endif()
 
