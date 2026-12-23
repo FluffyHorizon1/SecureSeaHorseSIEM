@@ -104,6 +104,14 @@ inline std::string serialize_software_report(const SoftwareReport& r) {
     return oss.str();
 }
 
+// Row limits for deserialize_software_report(). The agent's scan() returns at
+// most max_entries packages (this constant), and diff() emits at most one
+// "installed" or "updated" change per current package and one "removed"
+// change per package of the previous scan. A report with more rows did not
+// come from the agent and is rejected.
+inline constexpr uint32_t kSoftwareReportMaxEntries = 10000;
+inline constexpr uint32_t kSoftwareReportMaxChanges = 2 * kSoftwareReportMaxEntries;
+
 inline SoftwareReport deserialize_software_report(const std::string& data) {
     SoftwareReport r;
     std::istringstream iss(data);
@@ -117,9 +125,12 @@ inline SoftwareReport deserialize_software_report(const std::string& data) {
         if (std::getline(hdr, tok, '|')) r.timestamp_ms = seahorse::wire::to_i64(tok);
         uint32_t sw_count = 0;
         if (std::getline(hdr, tok, '|')) sw_count = seahorse::wire::to_u32(tok);
+        if (sw_count > kSoftwareReportMaxEntries) return SoftwareReport{};
 
+        // Empty and short lines use up a slot but add no row.
         for (uint32_t i = 0; i < sw_count && std::getline(iss, line); i++) {
             if (line == "SW_CHANGES") break;
+            if (seahorse::wire::field_count(line) < 5) continue;
             SoftwareEntry s;
             std::istringstream row(line);
             std::string t;
@@ -134,6 +145,8 @@ inline SoftwareReport deserialize_software_report(const std::string& data) {
 
     while (std::getline(iss, line)) {
         if (line == "SW_END" || line == "SW_CHANGES") continue;
+        if (seahorse::wire::field_count(line) < 4) continue;  // empty or short
+        if (r.changes.size() >= kSoftwareReportMaxChanges) return SoftwareReport{};
         SoftwareChange c;
         std::istringstream row(line);
         std::string t;
@@ -155,7 +168,7 @@ inline SoftwareReport deserialize_software_report(const std::string& data) {
 struct SoftwareScannerConfig {
     bool enabled           = true;
     int  scan_interval_s   = 3600;  // Hourly
-    uint32_t max_entries   = 10000;
+    uint32_t max_entries   = kSoftwareReportMaxEntries;
 };
 
 class SoftwareScanner {
