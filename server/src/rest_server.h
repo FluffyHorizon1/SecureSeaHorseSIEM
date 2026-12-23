@@ -414,8 +414,24 @@ inline AuthDecision rest_authorize(const RestConfig& cfg, const HttpRequest& req
     return AuthDecision::DENIED;
 }
 
+// rest_bind -> the IPv4 address RestServer::start() binds. Accepted: a
+// dotted-quad address that inet_pton() parses, or the literal "localhost",
+// which means 127.0.0.1 (no name lookup). Everything else is refused -- host
+// names, IPv6 ("::1"), short forms ("127.1"), an address with a port, an
+// empty value -- and start() then does not listen at all.
+inline bool rest_bind_ipv4(const std::string& bind, in_addr* out) {
+    const std::string text = (bind == "localhost") ? std::string("127.0.0.1") : bind;
+    in_addr a{};
+    if (inet_pton(AF_INET, text.c_str(), &a) != 1) return false;
+    if (out) *out = a;
+    return true;
+}
+
+// True only for a rest_bind that start() binds inside 127.0.0.0/8, so the
+// startup policy and the listener agree on what "loopback" means.
 inline bool is_loopback_bind(const std::string& b) {
-    return b == "127.0.0.1" || b == "::1" || b == "localhost" || b.rfind("127.", 0) == 0;
+    in_addr a{};
+    return rest_bind_ipv4(b, &a) && (ntohl(a.s_addr) >> 24) == 127u;
 }
 
 struct RestExposure {
@@ -425,6 +441,7 @@ struct RestExposure {
 };
 
 // Startup policy (Phase 28, tightened): decide whether the REST API may start.
+//   * A bind that rest_bind_ipv4() rejects is refused (start() would too).
 //   * A shipped default token (contains "changeme") is refused on ANY bind
 //     (even with RBAC -- clear it).
 //   * No token and no RBAC: refused unless allow_noauth AND loopback bind.
@@ -439,6 +456,12 @@ inline RestExposure rest_exposure_decision(bool rest_enabled,
                                            bool allow_noauth) {
     RestExposure d;
     if (!rest_enabled) { d.message = "REST API disabled by config"; return d; }
+    if (!rest_bind_ipv4(bind, nullptr)) {
+        d.message = "rest_bind '" + bind + "' is not an IPv4 address. Use 127.0.0.1 (or "
+                    "localhost) for loopback only, 0.0.0.0 for every interface, or one "
+                    "local IPv4 address. REST API stays DOWN.";
+        return d;
+    }
     if (token.find("changeme") != std::string::npos) {
         d.message = "rest_api_token is a shipped default placeholder; set a strong random "
                     "token (or clear it and enable RBAC). REST API stays DOWN.";
@@ -506,6 +529,12 @@ public:
     bool start() {
         if (!config_.enabled) return false;
 
+        // Resolve rest_bind before opening anything. inet_pton() used to fail
+        // silently here and leave the zeroed address, so a value it rejects
+        // ("localhost", "::1", "127.1", "") listened on every interface.
+        in_addr bind_ip{};
+        if (!rest_bind_ipv4(config_.bind_address, &bind_ip)) return false;
+
         listen_sock_ = socket(AF_INET, SOCK_STREAM, 0);
         if (listen_sock_ == INVALID_SOCKET) return false;
 
@@ -525,7 +554,7 @@ public:
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_port = htons(static_cast<uint16_t>(config_.port));
-        inet_pton(AF_INET, config_.bind_address.c_str(), &addr.sin_addr);
+        addr.sin_addr = bind_ip;
 
         if (bind(listen_sock_, (sockaddr*)&addr, sizeof(addr)) < 0) {
             closesocket(listen_sock_);

@@ -2,7 +2,8 @@
 // fail-closed contract: no credential configured => deny (never "open"), a
 // shipped default token is never accepted, and the unauthenticated dev escape
 // hatch only works on loopback with no other credential configured.
-// Pure functions only -- no sockets.
+// Pure functions, plus RestServer::start() with bind values it must refuse
+// before it opens a socket -- nothing here listens.
 #include <cstdio>
 #include "test_util.h"
 #include "rest_server.h"
@@ -17,6 +18,14 @@ static HttpRequest req_with(const std::string& authz) {
 
 int main() {
     std::printf("test_rest_auth\n");
+#ifdef _WIN32
+    // rest_bind_ipv4() calls inet_pton(); initialise Winsock as main() does.
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        std::printf("WSAStartup failed\n");
+        return 1;
+    }
+#endif
 
     // ---- constant_time_equals ------------------------------------------
     CHECK(constant_time_equals("", ""));
@@ -83,17 +92,56 @@ int main() {
         CHECK(calls == 0);
     }
 
-    // ---- is_loopback_bind -------------------------------------------------
+    // ---- rest_bind: what start() binds, and what counts as loopback --------
+    // start() listens on exactly the address rest_bind_ipv4() returns, and
+    // is_loopback_bind() is true only for that same parse inside 127.0.0.0/8.
+    // A value inet_pton() rejects used to leave the address at 0.0.0.0 (every
+    // interface) while is_loopback_bind() still called "localhost", "::1" or
+    // "127.1" loopback.
+    {
+        in_addr a{};
+        CHECK(rest_bind_ipv4("127.0.0.1", &a) && ntohl(a.s_addr) == 0x7F000001u);
+        CHECK(rest_bind_ipv4("localhost", &a) && ntohl(a.s_addr) == 0x7F000001u);  // no name lookup
+        CHECK(rest_bind_ipv4("0.0.0.0", &a) && ntohl(a.s_addr) == 0u);
+        CHECK(rest_bind_ipv4("192.168.1.10", &a) && ntohl(a.s_addr) == 0xC0A8010Au);
+        CHECK(!rest_bind_ipv4("", &a));
+        CHECK(!rest_bind_ipv4("::1", &a));
+        CHECK(!rest_bind_ipv4("::", &a));
+        CHECK(!rest_bind_ipv4("127.1", &a));
+        CHECK(!rest_bind_ipv4("127.0.0.1:8080", &a));
+        CHECK(!rest_bind_ipv4(" 127.0.0.1", &a));
+        CHECK(!rest_bind_ipv4("256.0.0.1", &a));
+        CHECK(!rest_bind_ipv4("LOCALHOST", &a));
+        CHECK(!rest_bind_ipv4("siem-internal.example", &a));
+    }
     CHECK(is_loopback_bind("127.0.0.1"));
     CHECK(is_loopback_bind("127.0.0.2"));
-    CHECK(is_loopback_bind("::1"));
+    CHECK(is_loopback_bind("127.255.255.254"));
     CHECK(is_loopback_bind("localhost"));
+    CHECK(!is_loopback_bind("::1"));              // start() opens an IPv4 socket only
+    CHECK(!is_loopback_bind("127.1"));            // inet_pton() rejects the short form
+    CHECK(!is_loopback_bind("127.0.0.1:8080"));   // a port is not part of rest_bind
+    CHECK(!is_loopback_bind("localhost.example"));
     CHECK(!is_loopback_bind("0.0.0.0"));
     CHECK(!is_loopback_bind("::"));
     CHECK(!is_loopback_bind("10.0.0.5"));
     CHECK(!is_loopback_bind("192.168.1.10"));
+    CHECK(!is_loopback_bind("128.0.0.1"));
     CHECK(!is_loopback_bind(""));
     CHECK(!is_loopback_bind("1127.0.0.1"));
+
+    // start() refuses what rest_bind_ipv4() rejects, before it opens a socket.
+    for (const char* bad : {"localhost6", "::1", "127.1", "127.0.0.1:8080", "", "siem-internal.example"}) {
+        RestConfig c;
+        c.port = 0;   // should a listener open anyway, take any free port
+        c.bind_address = bad;
+        c.allow_unauthenticated = true;
+        RestServer s(c);
+        const bool started = s.start();
+        std::printf("    start() with rest_bind \"%s\": %s\n", bad, started ? "LISTENING" : "refused");
+        CHECK(!started);
+        s.stop();
+    }
 
     // ---- rest_exposure_decision (startup policy) ---------------------------
     const std::string strong = "k9Fq2Lm7Zx4Vb8Nc1Rt6Yw3Hd5Js0Pa";
@@ -145,6 +193,22 @@ int main() {
         auto d = rest_exposure_decision(true, "0.0.0.0", "changeme-hunter2", false, false);
         CHECK(d.message.find("hunter2") == std::string::npos);
     }
+    {   // a rest_bind start() cannot bind keeps the API down, with the reason,
+        // whatever the credential (these used to listen on every interface)
+        for (const char* bad : {"::1", "127.1", "", "siem-internal.example"}) {
+            auto d = rest_exposure_decision(true, bad, strong, false, false);
+            CHECK(!d.enable);
+            CHECK(d.message.find("rest_bind") != std::string::npos);
+            CHECK(!rest_exposure_decision(true, bad, "", true, false).enable);   // RBAC on
+            CHECK(!rest_exposure_decision(true, bad, "", false, true).enable);   // dev opt-in
+        }
+        // localhost is bound as 127.0.0.1, so the dev opt-in is honoured there
+        auto l = rest_exposure_decision(true, "localhost", "", false, true);
+        CHECK(l.enable); CHECK(l.warn);
+    }
 
+#ifdef _WIN32
+    WSACleanup();
+#endif
     TEST_MAIN_RETURN();
 }
