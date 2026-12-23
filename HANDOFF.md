@@ -69,7 +69,7 @@ Phase: Unreleased — fixes after v5.1.2   Base: main @ 1587137   Built: 2026-12
 - Throttle after a success: a correct password clears the user's failure history and lock, but attempts still in flight keep their reservations and their failures count from zero afterwards. A burst around a successful login therefore gets the normal budget once, not twice.
 - `rbac_audit_field()` keeps bytes ≥ 0x80 so UTF-8 names stay readable; raw 8-bit C1 bytes are therefore not filtered.
 - `test_rbac`'s timing check asks for the unknown and disabled paths to take at least a quarter of the existing-account time (fastest of three interleaved runs); a badly overloaded runner could still make it flaky.
-- Left alone as asked: crypto-identity-auth#5 (OCSP stapling) and #8 (`rest_api_token` strength, `#` in config values) need an owner decision.
+- Left alone, each needs an owner decision: the agent's OCSP stapling check (it accepts any response the responder marks successful, and the server never staples), and the strength of a static `rest_api_token` together with `#` cutting a config value short.
 - Seen in passing, not changed: under the installer's systemd unit (`ProtectSystem=strict`, only `logs/` and `data/` writable) the service cannot write `rbac/`, so `audit.log` appends fail silently; `--create-admin` accepts usernames with `|`, quotes or newlines, which would corrupt `users.db` or the JWT claims; when `start()` fails to bind it closes the listening socket but keeps the descriptor number, and `stop()` closes it again later.
 
 ## Suggested pusher actions
