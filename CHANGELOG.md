@@ -12,6 +12,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 ## [Unreleased]
 
 ### Added
+- **Phase 36: incident response guardrails.** Allowlist, protected devices, a cap on new blocks and quarantines per window, a maximum block lifetime, dry run, a kill switch that survives a restart, and analyst release. New routes: `GET /api/ir/guardrails`, `POST /api/ir/release`, `POST /api/ir/kill-switch`. Audit rows carry an `outcome`. Blocks are still only recorded; nothing enforces them.
 - **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set. RFC 6587 octet counting, with newline framing as a fallback. Device id comes from the collector certificate. `syslog_device_id` (9000) is used only when the certificate has no device id; an ambiguous or invalid device id is rejected. Collector connections use their own threads, not the agent pool. UDP 514 and the CEF/LEEF forwarder are still unwired.
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
 - **Chimera `session.end` reason `rate_limited`.** Ingest accepts this additive
@@ -20,7 +21,12 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   per-session authentication attempt cap. Any other unknown `data.reason`
   string is still rejected (FluffyHorizon1/chimera#273).
 
+### Changed
+- **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
+
 ### Fixed
+- **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
+- **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
 - **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 

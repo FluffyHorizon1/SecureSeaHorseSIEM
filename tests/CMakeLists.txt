@@ -38,6 +38,7 @@ set(SEAHORSE_TESTS
     test_wire_auth
     test_wire_auth_log
     test_syslog_listener
+    test_ir_guardrails
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -120,6 +121,15 @@ if(TARGET test_mtls_x509)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
     target_link_libraries(test_mtls_x509 PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
+# incident_response.h parses addresses with inet_pton and runs a worker thread.
+if(TARGET test_ir_guardrails)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_ir_guardrails PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_ir_guardrails PRIVATE ws2_32)
+    endif()
 endif()
 
 if(TARGET test_socket_io AND WIN32)

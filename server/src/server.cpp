@@ -1872,9 +1872,29 @@ int main(int argc, char* argv[]) {
                 });
             ir_engine->set_webhook_url(conf.get("ir_webhook_url", ""));
             ir_engine->set_script_dir(conf.get("ir_script_dir", "scripts"));
+
+            // Phase 36: nothing is blocked or quarantined unless ir_dry_run is
+            // turned off AND the allowlist parses and is not empty.
+            seahorse::IrGuardrailConfig guard;
+            guard.dry_run           = conf.get_bool("ir_dry_run", true);
+            guard.allowlist         = conf.get("ir_allowlist", "");
+            guard.protected_devices = conf.get("ir_protected_devices", "");
+            guard.max_actions       = conf.get_int_clamped("ir_max_actions", 20, 0, 1000);
+            guard.window_s          = conf.get_int_clamped("ir_window_s", 600, 10, 86400);
+            guard.max_block_s       = conf.get_int_clamped("ir_max_block_s", 86400, 60, 604800);
+            guard.kill_switch_file  = conf.get("ir_kill_switch_file", "ir_kill_switch");
+            ir_engine->set_guardrails(guard);
+
             ir_engine->start();
+            const auto gs = ir_engine->guardrail_status();
             logger->log(AsyncLogger::INFO,
-                "Incident Response: ENABLED | " + std::to_string(ir_engine->playbook_count()) + " playbooks loaded");
+                "Incident Response: ENABLED | " + std::to_string(ir_engine->playbook_count()) + " playbooks loaded"
+                + " | " + (gs.dry_run ? "DRY RUN (nothing is blocked)" : "LIVE")
+                + " | cap=" + std::to_string(guard.max_actions) + "/" + std::to_string(guard.window_s) + "s"
+                + " | allowlist=" + std::to_string(gs.allowlist)
+                + (gs.kill_switch ? " | KILL SWITCH ENGAGED" : ""));
+            for (const auto& p : gs.problems)
+                logger->log(AsyncLogger::ERROR_LOG, "Incident Response: forced to dry run: " + p);
         } else {
             logger->log(AsyncLogger::INFO, "Incident Response: disabled.");
         }
@@ -2207,6 +2227,7 @@ int main(int argc, char* argv[]) {
                         + ",\"action\":\"" + HttpResponse::json_escape(action_type_str(a.action_type)) + "\""
                         + ",\"target\":\"" + HttpResponse::json_escape(a.target) + "\""
                         + ",\"success\":" + (a.success ? "true" : "false")
+                        + ",\"outcome\":\"" + HttpResponse::json_escape(a.outcome) + "\""
                         + ",\"detail\":\"" + HttpResponse::json_escape(a.detail) + "\"}";
                 }
                 json += "]";
@@ -2242,6 +2263,69 @@ int main(int argc, char* argv[]) {
                 }
                 json += "]";
                 return HttpResponse::json(json);
+            });
+
+            // --- Phase 36: Guardrails, analyst release, kill switch ---
+            rest_server->get("/api/ir/guardrails", [](const HttpRequest&) {
+                if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
+                const auto g = ir_engine->guardrail_status();
+                std::string json = std::string("{\"dry_run\":") + (g.dry_run ? "true" : "false")
+                    + ",\"kill_switch\":" + (g.kill_switch ? "true" : "false")
+                    + ",\"window_actions\":" + std::to_string(g.slots_used)
+                    + ",\"window_max\":" + std::to_string(g.slots_max)
+                    + ",\"refused_total\":" + std::to_string(g.refused)
+                    + ",\"allowlist_entries\":" + std::to_string(g.allowlist)
+                    + ",\"config_problems\":[";
+                for (size_t i = 0; i < g.problems.size(); i++)
+                    json += (i ? ",\"" : "\"") + HttpResponse::json_escape(g.problems[i]) + "\"";
+                return HttpResponse::json(json + "]}");
+            });
+
+            auto ir_actor = [](const HttpRequest& req) -> std::string {
+                if (!rbac) return "api-token";
+                return rbac->verify_jwt(req.bearer_token()).username;
+            };
+
+            // Body: {"ip":"203.0.113.5"} or {"device_id":7001}
+            rest_server->post("/api/ir/release", [ir_actor](const HttpRequest& req) {
+                if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
+                if (!rbac_require(req, Role::ANALYST))
+                    return HttpResponse::error(403, "analyst role required");
+                const std::string ip  = json_field(req.body, "ip");
+                const std::string dev = seahorse::json_number_field(req.body, "device_id");
+                if (ip.empty() == dev.empty())
+                    return HttpResponse::error(400, "exactly one of ip or device_id required");
+                bool ok = false;
+                if (!ip.empty()) {
+                    ok = ir_engine->release_ip(ip, ir_actor(req));
+                } else {
+                    try { ok = ir_engine->release_device(std::stoi(dev), ir_actor(req)); }
+                    catch (...) { return HttpResponse::error(400, "device_id is not valid"); }
+                }
+                if (!ok) return HttpResponse::error(404, "nothing to release");
+                return HttpResponse::json("{\"ok\":true}");
+            });
+
+            // Body: {"action":"engage"} or {"action":"release"}. Stopping the
+            // automation takes an analyst; letting it act again takes an admin.
+            rest_server->post("/api/ir/kill-switch", [ir_actor](const HttpRequest& req) {
+                if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
+                const std::string action = json_field(req.body, "action");
+                if (action == "engage") {
+                    if (!rbac_require(req, Role::ANALYST))
+                        return HttpResponse::error(403, "analyst role required");
+                    const bool saved = ir_engine->engage_kill_switch(ir_actor(req));
+                    return HttpResponse::json(std::string("{\"kill_switch\":true,\"survives_restart\":")
+                        + (saved ? "true" : "false") + "}");
+                }
+                if (action == "release") {
+                    if (!rbac_require(req, Role::ADMIN))
+                        return HttpResponse::error(403, "admin role required");
+                    if (!ir_engine->release_kill_switch(ir_actor(req)))
+                        return HttpResponse::error(500, "could not remove the kill switch file; still engaged");
+                    return HttpResponse::json("{\"kill_switch\":false}");
+                }
+                return HttpResponse::error(400, "action must be engage or release");
             });
 
             // --- Phase 15: Correlated incidents endpoint ---
