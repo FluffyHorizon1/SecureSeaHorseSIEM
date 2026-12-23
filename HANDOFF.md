@@ -6,7 +6,7 @@ Phase: Unreleased — fixes after v5.1.2   Base: main @ 1587137   Built: 2026-12
 - baseline: a report whose counters went backwards, or that arrives more than 2x the device's usual report interval after the previous one, only re-seeds the counters; the volume and ratio baselines are not fed and the classifier skips those checks for it (`DeviceBaseline::net_comparable`).
 - classifier: `RST`, `nmap|masscan|zmap`, `fingerprint` and `syncookies` match only as whole tokens; `RST`, `fingerprint` and `syncookies` case-sensitively.
 - ml: the isolation forest gets bytes per second over the report interval (`counter_rate_per_s()` in `ml_anomaly.h`) instead of the cumulative interface counters.
-- This file (remove before merge).
+- This file (remove before merge). The message of the commit that added it speaks of five fixes and a z-score fix; that fix was taken out before the branch was pushed, so there are four. See the first item under "Not done / watch out".
 
 ## Why
 - **Every healthy agent was a "C2 beacon".** `detect_c2_beaconing()` took the coefficient of variation of the time between one agent's telemetry reports. That interval is the agent's own fixed `sleep_for(2000 ms)`, so after the 20-report warm-up nearly every report of every healthy agent raised `c2_beaconing/c2_periodic_beacon` (high), which was stored, sent to incident response and fed to the correlator. Nothing an attacker does is needed; installing the agent is enough. The tuning advice (raise `cls_c2_jitter_max`) made it worse.
