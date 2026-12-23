@@ -262,24 +262,27 @@ inline void make_private(const std::string& path) {
 
 // Create the directory that will hold an RBAC store file. On POSIX every
 // directory created here is 0700 whatever the umask; one that already exists
-// keeps its mode. Returns false if the directory is still missing.
+// keeps its mode. Windows creates it as before, with create_directories(),
+// which starts below the root name (a drive or \\server\share root cannot
+// itself be created). Returns false if the directory is still missing.
 inline bool rbac_ensure_parent_dir(const std::string& file_path) {
     std::error_code ec;
     const std::filesystem::path parent = std::filesystem::path(file_path).parent_path();
     if (parent.empty() || std::filesystem::is_directory(parent, ec)) return true;
+#ifdef _WIN32
+    std::filesystem::create_directories(parent, ec);
+    return std::filesystem::is_directory(parent, ec);
+#else
     std::filesystem::path cur;
     for (const auto& part : parent) {
         cur /= part;
         if (std::filesystem::is_directory(cur, ec)) continue;
-#ifdef _WIN32
-        const bool made = std::filesystem::create_directory(cur, ec);
-#else
         const bool made = ::mkdir(cur.c_str(), 0700) == 0;
         if (made) ::chmod(cur.c_str(), 0700);   // the umask may have cut owner bits
-#endif
         if (!made && !std::filesystem::is_directory(cur, ec)) return false;
     }
     return true;
+#endif
 }
 
 // =============================================================================
