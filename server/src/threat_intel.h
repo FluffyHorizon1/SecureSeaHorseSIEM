@@ -11,8 +11,9 @@
 // SecureSeaHorse SIEM -- Phase 5: Threat Intelligence Feed Engine
 // =============================================================================
 // Provides:
-//   - Indicator of Compromise (IoC) matching: IPs, domains, hashes, user agents
-//   - CSV feed loading with configurable format
+//   - Indicator of Compromise (IoC) matching: IPv4 addresses and ranges,
+//     domains, hashes, URLs, email addresses
+//   - CSV feed loading; lines the matcher cannot use are skipped and logged
 //   - O(1) hash-map lookups per IoC type
 //   - Auto-reload: detects file modification and reloads without restart
 //   - MITRE ATT&CK tagging on every IoC match
@@ -35,6 +36,7 @@
 #include <filesystem>
 #include <functional>
 #include <atomic>
+#include <iostream>
 
 namespace fs = std::filesystem;
 
@@ -42,13 +44,14 @@ namespace fs = std::filesystem;
 // IoC TYPES
 // =============================================================================
 enum class IoCType {
-    IoC_IP,     // IPv4 or IPv6
+    IoC_IP,     // IPv4 address (agents report IPv4; logs are searched for IPv4)
     IoC_DOMAIN,         // FQDN or subdomain
     IoC_HASH,      // MD5, SHA1, SHA256
-    IoC_UA,     // HTTP user-agent string
+    IoC_UA,     // HTTP user-agent string (not matched; rejected at load)
     IoC_URL,            // Full URL pattern
     IoC_EMAIL,          // Email address
-    IoC_CIDR,           // IP range (e.g. 10.0.0.0/8) -- matched via prefix
+    IoC_CIDR,           // IPv4 range (e.g. 10.0.0.0/8) -- matched via prefix
+    IoC_UNKNOWN,        // Unrecognised type string (rejected at load)
 };
 
 inline std::string ioc_type_str(IoCType t) {
@@ -74,7 +77,7 @@ inline IoCType parse_ioc_type(const std::string& s) {
     if (lower == "url") return IoCType::IoC_URL;
     if (lower == "email") return IoCType::IoC_EMAIL;
     if (lower == "cidr") return IoCType::IoC_CIDR;
-    return IoCType::IoC_IP;  // Default fallback
+    return IoCType::IoC_UNKNOWN;
 }
 
 // =============================================================================
@@ -104,16 +107,55 @@ struct IoCMatch {
 // =============================================================================
 // CIDR HELPER -- Check if an IP falls within a CIDR range
 // =============================================================================
+// Dotted-quad IPv4: four decimal octets 0-255 and nothing else.
+inline bool parse_ipv4(const std::string& s, uint32_t& out) {
+    uint32_t value = 0;
+    size_t i = 0;
+    for (int octet = 0; octet < 4; ++octet) {
+        if (octet > 0) {
+            if (i >= s.size() || s[i] != '.') return false;
+            ++i;
+        }
+        uint32_t part = 0;
+        size_t digits = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            if (++digits > 3) return false;
+            part = part * 10 + static_cast<uint32_t>(s[i] - '0');
+            ++i;
+        }
+        if (digits == 0 || part > 255) return false;
+        value = (value << 8) | part;
+    }
+    if (i != s.size()) return false;
+    out = value;
+    return true;
+}
+
+// 0 when `ip` is not a dotted-quad IPv4 address.
 inline uint32_t ip_to_uint32(const std::string& ip) {
     uint32_t result = 0;
-    int octets[4] = {0};
-    if (sscanf(ip.c_str(), "%d.%d.%d.%d", &octets[0], &octets[1], &octets[2], &octets[3]) == 4) {
-        result = (static_cast<uint32_t>(octets[0]) << 24) |
-                 (static_cast<uint32_t>(octets[1]) << 16) |
-                 (static_cast<uint32_t>(octets[2]) << 8)  |
-                 static_cast<uint32_t>(octets[3]);
+    return parse_ipv4(ip, result) ? result : 0;
+}
+
+// "a.b.c.d/len" with len 0-32, or a bare "a.b.c.d" (a /32).
+inline bool parse_ipv4_cidr(const std::string& s, uint32_t& network, uint32_t& mask) {
+    const size_t slash = s.find('/');
+    uint32_t net = 0;
+    if (!parse_ipv4(s.substr(0, slash), net)) return false;
+    int prefix_len = 32;
+    if (slash != std::string::npos) {
+        const std::string len = s.substr(slash + 1);
+        if (len.empty() || len.size() > 2) return false;
+        prefix_len = 0;
+        for (char c : len) {
+            if (c < '0' || c > '9') return false;
+            prefix_len = prefix_len * 10 + (c - '0');
+        }
+        if (prefix_len > 32) return false;
     }
-    return result;
+    network = net;
+    mask = (prefix_len == 0) ? 0u : (~0u << (32 - prefix_len));
+    return true;
 }
 
 struct CidrRange {
@@ -126,31 +168,85 @@ inline bool ip_in_cidr(uint32_t ip, const CidrRange& cidr) {
     return (ip & cidr.mask) == (cidr.network & cidr.mask);
 }
 
-inline CidrRange parse_cidr(const std::string& cidr_str, const IoCEntry& entry) {
+// False (and `out` untouched) when `cidr_str` is not an IPv4 range.
+inline bool parse_cidr(const std::string& cidr_str, const IoCEntry& entry, CidrRange& out) {
     CidrRange range;
     range.entry = entry;
-    range.network = 0;
-    range.mask = 0;
+    if (!parse_ipv4_cidr(cidr_str, range.network, range.mask)) return false;
+    out = range;
+    return true;
+}
 
-    size_t slash = cidr_str.find('/');
-    if (slash == std::string::npos) {
-        range.network = ip_to_uint32(cidr_str);
-        range.mask = 0xFFFFFFFF;  // /32
-    } else {
-        range.network = ip_to_uint32(cidr_str.substr(0, slash));
-        int prefix_len = 32;  // Safe default if parse fails
-        try {
-            prefix_len = std::stoi(cidr_str.substr(slash + 1));
-        } catch (...) {
-            prefix_len = 32;
-        }
-        if (prefix_len >= 0 && prefix_len <= 32) {
-            range.mask = (prefix_len == 0) ? 0 : (~0u << (32 - prefix_len));
-        } else {
-            range.mask = 0xFFFFFFFF;
-        }
+// =============================================================================
+// LOAD-TIME CHECK -- Entries that are not loaded
+// =============================================================================
+// Returns why `e` is not loaded ("" when it is). Such entries are not
+// stored: load_feed() reports the line and skips it.
+//   - user agents are not matched: the text checked against feeds is an
+//     auth-log or syslog line or a Windows logon event, and the agents
+//     collect no web or proxy logs, which is where user agents appear;
+//   - ip / cidr: agents report IPv4 addresses and log text is searched for
+//     IPv4 only, so anything that is not an IPv4 address or range is useless,
+//     and a malformed range must not become one anchored at 0.0.0.0;
+//   - the other types are exact keys compared with tokens that never contain
+//     blanks, so a value with a space or tab cannot match (typically a
+//     trailing "# note", which is no longer stripped).
+// =============================================================================
+inline std::string ioc_unusable_reason(const IoCEntry& e) {
+    uint32_t network = 0, mask = 0;
+    switch (e.type) {
+        case IoCType::IoC_UNKNOWN:
+            return "unknown indicator type (use ip, cidr, domain, hash, url or email)";
+        case IoCType::IoC_UA:
+            return "user-agent indicators are not matched (agents do not send web or proxy logs)";
+        case IoCType::IoC_IP:
+            if (parse_ipv4(e.value, network)) return "";
+            if (e.value.find(':') != std::string::npos) return "IPv6 indicators are not matched (IPv4 only)";
+            if (e.value.find('/') != std::string::npos) return "not an IPv4 address (use type cidr for a range)";
+            return "not an IPv4 address";
+        case IoCType::IoC_CIDR:
+            if (parse_ipv4_cidr(e.value, network, mask)) return "";
+            if (e.value.find(':') != std::string::npos) return "IPv6 ranges are not matched (IPv4 only)";
+            return "not an IPv4 range a.b.c.d/0-32";
+        case IoCType::IoC_DOMAIN:
+        case IoCType::IoC_HASH:
+        case IoCType::IoC_URL:
+        case IoCType::IoC_EMAIL:
+            break;
     }
-    return range;
+    if (e.value.find_first_of(" \t") != std::string::npos)
+        return "value contains a space or tab ('#' only starts a comment at the start of a line)";
+    return "";
+}
+
+// Feed text quoted in a log line: printable ASCII only, at most 64 bytes.
+inline std::string feed_log_text(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (out.size() >= 64) { out += "..."; break; }
+        out += (c >= 0x20 && c <= 0x7e) ? c : '?';
+    }
+    return out;
+}
+
+// =============================================================================
+// DOMAIN MATCH KEYS -- The feed keys a host name can match
+// =============================================================================
+// A domain indicator matches that domain and every subdomain of it, so a
+// lowercased host name can only match the name itself or one of its parent
+// domains, most specific first:
+//   "a.evil.com" -> "a.evil.com", "evil.com", "com"
+// IoCStore::lookup_domain() probes exactly these keys: one hash lookup per
+// label, however many domains are loaded.
+// =============================================================================
+inline std::vector<std::string> domain_match_keys(const std::string& name) {
+    std::vector<std::string> keys;
+    if (name.empty()) return keys;
+    keys.push_back(name);
+    for (size_t dot = name.find('.'); dot != std::string::npos; dot = name.find('.', dot + 1)) {
+        if (dot + 1 < name.size()) keys.push_back(name.substr(dot + 1));
+    }
+    return keys;
 }
 
 // =============================================================================
@@ -168,41 +264,72 @@ struct FeedFile {
 // =============================================================================
 class IoCStore {
 public:
+    /// Receives one message per feed line that was not loaded.
+    using LogFn = std::function<void(const std::string&)>;
+
     IoCStore() = default;
 
     // -------------------------------------------------------------------------
     // LOAD: Parse a CSV feed file into the store
     // -------------------------------------------------------------------------
     // CSV format: type|value|severity|description|mitre_id|tags
-    // Lines starting with # are comments. Empty lines are skipped.
-    // Pipe-delimited (same as rules.conf) for consistency.
+    // Lines starting with # are comments ('#' anywhere else is data). Empty
+    // lines are skipped. Pipe-delimited (same as rules.conf) for consistency.
+    // A line that cannot be loaded (see ioc_unusable_reason) is reported
+    // through `log` (empty = stderr) and skipped.
     // -------------------------------------------------------------------------
-    size_t load_feed(const std::string& path, const std::string& feed_name) {
+    size_t load_feed(const std::string& path, const std::string& feed_name,
+                     const LogFn& log = {}) {
         std::ifstream file(path);
         if (!file.is_open()) return 0;
 
         size_t loaded = 0;
+        size_t skipped = 0;
+        size_t line_num = 0;
         std::string line;
+        const std::string file_name = fs::path(path).filename().string();
 
         // Safety caps to prevent memory exhaustion from malformed or
         // malicious feed files.
         const size_t MAX_ENTRIES_PER_FEED = 5'000'000;
         const size_t MAX_LINE_LEN = 8192;
         const size_t MAX_FIELD_LEN = 2048;
+        // Skipped lines are listed up to this many per file, then counted,
+        // so a broken feed cannot flood the log on every reload.
+        const size_t MAX_LISTED_SKIPS = 10;
+
+        auto report = [&log](const std::string& msg) {
+            if (log) log(msg);
+            else std::cerr << msg << "\n";
+        };
+        auto skip = [&](const std::string& why) {
+            if (++skipped <= MAX_LISTED_SKIPS)
+                report("[ThreatIntel] " + file_name + ":" + std::to_string(line_num)
+                       + " -- " + why + ". Skipping.");
+        };
 
         while (std::getline(file, line)) {
-            if (loaded >= MAX_ENTRIES_PER_FEED) break;
-            if (line.size() > MAX_LINE_LEN) continue;  // Skip absurdly long lines
+            ++line_num;
+            if (loaded >= MAX_ENTRIES_PER_FEED) {
+                report("[ThreatIntel] " + file_name + ": cap of "
+                       + std::to_string(MAX_ENTRIES_PER_FEED)
+                       + " indicators reached; remaining lines ignored.");
+                break;
+            }
+            if (line.size() > MAX_LINE_LEN) {
+                skip("line exceeds " + std::to_string(MAX_LINE_LEN) + " bytes");
+                continue;
+            }
 
-            // Strip comments and whitespace
-            size_t comment = line.find('#');
-            if (comment != std::string::npos) line = line.substr(0, comment);
+            // Strip whitespace; skip blank and comment lines. A '#' is a
+            // comment only as the first character: elsewhere it is data (a
+            // URL fragment, a description).
             size_t start = line.find_first_not_of(" \t\r\n");
             if (start == std::string::npos) continue;
             line.erase(0, start);
             size_t end = line.find_last_not_of(" \t\r\n");
             if (end != std::string::npos) line.resize(end + 1);
-            if (line.empty()) continue;
+            if (line.empty() || line[0] == '#') continue;
 
             // Parse pipe-delimited fields
             std::vector<std::string> fields;
@@ -219,8 +346,14 @@ public:
                 if (fields.size() > 16) break;  // Sanity cap on column count
             }
 
-            if (fields.size() < 2) continue;  // Need at least type + value
-            if (fields[1].empty()) continue;  // Empty indicator value
+            if (fields.size() < 2) {  // Need at least type + value
+                skip("expected type | value | severity | description | mitre_id | tags");
+                continue;
+            }
+            if (fields[1].empty()) {
+                skip("empty indicator value");
+                continue;
+            }
 
             IoCEntry entry;
             entry.type        = parse_ioc_type(fields[0]);
@@ -237,17 +370,30 @@ public:
             std::transform(entry.value.begin(), entry.value.end(),
                            entry.value.begin(), seahorse_ascii_tolower);
 
+            const std::string why = ioc_unusable_reason(entry);
+            if (!why.empty()) {
+                skip(feed_log_text(fields[0]) + " '" + feed_log_text(entry.value) + "': " + why);
+                continue;
+            }
             add(entry);
             loaded++;
         }
 
+        if (skipped > 0) {
+            report("[ThreatIntel] " + file_name + ": " + std::to_string(skipped) + " line(s) skipped"
+                   + (skipped > MAX_LISTED_SKIPS
+                          ? " (first " + std::to_string(MAX_LISTED_SKIPS) + " listed)" : std::string())
+                   + ", " + std::to_string(loaded) + " indicator(s) loaded.");
+        }
         return loaded;
     }
 
     // -------------------------------------------------------------------------
-    // ADD: Insert a single IoC entry
+    // ADD: Insert a single IoC entry. Returns false, storing nothing, for an
+    // entry that could never match (see ioc_unusable_reason).
     // -------------------------------------------------------------------------
-    void add(const IoCEntry& entry) {
+    bool add(const IoCEntry& entry) {
+        if (!ioc_unusable_reason(entry).empty()) return false;
         switch (entry.type) {
             case IoCType::IoC_IP:
                 ip_map_[entry.value] = entry;
@@ -258,19 +404,23 @@ public:
             case IoCType::IoC_HASH:
                 hash_map_[entry.value] = entry;
                 break;
-            case IoCType::IoC_UA:
-                ua_map_[entry.value] = entry;
-                break;
             case IoCType::IoC_URL:
                 url_map_[entry.value] = entry;
                 break;
             case IoCType::IoC_EMAIL:
                 email_map_[entry.value] = entry;
                 break;
-            case IoCType::IoC_CIDR:
-                cidr_ranges_.push_back(parse_cidr(entry.value, entry));
+            case IoCType::IoC_CIDR: {
+                CidrRange range;
+                if (!parse_cidr(entry.value, entry, range)) return false;
+                cidr_ranges_.push_back(range);
                 break;
+            }
+            case IoCType::IoC_UA:
+            case IoCType::IoC_UNKNOWN:
+                return false;
         }
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -298,17 +448,11 @@ public:
     bool lookup_domain(const std::string& domain, IoCEntry& out) const {
         std::string lower = domain;
         std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
-        // Exact match
-        auto it = domain_map_.find(lower);
-        if (it != domain_map_.end()) { out = it->second; return true; }
-        // Subdomain match: check if any feed domain is a suffix
-        for (const auto& [key, val] : domain_map_) {
-            if (lower.size() > key.size() &&
-                lower.substr(lower.size() - key.size()) == key &&
-                lower[lower.size() - key.size() - 1] == '.') {
-                out = val;
-                return true;
-            }
+        // Exact match, then each parent domain (subdomain match). One hash
+        // lookup per label; the domain map is never scanned.
+        for (const auto& key : domain_match_keys(lower)) {
+            auto it = domain_map_.find(key);
+            if (it != domain_map_.end()) { out = it->second; return true; }
         }
         return false;
     }
@@ -318,15 +462,6 @@ public:
         std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
         auto it = hash_map_.find(lower);
         if (it != hash_map_.end()) { out = it->second; return true; }
-        return false;
-    }
-
-    bool lookup_ua(const std::string& ua, IoCEntry& out) const {
-        std::string lower = ua;
-        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
-        for (const auto& [key, val] : ua_map_) {
-            if (lower.find(key) != std::string::npos) { out = val; return true; }
-        }
         return false;
     }
 
@@ -353,7 +488,6 @@ public:
         ip_map_.clear();
         domain_map_.clear();
         hash_map_.clear();
-        ua_map_.clear();
         url_map_.clear();
         email_map_.clear();
         cidr_ranges_.clear();
@@ -364,7 +498,7 @@ public:
     // -------------------------------------------------------------------------
     size_t total_count() const {
         return ip_map_.size() + domain_map_.size() + hash_map_.size() +
-               ua_map_.size() + url_map_.size() + email_map_.size() +
+               url_map_.size() + email_map_.size() +
                cidr_ranges_.size();
     }
 
@@ -376,7 +510,6 @@ private:
     std::unordered_map<std::string, IoCEntry> ip_map_;
     std::unordered_map<std::string, IoCEntry> domain_map_;
     std::unordered_map<std::string, IoCEntry> hash_map_;
-    std::unordered_map<std::string, IoCEntry> ua_map_;
     std::unordered_map<std::string, IoCEntry> url_map_;
     std::unordered_map<std::string, IoCEntry> email_map_;
     std::vector<CidrRange> cidr_ranges_;
@@ -393,8 +526,13 @@ public:
         int         reload_interval_s = 300;        // Check for feed updates every N seconds
     };
 
-    explicit ThreatIntelEngine(const Config& cfg)
-        : config_(cfg), last_reload_(std::chrono::steady_clock::now())
+    using LogFn = IoCStore::LogFn;
+
+    /// @param log  Where skipped feed lines are reported, on the first load
+    ///             and on every reload (server.cpp passes the server log;
+    ///             empty = stderr)
+    explicit ThreatIntelEngine(const Config& cfg, LogFn log = {})
+        : config_(cfg), log_(std::move(log)), last_reload_(std::chrono::steady_clock::now())
     {
         if (config_.enabled) {
             load_all_feeds();
@@ -549,6 +687,7 @@ public:
 
 private:
     Config config_;
+    LogFn log_;
     mutable std::shared_mutex rw_mutex_;  // Allows concurrent reads, exclusive writes
     IoCStore store_;
     std::vector<FeedFile> feed_files_;
@@ -701,7 +840,7 @@ private:
                 std::string path = entry.path().string();
                 std::string name = entry.path().stem().string();
 
-                size_t loaded = new_store.load_feed(path, name);
+                size_t loaded = new_store.load_feed(path, name, log_);
 
                 FeedFile ff;
                 ff.path = path;

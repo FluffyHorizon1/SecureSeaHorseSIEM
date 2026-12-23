@@ -56,6 +56,11 @@ bytes.
 
 User rules in `server/config/rules.conf` (pipe-delimited
 `name|severity|category|pattern`) override a built-in of the same name.
+The pattern is everything after the third `|`, so it can contain `|`
+(alternation). A line that does not load (missing field, unknown severity,
+oversized pattern, or a pattern that does not compile) is skipped with a
+warning in the server log and is not counted as a user rule; a rule of the
+same name stays active.
 The shipped `rules.conf` is comments and examples only; no extra user rules
 are active unless an operator adds them.
 
@@ -170,13 +175,22 @@ log text, not a packet capture TAP.
 ### 2.6 Threat intelligence
 
 `server/src/threat_intel.h` (`ThreatIntelEngine::match`). Matches the agent
-client IP and IPs / domains / hashes / URLs / user-agents / email / CIDR
-extracted from `raw_log_chunk` against loaded feeds
-(`server/src/server.cpp` loads configured feeds). The loader only reads
+client IP and IPv4 addresses (against `ip` and `cidr` entries) / domains /
+hashes / URLs / email addresses extracted from `raw_log_chunk` against
+loaded feeds (`server/src/server.cpp` loads configured feeds). A domain
+entry also matches its subdomains. The loader only reads
 **`.csv` files** and the format is **pipe-delimited**
 `type|value|severity|description|mitre_id|tags` (`server/src/threat_intel.h`).
-It is not a JSON loader, despite `server/config/feeds/README.md` mentioning
-“CSV/JSON”. The shipped `feeds/` directory has that README only — **no
+It is not a JSON loader; `server/config/feeds/README.md` describes the
+format. A line is a comment only if it starts with `#`. Lines the matcher
+could never use are skipped with a warning in the server log instead of
+being loaded: unknown types, `ip` / `cidr` values that are not IPv4 (IPv6
+is not matched: agents report IPv4 addresses and log text is searched for
+IPv4 only), and `useragent` entries. User agents are not matched: the text
+checked against feeds is an auth-log or syslog line or a Windows logon
+event, and no agent source collects the web or proxy logs where user
+agents appear.
+The shipped `feeds/` directory has that README only — **no
 indicator files ship**, so a default install matches nothing until an
 operator adds CSVs. Types: `IoCType` in the header. Machine name and OS
 user are accepted by the API but reserved and unused.
