@@ -1,0 +1,8 @@
+FIM|7|100|2
+/etc/passwd|aa|10|20
+C:/Users/bob/AppData/Roaming/x.lnk|aa|10|20
+FIM_END
+FIM|7|200|2
+/etc/passwd|ab|10|21
+C:/Windows/System32/config/SAM|aa|10|20
+FIM_END
