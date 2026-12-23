@@ -191,6 +191,51 @@ int main() {
         gated_attempt(ips, "198.51.100.8", users, "frank", 3, wrong);
         CHECK(ips.retry_after_ms("198.51.100.8", 4) > 0);    // third failure locks it
     }
+    {   // a success while other attempts for the same user are still running:
+        // they keep their reservations, so the budget is not handed out twice
+        FailureThrottle t(c);                         // 3 per key
+        CHECK(t.try_begin("grace", 0) == 0);
+        CHECK(t.try_begin("grace", 0) == 0);
+        CHECK(t.try_begin("grace", 0) == 0);          // three in flight
+        t.finish("grace", 1, false);                  // one of them had the password
+        t.record_success("grace");
+        CHECK(t.tracked_keys() == 1);                 // two still in flight: entry kept
+        CHECK(t.try_begin("grace", 2) == 0);          // one slot came back ...
+        CHECK(t.try_begin("grace", 2) > 0);           // ... not a fresh budget of three
+        t.finish("grace", 3, true);
+        t.finish("grace", 3, true);
+        CHECK(t.retry_after_ms("grace", 4) == 0);     // two failures since the success
+        t.finish("grace", 5, true);                   // the third locks the key
+        CHECK(t.retry_after_ms("grace", 6) > 0);
+    }
+    {   // the same through gated_attempt: a correct password arriving in the
+        // middle of a burst does not hand the burst a new budget
+        FailureThrottle users(c);                     // 3 per user
+        FailureThrottle::Config ci = c; ci.max_failures = 100;
+        FailureThrottle ips(ci);
+        const std::string ip = "198.51.100.9", user = "heidi";
+        bool extra_admitted = false, over_budget_admitted = true;
+        auto right = [] { return true; };
+        auto wrong = [] { return false; };
+        // Two wrong-password checks are in flight (the lambdas below stand
+        // for the password hash) when a third request has the password.
+        const GatedAttempt outer = gated_attempt(ips, ip, users, user, 10, [&] {
+            gated_attempt(ips, ip, users, user, 11, [&] {
+                CHECK(gated_attempt(ips, ip, users, user, 12, right).ok);
+                // Still two in flight: one more may start, a second may not.
+                extra_admitted = gated_attempt(ips, ip, users, user, 13, [&] {
+                    over_budget_admitted = gated_attempt(ips, ip, users, user, 14, wrong).admitted;
+                    return false;
+                }).admitted;
+                return false;
+            });
+            return false;
+        });
+        CHECK(outer.admitted && !outer.ok);
+        CHECK(extra_admitted);
+        CHECK(!over_budget_admitted);
+        CHECK(users.retry_after_ms(user, 20) > 0);    // three failures after the success: locked
+    }
     {   // a check that throws counts as a failure for both keys
         FailureThrottle users(c);
         FailureThrottle ips(c);

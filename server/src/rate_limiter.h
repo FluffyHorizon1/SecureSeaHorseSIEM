@@ -19,7 +19,8 @@
 //     it as a failure or releases it. Asking retry_after_ms() and recording
 //     the failure after the check lets concurrent callers all pass the test
 //     first -- use gated_attempt() below, which also handles two keys.
-//   * record_success(): clears the key's failure history.
+//   * record_success(): clears the key's failure history; attempts still in
+//     progress keep their reservations.
 //   * max_failures == 0 disables the throttle (always allowed).
 //   * Memory is bounded by max_keys: expired entries are swept first, then the
 //     least-recently-seen entry is evicted.
@@ -94,9 +95,16 @@ public:
         if (failed) fail_locked(it->second, now_ms);
     }
 
+    // A correct credential clears the key's failure history. Attempts that
+    // are still in progress keep their reservations: dropping the entry
+    // under them would admit a full new budget while they are still running.
     void record_success(const std::string& key) {
         std::lock_guard<std::mutex> g(m_);
-        map_.erase(key);
+        auto it = map_.find(key);
+        if (it == map_.end()) return;
+        if (it->second.pending == 0) { map_.erase(it); return; }
+        it->second.fails.clear();
+        it->second.locked_until = 0;
     }
 
     size_t tracked_keys() const {
@@ -211,6 +219,7 @@ GatedAttempt gated_attempt(FailureThrottle& ip_throttle, const std::string& ip_k
     }
     if (r.ok) {
         ip_throttle.finish(ip_key, now_ms, false);
+        user_throttle.finish(user_key, now_ms, false);   // release this attempt's slot first
         user_throttle.record_success(user_key);
     } else {
         ip_throttle.finish(ip_key, now_ms, true);
