@@ -32,6 +32,9 @@
 #include <sstream>
 #include <algorithm>
 #include <numeric>
+#include <iomanip>
+
+#include "event_names.h"
 
 // =============================================================================
 // NETWORK FINDING -- Output from deep inspection
@@ -40,7 +43,7 @@ struct NetworkFinding {
     int32_t     device_id     = 0;
     int64_t     timestamp_ms  = 0;
     std::string machine_ip;
-    std::string category;       // "dns_tunnel","dga","proto_anomaly","syn_flood","entropy"
+    std::string category;       // seahorse::category: "dns_tunnel","dga","proto_anomaly","syn_flood","entropy"
     std::string severity;       // "low","medium","high","critical"
     std::string mitre_id;
     std::string description;
@@ -77,7 +80,7 @@ public:
             NetworkFinding f;
             f.device_id = device_id; f.machine_ip = machine_ip;
             f.timestamp_ms = current_ms();
-            f.category = "dga"; f.severity = conf > 0.7 ? "high" : "medium";
+            f.category = seahorse::category::kDga; f.severity = conf > 0.7 ? "high" : "medium";
             f.mitre_id = "T1568.002"; f.confidence = conf;
             f.indicator = domain;
             f.description = "Possible DGA domain detected (entropy=" + fmt(entropy, 2)
@@ -93,7 +96,7 @@ public:
             NetworkFinding f;
             f.device_id = device_id; f.machine_ip = machine_ip;
             f.timestamp_ms = current_ms();
-            f.category = "dns_tunnel"; f.severity = conf > 0.7 ? "high" : "medium";
+            f.category = seahorse::category::kDnsTunnel; f.severity = conf > 0.7 ? "high" : "medium";
             f.mitre_id = "T1071.004"; f.confidence = conf;
             f.indicator = domain;
             f.description = "Possible DNS tunneling (labels=" + std::to_string(label_count)
@@ -113,7 +116,7 @@ public:
                     NetworkFinding f;
                     f.device_id = device_id; f.machine_ip = machine_ip;
                     f.timestamp_ms = current_ms();
-                    f.category = "dga"; f.severity = "medium";
+                    f.category = seahorse::category::kDga; f.severity = "medium";
                     f.mitre_id = "T1568.002"; f.confidence = 0.5;
                     f.indicator = domain;
                     f.description = "Suspicious TLD with high entropy: " + tld;
@@ -232,7 +235,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "proto_anomaly"; f.severity = "medium";
+                f.category = seahorse::category::kProtoAnomaly; f.severity = "medium";
                 f.mitre_id = "T1190"; f.confidence = 0.6;
                 f.indicator = (*it)[1].str();
                 f.description = "Unusual HTTP method: " + f.indicator;
@@ -252,7 +255,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "proto_anomaly"; f.severity = "medium";
+                f.category = seahorse::category::kProtoAnomaly; f.severity = "medium";
                 f.mitre_id = "T1071.001"; f.confidence = 0.5;
                 f.indicator = (*it)[1].str();
                 f.description = "Suspicious user agent in logs: " + f.indicator;
@@ -271,7 +274,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "proto_anomaly"; f.severity = "high";
+                f.category = seahorse::category::kProtoAnomaly; f.severity = "high";
                 f.mitre_id = "T1132.001"; f.confidence = 0.65;
                 f.indicator = (*it)[0].str().substr(0, 60);
                 f.description = "Base64-encoded data in URL parameter (possible data encoding)";
@@ -290,7 +293,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "proto_anomaly"; f.severity = "high";
+                f.category = seahorse::category::kProtoAnomaly; f.severity = "high";
                 f.mitre_id = "T1190"; f.confidence = 0.7;
                 f.indicator = (*it)[2].str().substr(0, 80) + "...";
                 f.description = "Unusually long URL (" + std::to_string((*it)[2].str().size())
@@ -352,7 +355,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "syn_flood"; f.severity = "high";
+                f.category = seahorse::category::kSynFlood; f.severity = "high";
                 f.mitre_id = "T1498.001"; f.confidence = std::min(1.0, ratio);
                 f.description = "High half-open connection ratio (" + fmt(ratio * 100, 1) + "%)";
                 findings.push_back(std::move(f));
@@ -366,7 +369,7 @@ public:
                 NetworkFinding f;
                 f.device_id = device_id; f.machine_ip = ip;
                 f.timestamp_ms = current_ms();
-                f.category = "proto_anomaly"; f.severity = "medium";
+                f.category = seahorse::category::kProtoAnomaly; f.severity = "medium";
                 f.mitre_id = "T1046"; f.confidence = std::min(1.0, rst_ratio);
                 f.description = "High RST ratio (" + fmt(rst_ratio * 100, 1) + "%) -- possible scan activity";
                 findings.push_back(std::move(f));
@@ -410,13 +413,13 @@ public:
 
         // High entropy (>7.0 for 8-bit) suggests encryption/compression
         if (entropy > 7.2 && data.size() > 128) {
-            f.category = "entropy"; f.severity = "high";
+            f.category = seahorse::category::kEntropy; f.severity = "high";
             f.mitre_id = "T1573.001"; f.confidence = std::min(1.0, (entropy - 6.5) * 0.5);
             f.description = "High payload entropy (" + fmt(entropy, 2)
                 + " bits/byte, " + std::to_string(data.size())
                 + " bytes) -- possible encrypted C2 channel";
         } else if (entropy > 6.5 && data.size() > 256) {
-            f.category = "entropy"; f.severity = "medium";
+            f.category = seahorse::category::kEntropy; f.severity = "medium";
             f.mitre_id = "T1132"; f.confidence = std::min(1.0, (entropy - 6.0) * 0.3);
             f.description = "Elevated payload entropy (" + fmt(entropy, 2)
                 + " bits/byte) -- possible data encoding";

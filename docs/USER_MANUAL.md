@@ -675,6 +675,8 @@ Seven built-in playbooks map detection events to automated response actions:
 | `fim_critical_quarantine` | FIM (critical) | Log + Quarantine |
 | `general_log` | Any medium+ | Log |
 
+Brute force, C2 beacon and data exfiltration are the traffic classifier's `bruteforce`, `c2_beaconing` and `exfiltration` detections. Playbooks match the source and category names in `server/src/event_names.h`. Block IP and rate limit act only on one IPv4 or IPv6 host address that is not loopback or unspecified (the IoC value when the incident has one, otherwise the device's address; a correlation incident carries the address of its device when only one device is involved), and quarantine only on a device id. When an incident has none, for example a domain or hash IoC or a correlation incident that spans several devices, that action is refused; the refusal is logged and recorded in `/api/ir/actions` with `success: false`.
+
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 
 ### 7.7 Agent Fleet Management (Phase 9)
@@ -717,8 +719,8 @@ The server-side correlation engine links events across multiple devices and time
 | `fim_and_c2` | File modification + C2 communication | Single device | 10min |
 | `multi_device_campaign` | Multiple high-severity events across devices | Cross-device | 5min |
 | `privesc_suspicious_proc` | Privilege escalation + suspicious process | Single device | 5min |
-| `scan_then_exploit` | Port scan followed by exploitation | Cross-device | 10min |
 | `dns_tunnel_exfil` | DNS tunneling + exfiltration | Single device | 15min |
+| `auth_brute_force` | 3 failed logons from forwarded auth logs | Single device | 1min |
 
 Correlated incidents are assigned IDs, tracked as active/resolved, and available via `/api/correlations`.
 
