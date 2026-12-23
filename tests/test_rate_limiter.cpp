@@ -1,9 +1,41 @@
 // Tests for FailureThrottle (login brute-force protection). The clock is
-// injected, so no sleeping.
+// injected, so no sleeping -- except in the race below, where a short sleep
+// stands in for the PBKDF2 hash.
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 #include "test_util.h"
 #include "rate_limiter.h"
 #include "rest_server.h"
+
+// `n` threads released together, each making one login attempt with a wrong
+// password through gated_attempt() (the /api/auth/login sequence). Returns
+// how many attempts reached the password check.
+static int race_wrong_passwords(FailureThrottle& users, FailureThrottle& ips,
+                                int n, bool one_username) {
+    std::atomic<int> checked{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    for (int k = 0; k < n; ++k) {
+        const std::string user = one_username ? std::string("admin@example.test")
+                                              : "user" + std::to_string(k) + "@example.test";
+        threads.emplace_back([&users, &ips, &checked, &go, user] {
+            while (!go.load()) std::this_thread::yield();
+            gated_attempt(ips, "203.0.113.5", users, user, 1000, [&checked] {
+                ++checked;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                return false;
+            });
+        });
+    }
+    go = true;
+    for (auto& t : threads) t.join();
+    return checked.load();
+}
 
 int main() {
     std::printf("test_rate_limiter\n");
@@ -95,6 +127,156 @@ int main() {
     CHECK(FailureThrottle::normalize_key("Alice@Example.COM") == "alice@example.com");
     CHECK(FailureThrottle::normalize_key(std::string(500, 'A')).size() == 128);
     CHECK(FailureThrottle::normalize_key("") == "");
+
+    // ---- try_begin / finish: an attempt is reserved with the lock test -------
+    {
+        FailureThrottle t(c);                         // 3 failures, lockout 5000
+        CHECK(t.try_begin("a", 0) == 0);
+        CHECK(t.try_begin("a", 0) == 0);
+        CHECK(t.try_begin("a", 0) == 0);
+        CHECK(t.try_begin("a", 1) > 0);               // three in progress: budget taken
+        t.finish("a", 10, true);
+        t.finish("a", 11, true);
+        CHECK(t.try_begin("a", 12) > 0);              // two failed, one still in progress
+        t.finish("a", 12, true);                      // third failure: locked until 5012
+        CHECK(t.try_begin("a", 13) == 5012 - 13);
+        CHECK(t.retry_after_ms("a", 13) == 5012 - 13);
+        CHECK(t.try_begin("a", 5012) == 0);           // lock over: fresh budget
+    }
+    {   // a released reservation is not a failure
+        FailureThrottle t(c);
+        for (int i = 0; i < 10; ++i) {
+            CHECK(t.try_begin("ip", i) == 0);
+            t.finish("ip", i, false);
+        }
+        CHECK(t.retry_after_ms("ip", 20) == 0);
+    }
+    {   // disabled: everything is admitted and nothing is tracked
+        FailureThrottle::Config d = c; d.max_failures = 0;
+        FailureThrottle t(d);
+        for (int i = 0; i < 10; ++i) CHECK(t.try_begin("a", i) == 0);
+        CHECK(t.tracked_keys() == 0);
+    }
+
+    // ---- gated_attempt: the /api/auth/login sequence -------------------------
+    {   // sequential wrong passwords stop at the per-user limit
+        FailureThrottle users(c);                     // 3 per user
+        FailureThrottle::Config ci = c; ci.max_failures = 10;
+        FailureThrottle ips(ci);
+        int checks = 0;
+        auto wrong = [&checks] { ++checks; return false; };
+        for (int n = 0; n < 3; ++n)
+            CHECK(gated_attempt(ips, "198.51.100.7", users, "alice", 100 + n, wrong).admitted);
+        const GatedAttempt g = gated_attempt(ips, "198.51.100.7", users, "alice", 110, wrong);
+        CHECK(!g.admitted);
+        CHECK(g.retry_after_ms == 102 + 5000 - 110);  // locked from the third failure
+        CHECK(checks == 3);
+        // refusals by the user throttle do not use up the address's budget
+        for (int n = 0; n < 20; ++n) gated_attempt(ips, "198.51.100.7", users, "alice", 120 + n, wrong);
+        CHECK(checks == 3);
+        CHECK(ips.retry_after_ms("198.51.100.7", 200) == 0);
+        CHECK(gated_attempt(ips, "198.51.100.7", users, "bob", 200, wrong).admitted);
+    }
+    {   // success clears the user key and gives the address its slot back
+        FailureThrottle users(c);
+        FailureThrottle ips(c);                       // 3 per address
+        auto wrong = [] { return false; };
+        auto right = [] { return true; };
+        gated_attempt(ips, "198.51.100.8", users, "carol", 0, wrong);
+        gated_attempt(ips, "198.51.100.8", users, "dave", 1, wrong);
+        const GatedAttempt ok = gated_attempt(ips, "198.51.100.8", users, "erin", 2, right);
+        CHECK(ok.admitted && ok.ok);
+        CHECK(users.tracked_keys() == 2);             // carol and dave; erin cleared
+        CHECK(ips.retry_after_ms("198.51.100.8", 3) == 0);   // two failures, not three
+        gated_attempt(ips, "198.51.100.8", users, "frank", 3, wrong);
+        CHECK(ips.retry_after_ms("198.51.100.8", 4) > 0);    // third failure locks it
+    }
+    {   // a success while other attempts for the same user are still running:
+        // they keep their reservations, so the budget is not handed out twice
+        FailureThrottle t(c);                         // 3 per key
+        CHECK(t.try_begin("grace", 0) == 0);
+        CHECK(t.try_begin("grace", 0) == 0);
+        CHECK(t.try_begin("grace", 0) == 0);          // three in flight
+        t.finish("grace", 1, false);                  // one of them had the password
+        t.record_success("grace");
+        CHECK(t.tracked_keys() == 1);                 // two still in flight: entry kept
+        CHECK(t.try_begin("grace", 2) == 0);          // one slot came back ...
+        CHECK(t.try_begin("grace", 2) > 0);           // ... not a fresh budget of three
+        t.finish("grace", 3, true);
+        t.finish("grace", 3, true);
+        CHECK(t.retry_after_ms("grace", 4) == 0);     // two failures since the success
+        t.finish("grace", 5, true);                   // the third locks the key
+        CHECK(t.retry_after_ms("grace", 6) > 0);
+    }
+    {   // the same through gated_attempt: a correct password arriving in the
+        // middle of a burst does not hand the burst a new budget
+        FailureThrottle users(c);                     // 3 per user
+        FailureThrottle::Config ci = c; ci.max_failures = 100;
+        FailureThrottle ips(ci);
+        const std::string ip = "198.51.100.9", user = "heidi";
+        bool extra_admitted = false, over_budget_admitted = true;
+        auto right = [] { return true; };
+        auto wrong = [] { return false; };
+        // Two wrong-password checks are in flight (the lambdas below stand
+        // for the password hash) when a third request has the password.
+        const GatedAttempt outer = gated_attempt(ips, ip, users, user, 10, [&] {
+            gated_attempt(ips, ip, users, user, 11, [&] {
+                CHECK(gated_attempt(ips, ip, users, user, 12, right).ok);
+                // Still two in flight: one more may start, a second may not.
+                extra_admitted = gated_attempt(ips, ip, users, user, 13, [&] {
+                    over_budget_admitted = gated_attempt(ips, ip, users, user, 14, wrong).admitted;
+                    return false;
+                }).admitted;
+                return false;
+            });
+            return false;
+        });
+        CHECK(outer.admitted && !outer.ok);
+        CHECK(extra_admitted);
+        CHECK(!over_budget_admitted);
+        CHECK(users.retry_after_ms(user, 20) > 0);    // three failures after the success: locked
+    }
+    {   // a check that throws counts as a failure for both keys
+        FailureThrottle users(c);
+        FailureThrottle ips(c);
+        // volatile: a check the optimiser can prove always throws would make
+        // the code after it unreachable, which MSVC /W4 reports (C4702).
+        volatile bool hash_fails = true;
+        auto boom = [&hash_fails]() -> bool {
+            if (hash_fails) throw std::runtime_error("hash failed");
+            return true;
+        };
+        int thrown = 0;
+        for (int n = 0; n < 3; ++n) {
+            try {
+                gated_attempt(ips, "198.51.100.9", users, "gina", n, boom);
+            } catch (const std::runtime_error&) { ++thrown; }
+        }
+        CHECK(thrown == 3);
+        CHECK(users.retry_after_ms("gina", 3) > 0);
+        CHECK(ips.retry_after_ms("198.51.100.9", 3) > 0);
+    }
+
+    // ---- concurrent attempts cannot all pass the lock test -------------------
+    // The handler used to ask retry_after_ms(), hash the password, and only
+    // then record the failure, so requests that arrived together all passed
+    // the test before the first failure was recorded.
+    {
+        FailureThrottle::Config cu;                   // shipped: 5 per user
+        FailureThrottle::Config ci = cu; ci.max_failures = 30;   // 30 per address
+        {
+            FailureThrottle users(cu), ips(ci);
+            const int checked = race_wrong_passwords(users, ips, 64, true);
+            std::printf("    64 concurrent logins, one username: %d password checks (limit 5)\n", checked);
+            CHECK(checked <= 5);
+        }
+        {
+            FailureThrottle users(cu), ips(ci);
+            const int checked = race_wrong_passwords(users, ips, 64, false);
+            std::printf("    64 concurrent logins, one address: %d password checks (limit 30)\n", checked);
+            CHECK(checked <= 30);
+        }
+    }
 
     // ---- parse_trusted_proxies ------------------------------------------------
     {

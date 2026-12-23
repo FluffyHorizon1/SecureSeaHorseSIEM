@@ -226,14 +226,6 @@ static std::string generate_strong_password(size_t len = 24) {
     return out;
 }
 
-// Phase 31: create the parent directory of a store file so first-run writes land.
-static void ensure_parent_dir(const std::string& file_path) {
-    try {
-        auto parent = std::filesystem::path(file_path).parent_path();
-        if (!parent.empty()) std::filesystem::create_directories(parent);
-    } catch (...) { /* best effort */ }
-}
-
 // Phase 31: RBAC gate for a route. With RBAC disabled the legacy bearer-token
 // check in RestServer already applies, so this returns true (no double gate).
 static bool rbac_require(const HttpRequest& req, Role need);  // defined after globals
@@ -1586,10 +1578,19 @@ int main(int argc, char* argv[]) {
 
         // --- Admin bootstrap: create the first admin and exit (review 4.5). ---
         if (!cli.create_admin_email.empty()) {
-            ensure_parent_dir(rc.users_file);
-            ensure_parent_dir(rc.tenants_file);
-            ensure_parent_dir(rc.audit_log);
+            // New directories are 0700 on POSIX (rbac.h); a failure shows up
+            // as create_user() returning false below.
+            rbac_ensure_parent_dir(rc.users_file);
+            rbac_ensure_parent_dir(rc.tenants_file);
+            rbac_ensure_parent_dir(rc.audit_log);
             rbac = std::make_unique<RbacManager>(rc);
+            if (rbac->store_unreadable()) {
+                std::cerr << "[ERROR] The RBAC store exists but this account cannot read it ("
+                          << rc.users_file << ", " << rc.tenants_file << "). Nothing was changed.\n"
+                             "        Run --create-admin as the account that owns the store, "
+                             "or fix its owner and mode first.\n";
+                return 1;
+            }
             std::string tenant = conf.get("rbac_default_tenant", "default");
             rbac->create_tenant(tenant, "Default Tenant");   // no-op if it exists
             std::string pw = cli.admin_password;
@@ -1627,7 +1628,12 @@ int main(int argc, char* argv[]) {
                 "RBAC: ENABLED | users=" + std::to_string(rbac->user_count())
                 + " tenants=" + std::to_string(rbac->tenant_count())
                 + " token_ttl=" + std::to_string(rc.token_lifetime_s) + "s");
-            if (rbac->user_count() == 0)
+            if (rbac->store_unreadable())
+                logger->log(AsyncLogger::ERROR_LOG,
+                    "RBAC: the user or tenant store exists but cannot be read (" + rc.users_file
+                    + ", " + rc.tenants_file + "). Its accounts are not loaded. Check the owner "
+                    "and mode of the files and of their directory, then restart.");
+            else if (rbac->user_count() == 0)
                 logger->log(AsyncLogger::WARN,
                     "RBAC: no users exist. Bootstrap one: SeaHorseServer --create-admin <email>");
         } else {
@@ -2446,8 +2452,11 @@ int main(int argc, char* argv[]) {
 
             // --- Phase 20/31: authentication endpoints ---
             // Brute-force protection: failed logins are throttled per normalised
-            // username AND per peer IP. The lock is checked BEFORE the PBKDF2
-            // hash so a locked client cannot burn server CPU. 429 + Retry-After.
+            // username AND per peer IP. gated_attempt() reserves the attempt
+            // under both throttles BEFORE the PBKDF2 hash, in the same step as
+            // the lock check, so neither a locked client nor a burst of
+            // simultaneous requests gets more hashes than the limits. 429 +
+            // Retry-After.
             // Behind an unlisted reverse proxy the peer IP is the proxy's, hence
             // the higher per-IP threshold. Set rest_trusted_proxies to honour XFF.
             FailureThrottle::Config tu;
@@ -2465,6 +2474,10 @@ int main(int argc, char* argv[]) {
                 std::string p = json_field(req.body, "password");
                 if (u.empty() || p.empty())
                     return HttpResponse::error(400, "username+password required");
+                // No control bytes (a newline would split the audit record) and
+                // no more than kRbacFieldMax bytes, before any throttle or hash.
+                if (!rbac_username_acceptable(u))
+                    return HttpResponse::error(400, "invalid username");
 
                 // client_ip honours X-Forwarded-For only when the direct peer is
                 // in rest_trusted_proxies; otherwise it is the socket peer.
@@ -2474,21 +2487,16 @@ int main(int argc, char* argv[]) {
                 const std::string ukey = FailureThrottle::normalize_key(u);
                 const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-                const int64_t wait_ms = (std::max)(login_ip_throttle->retry_after_ms(ip, now_ms),
-                                                   login_user_throttle->retry_after_ms(ukey, now_ms));
-                if (wait_ms > 0) {
+                RbacManager::LoginResult res;
+                const GatedAttempt g = gated_attempt(*login_ip_throttle, ip, *login_user_throttle, ukey,
+                    now_ms, [&] { res = rbac->login(u, p, ip); return res.success; });
+                if (!g.admitted) {
                     HttpResponse r = HttpResponse::error(429, "too many failed logins; try again later");
-                    r.headers["Retry-After"] = std::to_string((wait_ms + 999) / 1000);
+                    r.headers["Retry-After"] = std::to_string((g.retry_after_ms + 999) / 1000);
                     return r;
                 }
-
-                auto res = rbac->login(u, p, ip);
-                if (!res.success) {
-                    login_ip_throttle->record_failure(ip, now_ms);
-                    login_user_throttle->record_failure(ukey, now_ms);
+                if (!res.success)
                     return HttpResponse::error(401, "invalid credentials");
-                }
-                login_user_throttle->record_success(ukey);
                 return HttpResponse::json(
                     std::string("{\"token\":\"") + HttpResponse::json_escape(res.jwt)
                     + "\",\"role\":\""   + HttpResponse::json_escape(role_to_str(res.role))
