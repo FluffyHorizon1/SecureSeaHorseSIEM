@@ -22,6 +22,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <functional>
 #include <iostream>
 
 // =============================================================================
@@ -33,6 +34,15 @@ struct SecurityEvent {
     std::string category;      // e.g. "auth_failure", "brute_force", "privilege_escalation"
     std::string matched_text;  // The log line or fragment that matched
 };
+
+// Every rule, built-in or from rules.conf, is compiled with these flags.
+// Throws std::regex_error when the pattern does not compile.
+inline std::regex compile_rule_pattern(const std::string& regex_str) {
+    return std::regex(regex_str,
+        std::regex_constants::ECMAScript |
+        std::regex_constants::icase |
+        std::regex_constants::optimize);
+}
 
 // =============================================================================
 // DETECTION RULE -- One compiled regex with metadata
@@ -52,10 +62,7 @@ struct DetectionRule {
         : name(n), severity(sev), category(cat), is_builtin(builtin)
     {
         try {
-            pattern = std::regex(regex_str,
-                std::regex_constants::ECMAScript |
-                std::regex_constants::icase |
-                std::regex_constants::optimize);
+            pattern = compile_rule_pattern(regex_str);
         }
         catch (const std::regex_error& e) {
             std::cerr << "[RegexEngine] Invalid pattern for rule '" << n
@@ -70,13 +77,19 @@ struct DetectionRule {
 // =============================================================================
 class RegexEngine {
 public:
+    /// Receives one message per rules.conf line that was not loaded.
+    using LogFn = std::function<void(const std::string&)>;
+
     /// Initialize with built-in defaults, then optionally load user rules
     /// @param rules_file_path  Path to rules.conf (empty = skip user rules)
-    RegexEngine(const std::string& rules_file_path = "") {
+    /// @param log              Where rejected rules.conf lines are reported
+    ///                         (server.cpp passes the server log; empty =
+    ///                         stderr)
+    RegexEngine(const std::string& rules_file_path = "", const LogFn& log = {}) {
         load_builtin_rules();
 
         if (!rules_file_path.empty()) {
-            user_rules_loaded_ = load_rules_file(rules_file_path);
+            user_rules_loaded_ = load_rules_file(rules_file_path, log);
         }
     }
 
@@ -239,25 +252,44 @@ private:
             R"(\[UFW BLOCK\])", true);
     }
 
+    static std::string trim_field(const std::string& s) {
+        size_t b = s.find_first_not_of(" \t");
+        if (b == std::string::npos) return "";
+        size_t e = s.find_last_not_of(" \t");
+        return s.substr(b, e - b + 1);
+    }
+
     // =========================================================================
     // USER RULES FILE PARSER
     // =========================================================================
     // Format: one rule per line, pipe-delimited:
     //   name|severity|category|regex_pattern
     //
+    // Only the first three '|' separate fields: the pattern is the rest of
+    // the line, so it may use regex alternation such as (a|b).
     // Lines starting with # are comments. Empty lines are skipped.
     // User rules that share a name with a built-in rule OVERRIDE the built-in.
+    // A line that is not loaded (bad field, pattern that does not compile)
+    // is reported through `log`, is not counted, and leaves any existing
+    // rule of the same name in place.
     // =========================================================================
-    size_t load_rules_file(const std::string& path) {
+    size_t load_rules_file(const std::string& path, const LogFn& log) {
         std::ifstream file(path);
         if (!file.is_open()) {
             // Not an error -- rules file is optional
             return 0;
         }
+        auto report = [&log](const std::string& msg) {
+            if (log) log(msg);
+            else std::cerr << msg << "\n";
+        };
 
         size_t loaded = 0;
         std::string line;
         int line_num = 0;
+        auto reject = [&report, &line_num](const std::string& why) {
+            report("[RegexEngine] rules.conf:" + std::to_string(line_num) + " -- " + why);
+        };
 
         // Safety caps to protect against malformed or oversized rules.conf.
         // rules.conf is admin-controlled so an attack path is less likely
@@ -274,13 +306,12 @@ private:
         while (std::getline(file, line)) {
             line_num++;
             if (loaded >= MAX_RULES) {
-                std::cerr << "[RegexEngine] rules.conf: cap of "
-                          << MAX_RULES << " rules reached; remaining lines ignored.\n";
+                report("[RegexEngine] rules.conf: cap of " + std::to_string(MAX_RULES)
+                       + " rules reached; remaining lines ignored.");
                 break;
             }
             if (line.size() > MAX_LINE_LEN) {
-                std::cerr << "[RegexEngine] rules.conf:" << line_num
-                          << " -- line exceeds " << MAX_LINE_LEN << " bytes. Skipping.\n";
+                reject("line exceeds " + std::to_string(MAX_LINE_LEN) + " bytes. Skipping.");
                 continue;
             }
 
@@ -296,30 +327,22 @@ private:
             // Skip comments and empty lines
             if (line.empty() || line[0] == '#') continue;
 
-            // Parse: name|severity|category|pattern
+            // Parse: name|severity|category|pattern. The first three '|'
+            // end the first three fields; everything after the third is the
+            // pattern, '|' included.
             std::vector<std::string> fields;
-            std::istringstream ss(line);
-            std::string field;
-            while (std::getline(ss, field, '|')) {
-                // Trim each field. Do not truncate before the pattern-length
-                // check below -- a 4096-byte cap used to hide oversized patterns
-                // because the field was resized first, then tested with `>`.
-                size_t fs = field.find_first_not_of(" 	");
-                size_t fe = field.find_last_not_of(" 	");
-                if (fs != std::string::npos) {
-                    fields.push_back(field.substr(fs, fe - fs + 1));
-                } else {
-                    fields.push_back("");
-                }
-                if (fields.size() > 16) break;  // Sanity cap on column count
+            size_t field_start = 0;
+            while (fields.size() < 3) {
+                size_t bar = line.find('|', field_start);
+                if (bar == std::string::npos) break;
+                fields.push_back(trim_field(line.substr(field_start, bar - field_start)));
+                field_start = bar + 1;
             }
-
-            if (fields.size() < 4) {
-                std::cerr << "[RegexEngine] rules.conf:" << line_num
-                          << " -- expected 4 pipe-delimited fields, got "
-                          << fields.size() << ". Skipping.\n";
+            if (fields.size() < 3) {
+                reject("expected name | severity | category | pattern. Skipping.");
                 continue;
             }
+            fields.push_back(trim_field(line.substr(field_start)));
 
             const std::string& name     = fields[0];
             const std::string& severity = fields[1];
@@ -327,23 +350,38 @@ private:
             const std::string& pattern  = fields[3];
 
             if (name.empty() || pattern.empty()) {
-                std::cerr << "[RegexEngine] rules.conf:" << line_num
-                          << " -- empty name or pattern. Skipping.\n";
+                reject("empty name or pattern. Skipping.");
                 continue;
             }
             if (pattern.size() > MAX_PATTERN_LEN) {
-                std::cerr << "[RegexEngine] rules.conf:" << line_num
-                          << " -- pattern exceeds " << MAX_PATTERN_LEN
-                          << " bytes (ReDoS risk). Skipping.\n";
+                reject("pattern exceeds " + std::to_string(MAX_PATTERN_LEN)
+                       + " bytes (ReDoS risk). Skipping.");
                 continue;
             }
 
             // Validate severity
             if (severity != "low" && severity != "medium" &&
                 severity != "high" && severity != "critical") {
-                std::cerr << "[RegexEngine] rules.conf:" << line_num
-                          << " -- invalid severity '" << severity
-                          << "'. Use: low|medium|high|critical. Skipping.\n";
+                reject("invalid severity '" + severity
+                       + "'. Use: low|medium|high|critical. Skipping.");
+                continue;
+            }
+
+            // Compile before touching rules_: a pattern that does not compile
+            // must not replace (and so switch off) a working rule.
+            DetectionRule rule;
+            rule.name       = name;
+            rule.severity   = severity;
+            rule.category   = category;
+            rule.is_builtin = false;
+            try {
+                rule.pattern = compile_rule_pattern(pattern);
+            } catch (const std::regex_error& e) {
+                const bool exists = std::any_of(rules_.begin(), rules_.end(),
+                    [&name](const DetectionRule& r) { return r.name == name; });
+                reject("rule '" + name + "': pattern does not compile ("
+                       + e.what() + "). Skipping"
+                       + (exists ? "; the existing rule of that name stays active." : "."));
                 continue;
             }
 
@@ -357,7 +395,7 @@ private:
             );
 
             // Add user rule
-            rules_.emplace_back(name, severity, category, pattern, false);
+            rules_.push_back(std::move(rule));
             loaded++;
         }
 

@@ -51,6 +51,8 @@ set(SEAHORSE_TESTS
     test_rbac
     test_baseline
     test_ml_features
+    test_rules_conf
+    test_threat_intel
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -196,6 +198,18 @@ endif()
 # test_ml_features reads server.cpp to check what process_report feeds the forest.
 if(TARGET test_ml_features)
     target_compile_definitions(test_ml_features PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_rules_conf loads the examples shipped in server/config/rules.conf.
+if(TARGET test_rules_conf)
+    target_compile_definitions(test_rules_conf PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# test_threat_intel loads the sample feeds shipped in server/feeds.
+if(TARGET test_threat_intel)
+    target_compile_definitions(test_threat_intel PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 

@@ -1676,7 +1676,8 @@ int main(int argc, char* argv[]) {
     // -------------------------------------------------------------------------
     {
         std::string rules_path = conf.get("rules_file", "rules.conf");
-        regex_engine = std::make_unique<RegexEngine>(rules_path);
+        regex_engine = std::make_unique<RegexEngine>(rules_path,
+            [](const std::string& m) { logger->log(AsyncLogger::WARN, m); });
         logger->log(AsyncLogger::INFO, "Regex engine: "
             + std::to_string(regex_engine->builtin_count()) + " built-in, "
             + std::to_string(regex_engine->user_rules_loaded()) + " user rules");
@@ -1818,7 +1819,8 @@ int main(int argc, char* argv[]) {
         ti_cfg.feeds_dir          = conf.get("feeds_dir", "feeds");
         ti_cfg.reload_interval_s  = conf.get_int("feeds_reload_interval_s", 300);
 
-        threat_intel = std::make_unique<ThreatIntelEngine>(ti_cfg);
+        threat_intel = std::make_unique<ThreatIntelEngine>(ti_cfg,
+            [](const std::string& m) { if (logger) logger->log(AsyncLogger::WARN, m); });
 
         if (ti_cfg.enabled) {
             logger->log(AsyncLogger::INFO,
