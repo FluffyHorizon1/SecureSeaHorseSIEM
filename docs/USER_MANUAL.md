@@ -682,6 +682,8 @@ Seven built-in playbooks map detection events to automated response actions:
 | `fim_critical_quarantine` | FIM (critical) | Log + Quarantine |
 | `general_log` | Any medium+ | Log |
 
+Brute force, C2 beacon and data exfiltration are the traffic classifier's `bruteforce`, `c2_beaconing` and `exfiltration` detections. Playbooks match the source and category names in `server/src/event_names.h`. A classifier detection names no remote address, so the block in `brute_force_block` and `c2_containment` is refused (see *Targets* below); the quarantine and the rate limit act on the reporting device.
+
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 
 **Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet.
@@ -689,7 +691,7 @@ All actions include a cooldown period to prevent action storms. The complete aud
 **Guardrails (Phase 36).** Every action except log and webhook passes these checks first. The audit trail records the result as `done`, `dry_run`, `refused` or `failed`.
 
 - *Dry run* is on by default. It stays on if `ir_allowlist` is empty or has an entry that does not parse, and the server logs the reason at startup.
-- *Targets.* A block needs one literal remote IP address from the detection. Domains, hashes and ranges are refused, and so is the reporting device's own address. Loopback, link-local, multicast and `ir_allowlist` addresses are never blocked.
+- *Targets.* A block needs one literal remote IP address from the detection. Domains, hashes and ranges are refused, and so is the reporting device's own address. Loopback, link-local, multicast and `ir_allowlist` addresses are never blocked. A rate limit follows the same rules, except that it acts on the reporting device when the detection names no remote address. A quarantine needs a device id.
 - *Blast-radius cap.* After `ir_max_actions` new blocks and quarantines in `ir_window_s`, further ones are refused and one error is logged. Extending a live block does not count.
 - *Expiry.* No block lasts longer than `ir_max_block_s`. Quarantines last until an analyst releases them.
 - *Kill switch.* Create the file named by `ir_kill_switch_file`, or call `POST /api/ir/kill-switch`. All blocks and quarantines are dropped within about a second and new ones are refused, across restarts, until the file is removed or the switch is released.
@@ -734,8 +736,8 @@ The server-side correlation engine links events across multiple devices and time
 | `fim_and_c2` | File modification + C2 communication | Single device | 10min |
 | `multi_device_campaign` | Multiple high-severity events across devices | Cross-device | 5min |
 | `privesc_suspicious_proc` | Privilege escalation + suspicious process | Single device | 5min |
-| `scan_then_exploit` | Port scan followed by exploitation | Cross-device | 10min |
 | `dns_tunnel_exfil` | DNS tunneling + exfiltration | Single device | 15min |
+| `auth_brute_force` | 3 failed logons from forwarded auth logs | Single device | 1min |
 
 Correlated incidents are assigned IDs, tracked as active/resolved, and available via `/api/correlations`.
 

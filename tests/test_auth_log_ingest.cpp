@@ -149,7 +149,10 @@ int main() {
     ac.load_defaults();
     AlertEngine alerts(ac);
     CorrelationEngine corr;
-    CHECK(corr.rule_count() >= 8); // includes auth_brute_force
+    bool has_auth_rule = false;
+    for (const auto& r : corr.rules())
+        if (r.name == "auth_brute_force") has_auth_rule = true;
+    CHECK(has_auth_rule);
 
     SessionScanner scanner;
     AuthIngestHooks hooks;

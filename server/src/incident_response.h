@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "event_names.h"
 #include "ir_guardrails.h"
 
 // =============================================================================
@@ -71,8 +72,8 @@ struct Incident {
     int32_t     device_id    = 0;
     int64_t     timestamp_ms = 0;
     std::string machine_ip;
-    std::string source;        // "traffic_classifier","threat_intel","fim","alert_engine"
-    std::string category;      // "brute_force","c2_beacon","ioc_match","fim_modified"
+    std::string source;        // seahorse::ir_source, e.g. "traffic_classifier", "threat_intel"
+    std::string category;      // seahorse::category, e.g. "bruteforce", "ioc_match"
     std::string severity;      // "low","medium","high","critical"
     std::string mitre_id;
     std::string description;
@@ -201,6 +202,11 @@ public:
                         // machine_ip is the device that reported the incident, i.e. the
                         // victim. Blocking it would cut off the wrong host.
                         qa.action.target = incident.ioc_value;
+                    else if (qa.action.type == ActionType::ACT_RATE_LIMIT)
+                        // Slowing the reporting device down is the point when it is
+                        // the one that sends the data out.
+                        qa.action.target = incident.ioc_value.empty() ? incident.machine_ip
+                                                                      : incident.ioc_value;
                     else if (qa.action.type == ActionType::ACT_QUARANTINE)
                         qa.action.target = std::to_string(incident.device_id);
                     else if (qa.action.type == ActionType::ACT_WEBHOOK)
@@ -331,6 +337,7 @@ public:
     size_t blocked_count() const         { return get_blocklist().size(); }
     size_t quarantined_count() const     { std::lock_guard<std::mutex> lock(mutex_); return quarantined_.size(); }
     size_t playbook_count() const        { std::lock_guard<std::mutex> lock(mutex_); return playbooks_.size(); }
+    std::vector<PlaybookRule> playbooks() const { std::lock_guard<std::mutex> lock(mutex_); return playbooks_; }
 
 private:
     // AsyncLogger::Level values, which the server callback casts back.
@@ -479,6 +486,12 @@ private:
         const bool block = qa.action.type == ActionType::ACT_BLOCK_IP;
         const bool quarantine = qa.action.type == ActionType::ACT_QUARANTINE;
 
+        if (qa.action.type == ActionType::ACT_RATE_LIMIT) {
+            // Same rules as for a block, except that it may be the reporting device.
+            const seahorse::IrDecision d = guard_.check_block(qa.action.target, "");
+            if (!d.target.empty()) r.target = d.target;
+            if (!d.allowed) return refuse(d.reason);
+        }
         if (block || quarantine) {
             seahorse::IrDecision d = block
                 ? guard_.check_block(qa.action.target, qa.incident.machine_ip)
@@ -589,7 +602,7 @@ private:
                 break;
             case ActionType::ACT_RATE_LIMIT:
                 r.success = true;
-                r.detail = "Rate limit applied: " + qa.action.target;
+                r.detail = "Rate limit applied: " + r.target;
                 break;
             case ActionType::ACT_DISABLE_USER:
                 r.success = true;
@@ -599,6 +612,9 @@ private:
     }
 
     void init_default_playbooks() {
+        namespace cat = seahorse::category;
+        namespace src = seahorse::ir_source;
+
         // Critical threats -> log + block IP (1hr) + quarantine
         { PlaybookRule r; r.name="critical_response"; r.min_severity="critical"; r.cooldown_seconds=600;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
@@ -606,28 +622,28 @@ private:
           r.actions.push_back({ActionType::ACT_QUARANTINE,"","",0});
           playbooks_.push_back(std::move(r)); }
         // Brute force -> block IP 30min
-        { PlaybookRule r; r.name="brute_force_block"; r.match_category="brute_force"; r.min_severity="high"; r.cooldown_seconds=300;
+        { PlaybookRule r; r.name="brute_force_block"; r.match_category=cat::kBruteforce; r.min_severity="high"; r.cooldown_seconds=300;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_BLOCK_IP,"","",1800});
           playbooks_.push_back(std::move(r)); }
         // C2 -> block + quarantine
-        { PlaybookRule r; r.name="c2_containment"; r.match_category="c2_beacon"; r.min_severity="high"; r.cooldown_seconds=600;
+        { PlaybookRule r; r.name="c2_containment"; r.match_category=cat::kC2Beaconing; r.min_severity="high"; r.cooldown_seconds=600;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_BLOCK_IP,"","",7200});
           r.actions.push_back({ActionType::ACT_QUARANTINE,"","",0});
           playbooks_.push_back(std::move(r)); }
         // Exfiltration -> rate limit
-        { PlaybookRule r; r.name="exfil_throttle"; r.match_category="data_exfiltration"; r.min_severity="high"; r.cooldown_seconds=300;
+        { PlaybookRule r; r.name="exfil_throttle"; r.match_category=cat::kExfiltration; r.min_severity="high"; r.cooldown_seconds=300;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_RATE_LIMIT,"","",1800});
           playbooks_.push_back(std::move(r)); }
         // IoC critical -> 24hr block
-        { PlaybookRule r; r.name="ioc_critical_block"; r.match_source="threat_intel"; r.min_severity="critical"; r.cooldown_seconds=600;
+        { PlaybookRule r; r.name="ioc_critical_block"; r.match_source=src::kThreatIntel; r.min_severity="critical"; r.cooldown_seconds=600;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_BLOCK_IP,"","",86400});
           playbooks_.push_back(std::move(r)); }
         // FIM critical -> quarantine
-        { PlaybookRule r; r.name="fim_critical_quarantine"; r.match_source="fim"; r.min_severity="critical"; r.cooldown_seconds=600;
+        { PlaybookRule r; r.name="fim_critical_quarantine"; r.match_source=src::kFim; r.min_severity="critical"; r.cooldown_seconds=600;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_QUARANTINE,"","",0});
           playbooks_.push_back(std::move(r)); }
