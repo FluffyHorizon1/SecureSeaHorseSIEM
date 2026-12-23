@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -168,9 +169,37 @@ static std::vector<FimAlert> fim_alerts(int32_t dev) {
 }
 
 static std::vector<CorrEvent> fim_events(int32_t dev) {
-    std::vector<CorrEvent> out;
-    for (const auto& a : fim_alerts(dev)) out.push_back(corr_event_from_fim(a));
-    return out;
+    return corr_events_from_fim_alerts(fim_alerts(dev));
+}
+
+// A report in which `per_dir` files changed in each of three directories the
+// monitor rates critical, high and medium, `per_dir` files appeared and one
+// was removed: what a package upgrade looks like.
+static std::vector<FimAlert> fim_upgrade_alerts(int32_t dev, int per_dir) {
+    FimMonitor fm;
+    FimReport base;
+    base.device_id = dev;
+    base.timestamp_ms = now_ms();
+    const char* dirs[] = {"/usr/sbin/tool", "/opt/app/lib", "/etc/app/conf"};
+    for (const char* d : dirs)
+        for (int i = 0; i < per_dir; ++i)
+            base.entries.push_back({d + std::to_string(i), std::string(64, 'a'), 100, 1});
+    base.entries.push_back({"/etc/app/removed.conf", std::string(64, 'a'), 100, 1});
+    fm.process(base, "10.0.0.5");
+
+    FimReport next;
+    next.device_id = dev;
+    next.timestamp_ms = now_ms();
+    for (const auto& e : base.entries) {
+        if (e.path == "/etc/app/removed.conf") continue;
+        FimEntry changed = e;
+        changed.sha256 = std::string(64, 'b');
+        changed.mtime_epoch = 2;
+        next.entries.push_back(changed);
+    }
+    for (int i = 0; i < per_dir; ++i)
+        next.entries.push_back({"/etc/app/new" + std::to_string(i), std::string(64, 'c'), 100, 2});
+    return fm.process(next, "10.0.0.5");
 }
 
 // Incidents through the default playbooks; returns the IR log lines.
@@ -485,6 +514,56 @@ int main() {
         }
     }
 
+    // ---- A FIM report is a handful of correlation events, not one per file ---
+    // Every event is checked against the whole window on ingest, so one event
+    // per changed file made a large report cost seconds of rule evaluation and
+    // pushed everything else out of the 50,000-event window.
+    {
+        const int per_dir = 2000;
+        const auto alerts = fim_upgrade_alerts(601, per_dir);
+        CHECK(alerts.size() == static_cast<size_t>(4 * per_dir + 1));
+
+        const auto events = corr_events_from_fim_alerts(alerts);
+        // modified x {critical, high, medium}, added x medium, deleted x medium
+        CHECK(events.size() == 5);
+        size_t modified = 0, added = 0, deleted = 0, stands_for_many = 0;
+        std::set<std::string> kinds;
+        for (const auto& e : events) {
+            CHECK(e.device_id == 601);
+            CHECK(e.source == seahorse::corr_source::kFim);
+            CHECK(e.machine_ip == "10.0.0.5");
+            CHECK(!e.indicator.empty());
+            CHECK(kinds.insert(e.category + "/" + e.severity).second);
+            if (e.category == "fim_modified") ++modified;
+            if (e.category == "fim_added")    ++added;
+            if (e.category == "fim_deleted")  ++deleted;
+            if (e.detail.find("(+" + std::to_string(per_dir - 1) + " more in this report)")
+                    != std::string::npos)
+                ++stands_for_many;
+        }
+        CHECK(modified == 3);
+        CHECK(added == 1);
+        CHECK(deleted == 1);
+        CHECK(stands_for_many == 4);   // the one deleted file stands for itself
+        CHECK(kinds.count("fim_modified/critical") == 1);
+        CHECK(kinds.count("fim_modified/high") == 1);
+        CHECK(kinds.count("fim_modified/medium") == 1);
+
+        // The window holds those five, and the rule that joins FIM with C2
+        // still fires for the device.
+        CorrelationEngine corr;
+        ingest_all(corr, events);
+        CHECK(corr.window_size() == events.size());
+        ingest_all(corr, c2_events(601));
+        CHECK(fired(corr, "fim_and_c2"));
+
+        // One change is one event, with nothing appended.
+        const auto single = corr_events_from_fim_alerts(fim_alerts(602));
+        CHECK(single.size() == 1);
+        CHECK(!single.empty() && single[0].detail.find("more in this report") == std::string::npos);
+        CHECK(corr_events_from_fim_alerts({}).empty());
+    }
+
     // ---- server.cpp feeds the correlator and the IR engine through them -----
     {
         const std::string server =
@@ -493,7 +572,8 @@ int main() {
         CHECK(server.find("correlator->ingest(corr_event_from_threat(t))") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_ioc(") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_network_finding(nf))") != std::string::npos);
-        CHECK(server.find("correlator->ingest(corr_event_from_fim(a))") != std::string::npos);
+        CHECK(server.find("corr_events_from_fim_alerts(alerts)) correlator->ingest(ce)") != std::string::npos);
+        CHECK(server.find("correlator->ingest(corr_event_from_fim(") == std::string::npos);   // not per file
         CHECK(server.find("correlator->ingest(corr_event_from_suspicious_process(") != std::string::npos);
         CHECK(server.find("ir_engine->report_incident(incident_from_threat(t))") != std::string::npos);
         CHECK(server.find("ir_engine->report_incident(incident_from_ioc(") != std::string::npos);

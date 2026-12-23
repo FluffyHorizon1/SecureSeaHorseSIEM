@@ -888,10 +888,14 @@ void process_fim_report(const char* payload_data, uint32_t payload_len,
 
         // Phase 8: Route FIM to incident response
         if (ir_engine) ir_engine->report_incident(incident_from_fim(a));
-        // Phase 15: Feed to correlation engine
-        if (correlator) correlator->ingest(corr_event_from_fim(a));
         // Phase 9: Increment fleet counters
         if (fleet_mgr) fleet_mgr->increment_fim_changes(a.device_id);
+    }
+
+    // Phase 15: Feed to correlation engine: one event per kind of change and
+    // severity in this report, not one per file (see event_routing.h).
+    if (correlator) {
+        for (const auto& ce : corr_events_from_fim_alerts(alerts)) correlator->ingest(ce);
     }
 
     // Phase 9: Update FIM scan timestamp

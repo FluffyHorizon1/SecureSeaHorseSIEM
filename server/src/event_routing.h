@@ -18,8 +18,10 @@
 #include "fim_monitor.h"
 #include "network_inspector.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // TrafficClassifier detection (process_report).
 inline CorrEvent corr_event_from_threat(const ThreatDetection& t) {
@@ -54,7 +56,8 @@ inline std::string fim_event_category(FimChangeType t) {
     return "fim_" + fim_change_str(t);
 }
 
-// FIM change (process_fim_report).
+// One FIM change. server.cpp feeds a report through
+// corr_events_from_fim_alerts() below, which builds on this.
 inline CorrEvent corr_event_from_fim(const FimAlert& a) {
     CorrEvent ce;
     ce.device_id    = a.device_id;
@@ -66,6 +69,39 @@ inline CorrEvent corr_event_from_fim(const FimAlert& a) {
     ce.indicator    = a.path;
     ce.detail       = a.description;
     return ce;
+}
+
+// The alerts of one FIM report (process_fim_report) as correlation events:
+// one per kind of change and severity, not one per file. A single report can
+// carry thousands of changes (a package upgrade, a restored directory), the
+// correlator checks each event it is given against its whole window, and a
+// rule stage only asks whether a device saw a change of some kind and
+// severity. Each event keeps the first such path as its indicator and says
+// how many files it stands for.
+inline std::vector<CorrEvent> corr_events_from_fim_alerts(const std::vector<FimAlert>& alerts) {
+    std::vector<CorrEvent> events;
+    std::vector<size_t> files;
+    for (const auto& a : alerts) {
+        const std::string category = fim_event_category(a.change_type);
+        size_t i = 0;
+        while (i < events.size() &&
+               !(events[i].device_id == a.device_id &&
+                 events[i].category == category &&
+                 events[i].severity == a.severity)) {
+            ++i;
+        }
+        if (i == events.size()) {
+            events.push_back(corr_event_from_fim(a));
+            files.push_back(1);
+        } else {
+            ++files[i];
+        }
+    }
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (files[i] > 1)
+            events[i].detail += " (+" + std::to_string(files[i] - 1) + " more in this report)";
+    }
+    return events;
 }
 
 // NetworkInspector finding (process_report).

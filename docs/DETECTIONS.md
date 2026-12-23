@@ -212,7 +212,9 @@ Stage sources and categories come from `server/src/event_names.h`, which
 the detectors use too, and `tests/test_correlation_rules.cpp` checks every
 stage against what the detectors emit. IoC matches, FIM alerts and network
 inspector findings reach the correlator as `ioc`, `fim` and
-`network_inspector` events. The first stage of `brute_force_then_login` is
+`network_inspector` events. A FIM report reaches it as one event per kind of
+change and severity (for example `fim_modified` / critical), not one per
+file. The first stage of `brute_force_then_login` is
 the traffic classifier's `bruteforce` detection, which needs 5 auth
 failures in one report; the agent's single-line preview (§1) does not reach
 that, so with the current agent the rule does not fire. There is no
