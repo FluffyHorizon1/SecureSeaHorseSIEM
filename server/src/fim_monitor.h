@@ -48,6 +48,24 @@ struct FimAlert {
     std::string description;
 };
 
+// fim_critical_paths / fim_high_paths entries are matched as literal path
+// fragments. They were regular expressions before, so an entry written with
+// regex syntax ('.*', an escaped dot or backslash, a character class,
+// alternation, anchors) no longer means what its author intended. The server
+// warns about such entries at startup instead of letting them stop matching
+// in silence.
+inline bool fim_fragment_has_regex_syntax(const std::string& fragment) {
+    if (fragment.empty()) return false;
+    if (fragment.front() == '^' || fragment.back() == '$') return true;
+    static const char* const markers[] = {
+        ".*", ".+", "\\.", "\\\\", "[", "]", "|", "(?",
+    };
+    for (const char* m : markers) {
+        if (fragment.find(m) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // =============================================================================
 // FIM MONITOR CONFIG
 // =============================================================================

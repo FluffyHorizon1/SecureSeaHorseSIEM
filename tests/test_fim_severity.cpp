@@ -171,5 +171,21 @@ int main() {
         CHECK(severity_of_new(wop, ++dev, R"(E:\Shares\HR\x.docx)") == "high");
     }
 
+    // ---- Entries written as regular expressions are recognised -----------
+    // (the server warns about them at startup; they match literally now)
+    CHECK(fim_fragment_has_regex_syntax("/srv/.*/keys/"));
+    CHECK(fim_fragment_has_regex_syntax(R"(/home/admin/\.ssh)"));
+    CHECK(fim_fragment_has_regex_syntax(R"(\\windows\\temp\\)"));
+    CHECK(fim_fragment_has_regex_syntax("^/srv/"));
+    CHECK(fim_fragment_has_regex_syntax("/srv/data$"));
+    CHECK(fim_fragment_has_regex_syntax("/opt/(app|svc)/conf"));
+    CHECK(fim_fragment_has_regex_syntax("/var/log/[a-z]+/"));
+    CHECK(!fim_fragment_has_regex_syntax(""));
+    CHECK(!fim_fragment_has_regex_syntax("/opt/myapp/config"));
+    CHECK(!fim_fragment_has_regex_syntax("/home/admin/.ssh"));
+    CHECK(!fim_fragment_has_regex_syntax(R"(D:\Finance\)"));
+    CHECK(!fim_fragment_has_regex_syntax("c:/program files (x86)/vendor/"));
+    CHECK(!fim_fragment_has_regex_syntax("/srv/c++/builds/"));
+
     TEST_MAIN_RETURN();
 }
