@@ -472,12 +472,12 @@ int main() {
         {
             // Newest contributing event that has an address wins.
             CorrelationEngine corr(keep);
-            auto fim = fim_events(402);
-            for (auto& e : fim) e.machine_ip = "198.51.100.40";
-            auto c2 = c2_events(402);
-            for (auto& e : c2) e.machine_ip.clear();
-            ingest_all(corr, fim);
-            ingest_all(corr, c2);
+            auto fim_402 = fim_events(402);
+            for (auto& e : fim_402) e.machine_ip = "198.51.100.40";
+            auto c2_402 = c2_events(402);
+            for (auto& e : c2_402) e.machine_ip.clear();
+            ingest_all(corr, fim_402);
+            ingest_all(corr, c2_402);
         }
         {
             CorrelationEngine corr(keep);   // campaign over two devices

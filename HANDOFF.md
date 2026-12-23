@@ -7,6 +7,7 @@ Phase: Unreleased — fixes after v5.1.2   Base: main @ 1587137   Built: 2026-12
 - ir: match playbooks to the classifier's category names
 - ir: give correlation incidents the address of their device
 - correlation: feed a FIM report as one event per kind of change
+- tests: rename two locals in test_correlation_rules that hid earlier ones
 - This file (remove before merge).
 
 ## Why
@@ -135,7 +136,13 @@ Phase: Unreleased — fixes after v5.1.2   Base: main @ 1587137   Built: 2026-12
     649fab2: "[IR] block_ip | rule=critical_response | dev=7001 | IP
     blocked: " and a blocklist entry with ip "". The new checks without the
     address propagation and with the previous server.cpp: 5 failures.
-- could not run: Windows MSVC build (no Windows host here). Apart from
+- Windows: the first CI run of this branch failed in the MSVC job, and
+  only there: `test_correlation_rules.cpp` declared `fim` and `c2` in an
+  inner block of `main()` that already has locals of those names (C4456,
+  an error under /W4 /WX; gcc and clang do not warn without -Wshadow).
+  The two are renamed, and `clang++ -Wshadow` over both new tests is
+  clean. Every other job of that run passed.
+- could not run locally: Windows MSVC build (no Windows host here). Apart from
   the smoke script, which runs one agent for a few reports and raises no
   detection, the checks above are unit and in-process tests.
 
