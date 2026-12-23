@@ -28,7 +28,9 @@
 #include <iomanip>
 #include <algorithm>
 #include <cstdint>
+#include <iomanip>
 
+#include "event_names.h"
 #include "baseline_tracker.h"
 #include "mitre_map.h"
 #include "regex_engine.h"   // Required: SecurityEvent struct definition
@@ -38,8 +40,8 @@
 // =============================================================================
 struct ThreatDetection {
     // --- Classification ---
-    std::string category;      // "ddos", "portscan", "bruteforce", "exfiltration",
-                               // "c2_beaconing", "lateral_movement"
+    std::string category;      // seahorse::category: "ddos", "portscan", "bruteforce",
+                               // "exfiltration", "c2_beaconing", "lateral_movement"
     std::string sub_type;      // Specific variant, e.g. "ddos_syn_flood"
     std::string severity;      // "low", "medium", "high", "critical"
     double      confidence = 0.0;    // 0.0 - 1.0
@@ -334,7 +336,7 @@ private:
                          << " cpu=" << std::setprecision(1) << cpu_pct << "%";
 
                 threats.push_back(make_threat(
-                    "ddos", "ddos_volumetric", sev, conf, dev, ts, ip,
+                    seahorse::category::kDdos, "ddos_volumetric", sev, conf, dev, ts, ip,
                     "Anomalous inbound traffic volume -- possible volumetric DDoS",
                     evidence.str()));
             }
@@ -343,7 +345,7 @@ private:
         // --- Log-based: SYN flood ---
         if (count_matches(log, pat_.syn_flood) + count_matches(log, pat_.syncookies) > 0) {
             threats.push_back(make_threat(
-                "ddos", "ddos_syn_flood", "critical", 0.85, dev, ts, ip,
+                seahorse::category::kDdos, "ddos_syn_flood", "critical", 0.85, dev, ts, ip,
                 "SYN flood indicators detected in system logs",
                 log.substr(0, 256)));
         }
@@ -351,7 +353,7 @@ private:
         // --- Log-based: Connection table full ---
         if (count_matches(log, pat_.conn_table_full) > 0) {
             threats.push_back(make_threat(
-                "ddos", "ddos_application_layer", "high", 0.75, dev, ts, ip,
+                seahorse::category::kDdos, "ddos_application_layer", "high", 0.75, dev, ts, ip,
                 "Connection table exhaustion -- possible application-layer DDoS",
                 log.substr(0, 256)));
         }
@@ -359,7 +361,7 @@ private:
         // --- Log-based: Amplification ---
         if (count_matches(log, pat_.amplification) > 0) {
             threats.push_back(make_threat(
-                "ddos", "ddos_amplification", "critical", 0.8, dev, ts, ip,
+                seahorse::category::kDdos, "ddos_amplification", "critical", 0.8, dev, ts, ip,
                 "Amplification/reflection attack indicators in logs",
                 log.substr(0, 256)));
         }
@@ -381,7 +383,7 @@ private:
         // Direct tool signature
         if (nmap > 0) {
             threats.push_back(make_threat(
-                "portscan", "portscan_sequential", "high", 0.9, dev, ts, ip,
+                seahorse::category::kPortscan, "portscan_sequential", "high", 0.9, dev, ts, ip,
                 "Port scanning tool signature detected (nmap/masscan/zmap)",
                 log.substr(0, 256)));
         }
@@ -390,7 +392,7 @@ private:
         if (refused >= config_.portscan_conn_refused_min) {
             double conf = std::min(0.5 + (refused - config_.portscan_conn_refused_min) * 0.05, 0.9);
             threats.push_back(make_threat(
-                "portscan", "portscan_sequential", "medium", conf, dev, ts, ip,
+                seahorse::category::kPortscan, "portscan_sequential", "medium", conf, dev, ts, ip,
                 "High rate of refused connections (" + std::to_string(refused) + ") -- possible port scan",
                 "connection_refused_count=" + std::to_string(refused)));
         }
@@ -399,7 +401,7 @@ private:
         if (resets >= config_.portscan_reset_min) {
             double conf = std::min(0.5 + (resets - config_.portscan_reset_min) * 0.05, 0.85);
             threats.push_back(make_threat(
-                "portscan", "portscan_stealth", "medium", conf, dev, ts, ip,
+                seahorse::category::kPortscan, "portscan_stealth", "medium", conf, dev, ts, ip,
                 "High RST rate (" + std::to_string(resets) + ") -- possible stealth scan",
                 "reset_count=" + std::to_string(resets)));
         }
@@ -407,7 +409,7 @@ private:
         // Service probing / version detection
         if (probes > 0) {
             threats.push_back(make_threat(
-                "portscan", "portscan_service_enum", "medium", 0.7, dev, ts, ip,
+                seahorse::category::kPortscan, "portscan_service_enum", "medium", 0.7, dev, ts, ip,
                 "Service enumeration / banner grabbing detected",
                 log.substr(0, 256)));
         }
@@ -462,7 +464,7 @@ private:
                          << " baseline_mean=" << std::setprecision(1) << bl.auth_failure_rate.mean;
 
                 threats.push_back(make_threat(
-                    "bruteforce", sub,
+                    seahorse::category::kBruteforce, sub,
                     (auth_failures >= config_.brute_standard_min * 2) ? "critical" : "high",
                     conf, dev, ts, ip,
                     "Brute force attack detected -- auth failure rate anomaly",
@@ -473,7 +475,7 @@ private:
         // --- Absolute threshold (no baseline needed) ---
         if (auth_failures >= config_.brute_standard_min && !bl.auth_failure_rate.is_ready()) {
             threats.push_back(make_threat(
-                "bruteforce", "bruteforce_standard", "high", 0.6, dev, ts, ip,
+                seahorse::category::kBruteforce, "bruteforce_standard", "high", 0.6, dev, ts, ip,
                 "High auth failure count (" + std::to_string(auth_failures)
                 + ") -- possible brute force (baseline warming up)",
                 "auth_failures=" + std::to_string(auth_failures)));
@@ -503,7 +505,7 @@ private:
                          << " mean=" << std::setprecision(0) << bl.net_bytes_out_rate.mean;
 
                 threats.push_back(make_threat(
-                    "exfiltration", "exfil_volume_anomaly", "high", conf, dev, ts, ip,
+                    seahorse::category::kExfiltration, "exfil_volume_anomaly", "high", conf, dev, ts, ip,
                     "Anomalous outbound data volume -- possible data exfiltration",
                     evidence.str()));
             }
@@ -518,7 +520,7 @@ private:
             if (z <= -config_.exfil_ratio_z) {
                 double conf = baselines_.z_to_confidence(z);
                 threats.push_back(make_threat(
-                    "exfiltration", "exfil_large_transfer", "medium", conf, dev, ts, ip,
+                    seahorse::category::kExfiltration, "exfil_large_transfer", "medium", conf, dev, ts, ip,
                     "Network in/out ratio anomaly -- outbound surge relative to inbound",
                     "ratio_z=" + std::to_string(z)));
             }
@@ -527,7 +529,7 @@ private:
         // --- Log-based: DNS tunneling ---
         if (count_matches(log, pat_.dns_tunnel) > 0) {
             threats.push_back(make_threat(
-                "exfiltration", "exfil_dns_tunneling", "critical", 0.85, dev, ts, ip,
+                seahorse::category::kExfiltration, "exfil_dns_tunneling", "critical", 0.85, dev, ts, ip,
                 "DNS tunneling tool or pattern detected in logs",
                 log.substr(0, 256)));
         }
@@ -549,19 +551,19 @@ private:
         // --- Log-based: Known C2 framework signatures ---
         if (count_matches(log, pat_.c2_cobalt_strike) > 0) {
             threats.push_back(make_threat(
-                "c2_beaconing", "c2_known_framework", "critical", 0.9, dev, ts, ip,
+                seahorse::category::kC2Beaconing, "c2_known_framework", "critical", 0.9, dev, ts, ip,
                 "Cobalt Strike beacon signature detected",
                 log.substr(0, 256)));
         }
         if (count_matches(log, pat_.c2_meterpreter) > 0) {
             threats.push_back(make_threat(
-                "c2_beaconing", "c2_known_framework", "critical", 0.9, dev, ts, ip,
+                seahorse::category::kC2Beaconing, "c2_known_framework", "critical", 0.9, dev, ts, ip,
                 "Meterpreter / reverse shell signature detected",
                 log.substr(0, 256)));
         }
         if (count_matches(log, pat_.c2_beacon_pattern) > 0) {
             threats.push_back(make_threat(
-                "c2_beaconing", "c2_http_beacon", "high", 0.7, dev, ts, ip,
+                seahorse::category::kC2Beaconing, "c2_http_beacon", "high", 0.7, dev, ts, ip,
                 "C2 beacon communication pattern in logs",
                 log.substr(0, 256)));
         }
@@ -569,7 +571,7 @@ private:
         // --- DNS-based C2 ---
         if (count_matches(log, pat_.dns_txt_query) > 0) {
             threats.push_back(make_threat(
-                "c2_beaconing", "c2_dns_beacon", "high", 0.8, dev, ts, ip,
+                seahorse::category::kC2Beaconing, "c2_dns_beacon", "high", 0.8, dev, ts, ip,
                 "DNS-based C2 channel indicators (TXT queries / tunneling tool)",
                 log.substr(0, 256)));
         }
@@ -588,7 +590,7 @@ private:
         if (internal_scans >= config_.lateral_internal_scan_min) {
             double conf = std::min(0.5 + internal_scans * 0.08, 0.9);
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_internal_scan", "high", conf, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_internal_scan", "high", conf, dev, ts, ip,
                 "Internal subnet scanning detected (" + std::to_string(internal_scans) + " indicators)",
                 log.substr(0, 256)));
         }
@@ -596,7 +598,7 @@ private:
         // --- Pass-the-Hash ---
         if (count_matches(log, pat_.pass_the_hash) > 0) {
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_pass_the_hash", "critical", 0.85, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_pass_the_hash", "critical", 0.85, dev, ts, ip,
                 "Pass-the-Hash attack indicators (NTLM relay / mimikatz)",
                 log.substr(0, 256)));
         }
@@ -604,7 +606,7 @@ private:
         // --- Pass-the-Ticket ---
         if (count_matches(log, pat_.pass_the_ticket) > 0) {
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_pass_the_ticket", "critical", 0.85, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_pass_the_ticket", "critical", 0.85, dev, ts, ip,
                 "Pass-the-Ticket / Golden Ticket attack indicators",
                 log.substr(0, 256)));
         }
@@ -613,7 +615,7 @@ private:
         int smb_count = count_matches(log, pat_.smb_lateral) + count_matches(log, pat_.psexec);
         if (smb_count >= config_.lateral_smb_rdp_min) {
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_smb", "high", 0.75, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_smb", "high", 0.75, dev, ts, ip,
                 "SMB-based lateral movement indicators (PsExec/admin shares)",
                 log.substr(0, 256)));
         }
@@ -621,7 +623,7 @@ private:
         // --- RDP lateral ---
         if (count_matches(log, pat_.rdp_lateral) >= 1) {
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_rdp", "medium", 0.6, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_rdp", "medium", 0.6, dev, ts, ip,
                 "RDP connection to internal host detected",
                 log.substr(0, 256)));
         }
@@ -629,7 +631,7 @@ private:
         // --- WMI execution ---
         if (count_matches(log, pat_.wmi_exec) > 0) {
             threats.push_back(make_threat(
-                "lateral_movement", "lateral_wmi", "high", 0.75, dev, ts, ip,
+                seahorse::category::kLateralMovement, "lateral_wmi", "high", 0.75, dev, ts, ip,
                 "WMI remote execution detected",
                 log.substr(0, 256)));
         }

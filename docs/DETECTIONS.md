@@ -233,11 +233,19 @@ header):
 | `fim_and_c2` | FIM change then C2 beaconing | 600s |
 | `multi_device_campaign` | Multiple high-severity events across devices | 300s |
 | `privesc_suspicious_proc` | Privilege escalation + suspicious process | 300s |
-| `scan_then_exploit` | Port scan + exploitation attempt | 600s |
 | `dns_tunnel_exfil` | DNS tunneling + exfil | 900s |
 
-These fire only if the upstream detectors in this document actually emit
-the stage events.
+Stage sources and categories come from `server/src/event_names.h`, which
+the detectors use too, and `tests/test_correlation_rules.cpp` checks every
+stage against what the detectors emit. IoC matches, FIM alerts and network
+inspector findings reach the correlator as `ioc`, `fim` and
+`network_inspector` events. A FIM report reaches it as one event per kind of
+change and severity (for example `fim_modified` / critical), not one per
+file. The first stage of `brute_force_then_login` is
+the traffic classifier's `bruteforce` detection, which needs 5 auth
+failures in one report; the agent's single-line preview (§1) does not reach
+that, so with the current agent the rule does not fire. There is no
+scan-then-exploit rule: no detector emits an exploitation-attempt event.
 
 ### 2.10 ML anomaly
 

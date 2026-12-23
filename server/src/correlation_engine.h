@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <deque>
 #include <mutex>
 #include <atomic>
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "event_names.h"
 #include "json_util.h"
 
 // =============================================================================
@@ -43,6 +45,7 @@ struct CorrelatedIncident {
     std::string mitre_tactic;        // Kill-chain phase
     std::string mitre_technique;
     std::vector<int32_t> device_ids; // All devices involved
+    std::string machine_ip;          // That device's address when only one is involved
     std::vector<std::string> events; // Summary of contributing events
     double      confidence    = 0.0;
     bool        is_active     = true;
@@ -54,8 +57,8 @@ struct CorrelatedIncident {
 struct CorrEvent {
     int32_t     device_id    = 0;
     int64_t     timestamp_ms = 0;
-    std::string source;        // "traffic","ioc","fim","session","alert"
-    std::string category;      // "brute_force","c2_beacon","ioc_match", etc.
+    std::string source;        // seahorse::corr_source (event_names.h)
+    std::string category;      // seahorse::category, e.g. "bruteforce", "ioc_match"
     std::string severity;
     std::string machine_ip;
     std::string target_user;   // For auth events
@@ -73,7 +76,8 @@ struct CorrelationRule {
     std::string mitre_tactic;
     std::string mitre_technique;
     int         window_seconds = 300;   // Time window for correlation
-    int         min_events     = 2;     // Minimum events to trigger
+    int         min_events     = 2;     // Minimum distinct events to trigger
+    int         min_devices    = 1;     // Minimum distinct devices involved
 
     // Event match criteria (all must match for an event to be "part of" this rule)
     struct EventMatcher {
@@ -200,6 +204,11 @@ public:
     size_t active_incidents() const    { std::lock_guard<std::mutex> lock(mutex_); size_t n=0; for(const auto& i:incidents_) if(i.is_active) n++; return n; }
     size_t window_size() const         { std::lock_guard<std::mutex> lock(mutex_); return event_window_.size(); }
     size_t rule_count() const          { std::lock_guard<std::mutex> lock(mutex_); return rules_.size(); }
+    std::vector<CorrelationRule> rules() const { std::lock_guard<std::mutex> lock(mutex_); return rules_; }
+    std::vector<CorrEvent> window_events() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::vector<CorrEvent>(event_window_.begin(), event_window_.end());
+    }
 
 private:
     mutable std::mutex mutex_;
@@ -235,29 +244,38 @@ private:
         auto now_ms = current_ms();
         auto window_start = now_ms - (rule.window_seconds * 1000LL);
 
-        // Collect events matching rule stages within window
-        std::vector<std::vector<const CorrEvent*>> stage_matches(rule.stages.size());
+        // Events in the window that match at least one stage. An event that
+        // matches several stages is still one event.
+        std::vector<const CorrEvent*> matched;
+        std::vector<bool> stage_seen(rule.stages.size(), false);
 
         for (const auto& ev : event_window_) {
             if (ev.timestamp_ms < window_start) continue;
             if (!rule.cross_device && ev.device_id != trigger.device_id) continue;
 
+            bool any = false;
             for (size_t s = 0; s < rule.stages.size(); s++) {
                 if (matches_stage(rule.stages[s], ev)) {
-                    stage_matches[s].push_back(&ev);
+                    stage_seen[s] = true;
+                    any = true;
                 }
             }
+            if (any) matched.push_back(&ev);
         }
 
-        // Check if all stages have at least one match
-        bool all_stages_matched = true;
-        int total_matches = 0;
-        for (const auto& sm : stage_matches) {
-            if (sm.empty()) { all_stages_matched = false; break; }
-            total_matches += static_cast<int>(sm.size());
+        // Every stage needs at least one event
+        for (bool seen : stage_seen) {
+            if (!seen) return;
         }
 
-        if (!all_stages_matched || total_matches < rule.min_events) return;
+        int total_matches = static_cast<int>(matched.size());
+        if (total_matches < rule.min_events) return;
+
+        // Devices involved. Checked before the cooldown is stamped, so a
+        // rule that does not fire does not suppress the next evaluation.
+        std::set<int32_t> devices;
+        for (const auto* ev : matched) devices.insert(ev->device_id);
+        if (static_cast<int>(devices.size()) < rule.min_devices) return;
 
         // Cooldown check
         std::string scope_key = rule.cross_device ? "global" : std::to_string(trigger.device_id);
@@ -279,16 +297,24 @@ private:
         inc.last_seen_ms = now_ms;
         inc.is_active = true;
 
-        // Collect involved devices and event summaries
-        std::set<int32_t> devices;
-        for (const auto& sm : stage_matches) {
-            for (const auto* ev : sm) {
-                devices.insert(ev->device_id);
-                inc.events.push_back(ev->source + "/" + ev->category
-                    + " from device " + std::to_string(ev->device_id));
-            }
+        // Involved devices and event summaries
+        for (const auto* ev : matched) {
+            inc.events.push_back(ev->source + "/" + ev->category
+                + " from device " + std::to_string(ev->device_id));
         }
         inc.device_ids.assign(devices.begin(), devices.end());
+
+        // One device: carry its address, from the newest contributing event
+        // that has one, so incident response has a target. Several devices
+        // have no single address and leave it empty.
+        if (devices.size() == 1) {
+            for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
+                if (!(*it)->machine_ip.empty()) {
+                    inc.machine_ip = (*it)->machine_ip;
+                    break;
+                }
+            }
+        }
 
         // Build description
         std::ostringstream desc;
@@ -339,6 +365,9 @@ private:
     // DEFAULT RULES
     // =========================================================================
     void init_default_rules() {
+        namespace src = seahorse::corr_source;
+        namespace cat = seahorse::category;
+
         // Rule 1: Brute force followed by successful login (lateral movement)
         {
             CorrelationRule r;
@@ -350,8 +379,8 @@ private:
             r.window_seconds = 600;
             r.min_events = 3;
             r.cross_device = true;
-            r.stages.push_back({"traffic", "brute_force", "high"});
-            r.stages.push_back({"session", "", "low"});
+            r.stages.push_back({src::kTraffic, cat::kBruteforce, "high"});
+            r.stages.push_back({src::kSession, "", "low"});
             rules_.push_back(std::move(r));
         }
 
@@ -366,8 +395,8 @@ private:
             r.window_seconds = 900;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"ioc", "", "medium"});
-            r.stages.push_back({"traffic", "data_exfiltration", "medium"});
+            r.stages.push_back({src::kIoc, "", "medium"});
+            r.stages.push_back({src::kTraffic, cat::kExfiltration, "medium"});
             rules_.push_back(std::move(r));
         }
 
@@ -382,8 +411,8 @@ private:
             r.window_seconds = 600;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"fim", "", "medium"});
-            r.stages.push_back({"traffic", "c2_beacon", "medium"});
+            r.stages.push_back({src::kFim, "", "medium"});
+            r.stages.push_back({src::kTraffic, cat::kC2Beaconing, "medium"});
             rules_.push_back(std::move(r));
         }
 
@@ -397,8 +426,8 @@ private:
             r.mitre_technique = "T1486";
             r.window_seconds = 300;
             r.min_events = 4;
+            r.min_devices = 2;
             r.cross_device = true;
-            r.stages.push_back({"", "", "high"});
             r.stages.push_back({"", "", "high"});
             rules_.push_back(std::move(r));
         }
@@ -414,28 +443,15 @@ private:
             r.window_seconds = 300;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"session", "priv_escalation", "medium"});
-            r.stages.push_back({"process", "suspicious", "medium"});
+            r.stages.push_back({src::kSession, cat::kPrivEscalation, "medium"});
+            r.stages.push_back({src::kProcess, cat::kSuspiciousProcess, "medium"});
             rules_.push_back(std::move(r));
         }
 
-        // Rule 6: Port scan + exploitation attempt
-        {
-            CorrelationRule r;
-            r.name = "scan_then_exploit";
-            r.description = "Network reconnaissance followed by exploitation attempt";
-            r.severity = "high";
-            r.mitre_tactic = "Initial Access";
-            r.mitre_technique = "T1190";
-            r.window_seconds = 600;
-            r.min_events = 2;
-            r.cross_device = true;
-            r.stages.push_back({"traffic", "port_scan", "medium"});
-            r.stages.push_back({"traffic", "exploit_attempt", "medium"});
-            rules_.push_back(std::move(r));
-        }
+        // There is no port-scan-then-exploit rule: no detector emits an
+        // exploitation-attempt event for its second stage.
 
-        // Rule 7: DNS tunneling + data exfiltration
+        // Rule 6: DNS tunneling + data exfiltration
         {
             CorrelationRule r;
             r.name = "dns_tunnel_exfil";
@@ -446,14 +462,14 @@ private:
             r.window_seconds = 900;
             r.min_events = 2;
             r.cross_device = false;
-            r.stages.push_back({"network_inspector", "dns_tunnel", "medium"});
-            r.stages.push_back({"traffic", "data_exfiltration", "medium"});
+            r.stages.push_back({src::kNetworkInspector, cat::kDnsTunnel, "medium"});
+            r.stages.push_back({src::kTraffic, cat::kExfiltration, "medium"});
             rules_.push_back(std::move(r));
         }
 
-        // Rule 8: Failed authentications from forwarded auth logs (auth.log,
+        // Rule 7: Failed authentications from forwarded auth logs (auth.log,
         // secure, or Windows 4625). Fires on 3 session/login_failed events
-        // in 60 seconds. Independent of the traffic-classifier brute_force
+        // in 60 seconds. Independent of the traffic-classifier bruteforce
         // stage used by brute_force_then_login.
         {
             CorrelationRule r;
@@ -465,7 +481,7 @@ private:
             r.window_seconds = 60;
             r.min_events = 3;
             r.cross_device = false;
-            r.stages.push_back({"session", "login_failed", "medium"});
+            r.stages.push_back({src::kSession, cat::kLoginFailed, "medium"});
             rules_.push_back(std::move(r));
         }
     }

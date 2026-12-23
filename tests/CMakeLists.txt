@@ -52,6 +52,8 @@ set(SEAHORSE_TESTS
     test_ml_features
     test_rules_conf
     test_threat_intel
+    test_correlation_rules
+    test_ir_actions
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -255,6 +257,16 @@ if(TARGET test_rbac)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
     target_link_libraries(test_rbac PRIVATE OpenSSL::Crypto)
+endif()
+
+# test_correlation_rules runs the FIM monitor (fim_common.h includes OpenSSL)
+# and reads server.cpp to check the correlator feeds.
+if(TARGET test_correlation_rules)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_correlation_rules PRIVATE OpenSSL::Crypto)
+    target_compile_definitions(test_correlation_rules PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # Optional: full unread-key audit (lists every shipped key the code never

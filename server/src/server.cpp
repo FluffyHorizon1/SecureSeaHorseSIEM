@@ -84,6 +84,7 @@ using SOCKET = int;
 #include "correlation_engine.h"   // Phase 15: Cross-device correlation
 #include "log_batch.h"            // MSG_LOG_BATCH (0x0C)
 #include "auth_log_ingest.h"      // Parse forwarded auth logs into alerts / correlation
+#include "event_routing.h"        // Detector output -> CorrEvent / IR Incident
 #include "rbac.h"                 // Phase 20/31: RBAC, JWT auth, PBKDF2, tenants
 #include "hunt_query.h"           // Phase 23/33: Hunt DSL -> parameterised SQL
 #include "ml_anomaly.h"           // Phase 24/34: isolation forest + beaconing
@@ -661,25 +662,11 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 }
 
                 // Phase 8: Route to incident response
-                if (ir_engine) {
-                    Incident inc;
-                    inc.device_id = t.device_id; inc.timestamp_ms = t.timestamp_ms;
-                    inc.machine_ip = t.machine_ip; inc.source = "traffic_classifier";
-                    inc.category = t.category; inc.severity = t.severity;
-                    inc.mitre_id = t.mitre_id; inc.description = t.description;
-                    ir_engine->report_incident(inc);
-                }
+                if (ir_engine) ir_engine->report_incident(incident_from_threat(t));
                 // Phase 9: Increment fleet counters
                 if (fleet_mgr) fleet_mgr->increment_threats(t.device_id);
                 // Phase 15: Feed to correlation engine
-                if (correlator) {
-                    CorrEvent ce;
-                    ce.device_id = t.device_id; ce.timestamp_ms = t.timestamp_ms;
-                    ce.source = "traffic"; ce.category = t.category;
-                    ce.severity = t.severity; ce.machine_ip = t.machine_ip;
-                    ce.detail = t.description;
-                    correlator->ingest(ce);
-                }
+                if (correlator) correlator->ingest(corr_event_from_threat(t));
             }
         }
 
@@ -739,15 +726,13 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 }
 
                 // Phase 8: Route IoC to incident response
-                if (ir_engine) {
-                    Incident inc;
-                    inc.device_id = current.device_id; inc.timestamp_ms = current.timestamp_ms;
-                    inc.machine_ip = machine_ip; inc.source = "threat_intel";
-                    inc.category = "ioc_match"; inc.severity = m.ioc.severity;
-                    inc.mitre_id = m.ioc.mitre_id; inc.description = m.ioc.description;
-                    inc.ioc_value = m.ioc.value;
-                    ir_engine->report_incident(inc);
-                }
+                if (ir_engine)
+                    ir_engine->report_incident(incident_from_ioc(current.device_id,
+                        current.timestamp_ms, machine_ip, m));
+                // Phase 15: Feed to correlation engine
+                if (correlator)
+                    correlator->ingest(corr_event_from_ioc(current.device_id,
+                        current.timestamp_ms, machine_ip, m));
                 if (fleet_mgr) fleet_mgr->increment_ioc_hits(current.device_id);
             }
         }
@@ -802,6 +787,8 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                     inc.ioc_value = nf.indicator;
                     ir_engine->report_incident(inc);
                 }
+                // Phase 15: Feed to correlation engine
+                if (correlator) correlator->ingest(corr_event_from_network_finding(nf));
             }
 
             // Update connection tracker
@@ -899,17 +886,15 @@ void process_fim_report(const char* payload_data, uint32_t payload_len,
         }
 
         // Phase 8: Route FIM to incident response
-        if (ir_engine) {
-            Incident inc;
-            inc.device_id = a.device_id; inc.timestamp_ms = a.timestamp_ms;
-            inc.machine_ip = a.machine_ip; inc.source = "fim";
-            inc.category = "fim_" + fim_change_str(a.change_type);
-            inc.severity = a.severity; inc.mitre_id = a.mitre_id;
-            inc.description = a.description; inc.file_path = a.path;
-            ir_engine->report_incident(inc);
-        }
+        if (ir_engine) ir_engine->report_incident(incident_from_fim(a));
         // Phase 9: Increment fleet counters
         if (fleet_mgr) fleet_mgr->increment_fim_changes(a.device_id);
+    }
+
+    // Phase 15: Feed to correlation engine: one event per kind of change and
+    // severity in this report, not one per file (see event_routing.h).
+    if (correlator) {
+        for (const auto& ce : corr_events_from_fim_alerts(alerts)) correlator->ingest(ce);
     }
 
     // Phase 9: Update FIM scan timestamp
@@ -938,14 +923,10 @@ void process_process_report(const char* data, uint32_t len, AgentSession& sessio
                 + " pid=" + std::to_string(c.process.pid)
                 + " name=" + c.process.name + " | " + c.reason);
 
-            if (correlator) {
-                CorrEvent ce;
-                ce.device_id = report.device_id; ce.timestamp_ms = report.timestamp_ms;
-                ce.source = "process"; ce.category = "suspicious";
-                ce.severity = "high"; ce.machine_ip = session.peer_ip;
-                ce.indicator = c.process.name; ce.detail = c.reason;
-                correlator->ingest(ce);
-            }
+            if (correlator)
+                correlator->ingest(corr_event_from_suspicious_process(
+                    report.device_id, report.timestamp_ms, session.peer_ip,
+                    c.process.name, c.reason));
 
             if (ir_engine) {
                 Incident inc;
@@ -1013,7 +994,8 @@ void process_session_report(const char* data, uint32_t len, AgentSession& sessio
             if (correlator) {
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = a.timestamp_ms;
-                ce.source = "session"; ce.category = "login_failed";
+                ce.source = seahorse::corr_source::kSession;
+                ce.category = seahorse::category::kLoginFailed;
                 ce.severity = "medium"; ce.machine_ip = session.peer_ip;
                 ce.target_user = a.username; ce.indicator = a.source_ip;
                 ce.detail = a.detail;
@@ -1026,7 +1008,8 @@ void process_session_report(const char* data, uint32_t len, AgentSession& sessio
             if (correlator) {
                 CorrEvent ce;
                 ce.device_id = report.device_id; ce.timestamp_ms = a.timestamp_ms;
-                ce.source = "session"; ce.category = "priv_escalation";
+                ce.source = seahorse::corr_source::kSession;
+                ce.category = seahorse::category::kPrivEscalation;
                 ce.severity = "high"; ce.machine_ip = session.peer_ip;
                 ce.target_user = a.username; ce.detail = a.detail;
                 correlator->ingest(ce);
@@ -1981,17 +1964,7 @@ int main(int argc, char* argv[]) {
                             + " | " + inc.description);
                     }
                     // Feed correlated incidents to IR engine
-                    if (ir_engine) {
-                        Incident ir_inc;
-                        ir_inc.device_id = inc.device_ids.empty() ? 0 : inc.device_ids[0];
-                        ir_inc.timestamp_ms = inc.first_seen_ms;
-                        ir_inc.source = "correlation";
-                        ir_inc.category = inc.rule_name;
-                        ir_inc.severity = inc.severity;
-                        ir_inc.mitre_id = inc.mitre_technique;
-                        ir_inc.description = inc.description;
-                        ir_engine->report_incident(ir_inc);
-                    }
+                    if (ir_engine) ir_engine->report_incident(incident_from_correlation(inc));
                 });
             logger->log(AsyncLogger::INFO,
                 "Correlation Engine: ENABLED | " + std::to_string(correlator->rule_count()) + " rules loaded");
