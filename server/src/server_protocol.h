@@ -31,6 +31,7 @@
 #include <iomanip>
 #include <functional>
 #include <memory>
+#include <exception>
 
 // =============================================================================
 // CONSTANTS
@@ -101,6 +102,38 @@ inline void safe_strncpy(char* dest, const char* src, size_t dest_size) {
     size_t i = 0;
     for (; i + 1 < dest_size && src[i] != '\0'; ++i) dest[i] = src[i];
     for (; i < dest_size; ++i) dest[i] = '\0';
+}
+
+// =============================================================================
+// TELEMETRY TEXT FIELDS
+// =============================================================================
+// machine_name, machine_ip and os_user arrive as fixed char arrays. The agent
+// NUL-terminates them, but nothing on the wire makes a sender do so, so the
+// server never reads them as C strings. Each is copied once, bounded by its
+// array, and control bytes (below 0x20, and DEL) become '?' as in the
+// certificate CN, so a CR or LF cannot start a line of its own in server.log
+// or alerts.log. process_report uses only these copies.
+inline std::string telemetry_text_field(const char* field, size_t field_size) {
+    std::string s(field, strnlen(field, field_size));
+    for (char& c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) c = '?';
+    }
+    return s;
+}
+
+struct TelemetryText {
+    std::string machine_name;
+    std::string machine_ip;
+    std::string os_user;
+};
+
+inline TelemetryText telemetry_text(const RawTelemetry& r) {
+    TelemetryText t;
+    t.machine_name = telemetry_text_field(r.machine_name, sizeof(r.machine_name));
+    t.machine_ip   = telemetry_text_field(r.machine_ip, sizeof(r.machine_ip));
+    t.os_user      = telemetry_text_field(r.os_user, sizeof(r.os_user));
+    return t;
 }
 
 inline uint64_t swap_uint64(uint64_t val) {
@@ -297,7 +330,8 @@ public:
 // =============================================================================
 class DynamicThreadPool {
 public:
-    struct Config { size_t min_threads = 2; size_t max_threads = 32; int idle_timeout_seconds = 30; };
+    struct Config { size_t min_threads = 2; size_t max_threads = 32; int idle_timeout_seconds = 30;
+                    AsyncLogger* logger = nullptr; };  // where a failed thread start is reported
 private:
     Config config_;
     std::queue<std::function<void()>> tasks_;
@@ -306,6 +340,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<size_t> active_workers_{0}, total_workers_{0}, pending_tasks_{0};
     std::vector<std::thread> workers_;
+    std::vector<std::thread::id> finished_;   // left on the idle timeout, not joined yet
     std::mutex workers_mutex_;
     std::thread monitor_;
 
@@ -316,7 +351,7 @@ private:
             { std::unique_lock<std::mutex> lock(queue_mutex_);
               bool got_work = cv_.wait_for(lock, std::chrono::seconds(config_.idle_timeout_seconds), [this] { return stop_ || !tasks_.empty(); });
               if (stop_ && tasks_.empty()) { total_workers_--; return; }
-              if (!got_work) { if (total_workers_.load() > config_.min_threads) { total_workers_--; return; } continue; }
+              if (!got_work) { if (total_workers_.load() > config_.min_threads) { total_workers_--; retire_self(); return; } continue; }
               if (tasks_.empty()) continue;
               task = std::move(tasks_.front()); tasks_.pop(); pending_tasks_--; }
             active_workers_++;
@@ -329,13 +364,41 @@ private:
         }
     }
     void spawn_worker() { std::lock_guard<std::mutex> lock(workers_mutex_); workers_.emplace_back(&DynamicThreadPool::worker_func, this); }
+    // A worker that leaves on the idle timeout is joined by monitor_func. An
+    // exited thread that is never joined keeps its whole stack mapping, so
+    // without this every scale-down leaked (max - min) stacks until thread
+    // creation failed. Called with queue_mutex_ held; nothing takes the two
+    // mutexes in the other order.
+    void retire_self() { std::lock_guard<std::mutex> lock(workers_mutex_); finished_.push_back(std::this_thread::get_id()); }
+    void reap_finished() {
+        std::lock_guard<std::mutex> lock(workers_mutex_);
+        for (const auto& id : finished_) {
+            for (auto it = workers_.begin(); it != workers_.end(); ++it) {
+                if (it->get_id() == id) { it->join(); workers_.erase(it); break; }
+            }
+        }
+        finished_.clear();
+    }
+    void report_spawn_failure(const std::exception& e) {
+        const std::string msg = std::string("Thread pool: could not start a worker thread (") + e.what()
+            + "); live workers " + std::to_string(total_workers_.load()) + ", retrying.";
+        if (config_.logger) config_.logger->log(AsyncLogger::ERROR_LOG, msg);
+        else std::cerr << msg << "\n";
+    }
     void monitor_func() {
         while (!stop_) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            reap_finished();
             size_t pending = pending_tasks_.load(), total = total_workers_.load(), active = active_workers_.load();
             if (pending > 0 && active >= total && total < config_.max_threads) {
                 size_t to_spawn = std::min({pending, config_.max_threads - total, (size_t)4});
-                for (size_t i = 0; i < to_spawn; i++) spawn_worker();
+                // std::thread throws std::system_error when no thread can be
+                // started (address space, memory or thread limit). Uncaught
+                // here it ended the server; the next tick tries again.
+                for (size_t i = 0; i < to_spawn; i++) {
+                    try { spawn_worker(); }
+                    catch (const std::exception& e) { report_spawn_failure(e); break; }
+                }
             }
         }
     }

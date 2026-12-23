@@ -101,6 +101,15 @@ inline std::string serialize_connection_report(const ConnectionReport& r) {
     return oss.str();
 }
 
+// Row limit for deserialize_connection_report(). The agent reports every
+// socket it finds, so no setting caps these rows; one frame
+// (seahorse::wire::kMaxPayloadBytes) does. Every connection row the agent
+// writes is at least 19 bytes (seven separators, a protocol, two ports, a
+// state of five or more letters, a pid and the newline) and every change row
+// is longer, so a frame holds fewer rows than this, connections and changes
+// together. A report with more did not come from the agent and is rejected.
+inline constexpr uint32_t kConnectionReportMaxRows = seahorse::wire::kMaxPayloadBytes / 19;
+
 inline ConnectionReport deserialize_connection_report(const std::string& data) {
     ConnectionReport r;
     std::istringstream iss(data);
@@ -116,9 +125,12 @@ inline ConnectionReport deserialize_connection_report(const std::string& data) {
         if (std::getline(hdr, tok, '|')) conn_count = seahorse::wire::to_u32(tok);
         if (std::getline(hdr, tok, '|')) change_count = seahorse::wire::to_u32(tok);
         (void)change_count;
+        if (conn_count > kConnectionReportMaxRows) return ConnectionReport{};
 
+        // Empty and short lines use up a slot but add no row.
         for (uint32_t i = 0; i < conn_count && std::getline(iss, line); i++) {
             if (line == "CONN_CHANGES") break;
+            if (seahorse::wire::field_count(line) < 8) continue;
             ConnectionEntry c;
             std::istringstream row(line);
             std::string t;
@@ -137,7 +149,9 @@ inline ConnectionReport deserialize_connection_report(const std::string& data) {
     // Read changes until CONN_END
     while (std::getline(iss, line)) {
         if (line == "CONN_END" || line == "CONN_CHANGES") continue;
-        if (line.empty()) continue;
+        if (seahorse::wire::field_count(line) < 5) continue;  // empty or short
+        if (r.connections.size() + r.changes.size() >= kConnectionReportMaxRows)
+            return ConnectionReport{};
         ConnectionChange ch;
         std::istringstream row(line);
         std::string t;

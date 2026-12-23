@@ -38,6 +38,7 @@
 #include "session_tracker.h"     // Phase 13: Session & auth tracking
 #include "software_inventory.h"  // Phase 14: Software inventory
 #include "log_batch.h"           // MSG_LOG_BATCH (0x0C)
+#include "report_frame.h"        // skip a report too big for one frame
 #ifdef _WIN32
 #include "win_event_log.h"
 #else
@@ -605,6 +606,17 @@ bool send_fim_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     // Serialize
     std::string payload = report.serialize();
 
+    // A report the server would refuse is skipped, not sent: the refusal
+    // closes the session and the next one would send this snapshot first
+    // again. The baseline stays as it was.
+    const std::string too_big = report_frame_error(
+        "FIM report (" + std::to_string(snapshot.size()) + " files)", payload.size(),
+        "Lower fim_max_files or narrow fim_watch_paths in client.conf.");
+    if (!too_big.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, too_big);
+        return true;
+    }
+
     // Send as v2 message with MSG_FIM_REPORT type
     PacketHeaderV2 hdr = build_v2_header(MSG_FIM_REPORT,
         static_cast<uint32_t>(payload.size()),
@@ -642,6 +654,13 @@ bool send_process_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     report.changes = changes;
 
     std::string data = serialize_process_report(report);
+    const std::string too_big = report_frame_error(
+        "Process report (" + std::to_string(procs.size()) + " processes)", data.size(),
+        "Set process_track_cmdline = false to leave command lines out.");
+    if (!too_big.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, too_big);
+        return true;  // skipped; the baseline stays as it was
+    }
     PacketHeaderV2 hdr = build_v2_header(MSG_PROCESS_REPORT, static_cast<uint32_t>(data.size()),
         reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
     if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
@@ -671,6 +690,13 @@ bool send_connection_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key
     report.changes = changes;
 
     std::string data = serialize_connection_report(report);
+    const std::string too_big = report_frame_error(
+        "Connection report (" + std::to_string(conns.size()) + " connections)", data.size(),
+        "No setting makes it smaller; connection_monitor_enabled = false stops the scan.");
+    if (!too_big.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, too_big);
+        return true;  // skipped; the baseline stays as it was
+    }
     PacketHeaderV2 hdr = build_v2_header(MSG_CONN_REPORT, static_cast<uint32_t>(data.size()),
         reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
     if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
@@ -703,6 +729,13 @@ bool send_session_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
         if (e.type == AuthEventType::AUTH_LOGIN_FAILED) report.failed_logins++;
 
     std::string data = serialize_session_report(report);
+    const std::string too_big = report_frame_error(
+        "Session report (" + std::to_string(sessions.size()) + " sessions)", data.size(),
+        "No setting makes it smaller; session_tracker_enabled = false stops the scan.");
+    if (!too_big.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, too_big);
+        return true;  // skipped
+    }
     PacketHeaderV2 hdr = build_v2_header(MSG_SESSION_REPORT, static_cast<uint32_t>(data.size()),
         reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
     if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
@@ -726,6 +759,13 @@ bool send_software_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) 
     report.changes = changes;
 
     std::string data = serialize_software_report(report);
+    const std::string too_big = report_frame_error(
+        "Software report (" + std::to_string(sw.size()) + " packages)", data.size(),
+        "No setting makes it smaller; software_inventory_enabled = false stops the scan.");
+    if (!too_big.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, too_big);
+        return true;  // skipped; the baseline stays as it was
+    }
     PacketHeaderV2 hdr = build_v2_header(MSG_SOFTWARE_REPORT, static_cast<uint32_t>(data.size()),
         reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
     if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
