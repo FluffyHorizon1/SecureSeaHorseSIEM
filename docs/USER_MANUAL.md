@@ -375,7 +375,7 @@ contain a `#`.
 |---|---|---|
 | `rest_enabled` | `true` | Enable REST API server |
 | `rest_port` | `8080` | REST API port |
-| `rest_bind` | `127.0.0.1` | REST API bind address (loopback default; requires strong token if non-loopback) |
+| `rest_bind` | `127.0.0.1` | REST API bind address (loopback default; requires strong token if non-loopback). An IPv4 address, or `localhost` (bound as `127.0.0.1`); any other value (a host name, `::1`, `127.1`) keeps the API down |
 | `rest_api_token` | _(empty)_ | Bearer token for API auth when RBAC is off. The API **refuses to start** with no token and no RBAC (any bind); values containing `changeme` are rejected. **Ignored when `rbac_enabled = true`** (it would bypass tenant scoping). Fresh installs must set a token or enable RBAC before the dashboard starts |
 | `rest_allow_noauth` | `false` | Dev only: allow an unauthenticated API when bound to loopback with no token and RBAC off |
 | `rest_cors_origin` | _(empty)_ | Allowed CORS origin (empty = same-origin only; never use `*` with tokens) |
@@ -421,7 +421,7 @@ contain a `#`.
 
 #### RBAC login throttle (`POST /api/auth/login`)
 
-Failed logins are counted per username and per client IP. Reaching the limit inside the window locks that key (HTTP `429` with `Retry-After`); the check runs before password hashing. The client IP is the direct peer unless `rest_trusted_proxies` is set (see below). Behind an unlisted reverse proxy all clients share the proxy's IP, so keep the per-IP limit well above the per-user limit.
+Failed logins are counted per username and per client IP. Reaching the limit inside the window locks that key (HTTP `429` with `Retry-After`); the check runs before password hashing. An attempt counts against both limits from the moment it is let through, so simultaneous requests cannot exceed them; while attempts in progress use up a limit, further requests get `429` with `Retry-After: 1`. The client IP is the direct peer unless `rest_trusted_proxies` is set (see below). Behind an unlisted reverse proxy all clients share the proxy's IP, so keep the per-IP limit well above the per-user limit.
 
 | Key | Default | Description |
 |---|---|---|
@@ -943,7 +943,7 @@ For large deployments (100+ agents):
 3. **Restrict REST API binding.** Set `rest_bind = 127.0.0.1` if the dashboard should only be accessed locally, or use a reverse proxy (nginx/Caddy) with HTTPS.
 4. **Firewall rules.** Only allow port 65432 from known agent subnets. Restrict port 8080 to admin networks.
 5. **PostgreSQL.** Use a dedicated database user with minimal privileges. Enable SSL for database connections.
-6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600.
+6. **File permissions.** Configuration files containing passwords should be mode 600. Certificate private keys should be mode 600. On Linux the server creates the RBAC store (`users.db`, `tenants.db`, `audit.log`) as mode 600, and a new `rbac/` directory as 700, owned by the account that first writes them (a later rewrite keeps the existing owner): run `--create-admin` as the account the server runs as (the installer's service user is `seahorse`), or afterwards run `chown -R seahorse:seahorse rbac` so the directory and its files, not only the files, belong to it. If `users.db` or `tenants.db` exists but the account cannot read it, the server logs an error at start-up, loads no accounts from it, and `--create-admin` refuses to run rather than replace it. Files and directories an earlier version created keep their mode until they are rewritten; run `chmod 700 rbac && chmod 600 rbac/*` once after upgrading.
 7. **Service user.** Run the server as a dedicated non-root user (the Linux installer creates `seahorse`).
 8. **Audit the API token.** The token is transmitted in HTTP headers. Use HTTPS (via reverse proxy) for production dashboard access.
 9. **Device binding.** Leave `mtls_device_bind = enforce` (the shipped default). Set `warn` or `off` only while reissuing client certificates that have no device id, then return the key to `enforce`.
