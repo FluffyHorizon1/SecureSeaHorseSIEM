@@ -17,6 +17,11 @@ set(SEAHORSE_TESTS
     test_wire_parse
     test_deserializers
     test_config
+    test_telemetry_text
+    test_log_batch_concurrent
+    test_report_limits
+    test_thread_pool
+    test_report_frame
     test_json_escape
     test_query_json
     test_hunt
@@ -87,6 +92,38 @@ if(TARGET test_syslog_listener)
     if(WIN32)
         target_link_libraries(test_syslog_listener PRIVATE ws2_32)
     endif()
+endif()
+
+# test_telemetry_text reads server.cpp.
+if(TARGET test_telemetry_text)
+    target_compile_definitions(test_telemetry_text PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
+# Two agents' log batches are ingested on two std::threads.
+if(TARGET test_log_batch_concurrent)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_log_batch_concurrent PRIVATE Threads::Threads)
+endif()
+
+# test_report_limits includes fim_common.h (OpenSSL), as test_deserializers does.
+if(TARGET test_report_limits)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_report_limits PRIVATE OpenSSL::Crypto)
+endif()
+
+# DynamicThreadPool starts and joins worker threads.
+if(TARGET test_thread_pool)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_thread_pool PRIVATE Threads::Threads)
+endif()
+
+# test_report_frame serializes FIM reports (fim_common.h, OpenSSL).
+if(TARGET test_report_frame)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_report_frame PRIVATE OpenSSL::Crypto)
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.

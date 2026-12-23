@@ -85,4 +85,18 @@ inline std::vector<AuthEvent> ingest_log_batch(SessionScanner& scanner,
     return events;
 }
 
+// Server entry point for one MSG_LOG_BATCH. The batch gets a scanner of its
+// own: parse_log_batch() drains everything pending on the scanner, so a
+// scanner shared between connections hands one device's events to another
+// batch running at the same time.
+inline std::vector<AuthEvent> ingest_log_batch(const LogBatch& batch,
+                                               const std::string& client_ip,
+                                               const AuthIngestHooks& hooks) {
+    SessionScannerConfig cfg;
+    cfg.enabled = true;
+    cfg.track_auth_events = true;
+    SessionScanner scanner(cfg);
+    return ingest_log_batch(scanner, batch, client_ip, hooks);
+}
+
 #endif

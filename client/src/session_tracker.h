@@ -126,6 +126,16 @@ inline std::string serialize_session_report(const SessionReport& r) {
     return oss.str();
 }
 
+// Row limits for deserialize_session_report(). The agent sends at most
+// max_auth_events auth events (cap_pending(); this constant is its default).
+// It does not cap sessions, so one frame (seahorse::wire::kMaxPayloadBytes)
+// does: every session row it writes is at least 13 bytes (six separators, a
+// session type of three or more letters, the login time, two flags and the
+// newline). A report with more rows did not come from the agent and is
+// rejected.
+inline constexpr uint32_t kSessionReportMaxAuthEvents = 500;
+inline constexpr uint32_t kSessionReportMaxSessions = seahorse::wire::kMaxPayloadBytes / 13;
+
 inline SessionReport deserialize_session_report(const std::string& data) {
     SessionReport r;
     std::istringstream iss(data);
@@ -142,9 +152,12 @@ inline SessionReport deserialize_session_report(const std::string& data) {
         if (std::getline(hdr, tok, '|')) auth_count = seahorse::wire::to_u32(tok);
         if (std::getline(hdr, tok, '|')) r.failed_logins = seahorse::wire::to_u32(tok);
         (void)auth_count;
+        if (sess_count > kSessionReportMaxSessions) return SessionReport{};
 
+        // Empty and short lines use up a slot but add no row.
         for (uint32_t i = 0; i < sess_count && std::getline(iss, line); i++) {
             if (line == "SESS_AUTH") break;
+            if (seahorse::wire::field_count(line) < 7) continue;
             SessionEntry s;
             std::istringstream row(line);
             std::string t;
@@ -161,6 +174,8 @@ inline SessionReport deserialize_session_report(const std::string& data) {
 
     while (std::getline(iss, line)) {
         if (line == "SESS_END" || line == "SESS_AUTH") continue;
+        if (seahorse::wire::field_count(line) < 6) continue;  // empty or short
+        if (r.auth_events.size() >= kSessionReportMaxAuthEvents) return SessionReport{};
         AuthEvent a;
         std::istringstream row(line);
         std::string t;
@@ -188,7 +203,7 @@ struct SessionScannerConfig {
     bool enabled           = true;
     int  scan_interval_s   = 60;
     bool track_auth_events = true;
-    int  max_auth_events   = 500;   // Per scan period
+    int  max_auth_events   = static_cast<int>(kSessionReportMaxAuthEvents);  // Per scan period
 };
 
 class SessionScanner {

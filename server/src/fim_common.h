@@ -80,6 +80,12 @@ struct FimChange {
 //   Entry lines:  <path>|<sha256>|<size_bytes>|<mtime_epoch>
 //   Terminator:   FIM_END
 // =============================================================================
+// Entry limit for FimReport::deserialize(): the agent's default fim_max_files
+// (client.conf). Every entry the agent writes carries a 64-character hash, so
+// a snapshot of that many files does not fit in one frame anyway; a report
+// with more entries is rejected.
+inline constexpr size_t kFimReportMaxEntries = 50000;
+
 struct FimReport {
     int32_t device_id    = 0;
     int64_t timestamp_ms = 0;
@@ -118,6 +124,7 @@ struct FimReport {
             constexpr size_t kFimEntryMinBytes = 6;
             const size_t cap = data.size() / kFimEntryMinBytes;
             if (count > cap) count = cap;
+            if (count > kFimReportMaxEntries) count = kFimReportMaxEntries;
             out.entries.reserve(count);
         } catch (...) {
             return false;
@@ -140,6 +147,7 @@ struct FimReport {
             } catch (...) {
                 continue;
             }
+            if (out.entries.size() >= kFimReportMaxEntries) return false;
             out.entries.push_back(std::move(entry));
         }
 
