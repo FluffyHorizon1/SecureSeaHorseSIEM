@@ -146,6 +146,8 @@ const SEV_CLASS=new Map([['critical','sev-critical'],['high','sev-high'],['mediu
 const CHANGE_CLASS=new Map([['added','change-added'],['modified','change-modified'],['deleted','change-deleted']]);
 function sevClass(s){return SEV_CLASS.get(String(s||'low').toLowerCase())||'sev-other'}
 function changeClass(c){return CHANGE_CLASS.get(String(c||'added').toLowerCase())||'change-other'}
+// A stats card shows a number. Anything else in the answer counts as 0.
+function num(v){return Number.isFinite(v)?v:0}
 function fmtTime(ms){if(!ms)return'-';const d=new Date(Number(ms));return d.toLocaleTimeString()}
 
 async function refresh(){
@@ -158,17 +160,17 @@ async function refresh(){
       api('/api/events?limit=50')
     ]);
 
-    // Stats cards (no user input -- stats.* are all numeric)
+    // Stats cards. num() lets nothing but a number into this markup.
     const sr=document.getElementById('stats-row');
     sr.innerHTML=`
-      <div class="stat-card info"><div class="label">Fleet Online</div><div class="value">${stats.fleet_online||stats.devices_online||0}</div><div class="sub">of ${stats.fleet_total||0} devices</div></div>
-      <div class="stat-card ${(stats.total_threats||0)>0?'critical':'ok'}"><div class="label">Threats</div><div class="value">${stats.total_threats||0}</div><div class="sub">detected</div></div>
-      <div class="stat-card ${(stats.total_ioc_hits||0)>0?'warn':'ok'}"><div class="label">IoC Hits</div><div class="value">${stats.total_ioc_hits||0}</div><div class="sub">feed matches</div></div>
-      <div class="stat-card ${(stats.total_fim_changes||0)>0?'warn':'ok'}"><div class="label">FIM Changes</div><div class="value">${stats.total_fim_changes||0}</div><div class="sub">file integrity</div></div>
-      <div class="stat-card ${(stats.ir_blocked_ips||0)>0?'warn':'ok'}"><div class="label">Blocked IPs</div><div class="value">${stats.ir_blocked_ips||0}</div><div class="sub">${stats.ir_quarantined||0} quarantined</div></div>
-      <div class="stat-card ${(stats.net_findings||0)>0?'warn':'ok'}"><div class="label">Net Findings</div><div class="value">${stats.net_findings||0}</div><div class="sub">deep inspection</div></div>
-      <div class="stat-card info"><div class="label">IR Actions</div><div class="value">${stats.ir_actions_executed||0}</div><div class="sub">${stats.ir_incidents||0} incidents</div></div>
-      <div class="stat-card info"><div class="label">Uptime</div><div class="value">${stats.uptime_hours||0}h</div><div class="sub">${stats.api_requests||0} API reqs</div></div>
+      <div class="stat-card info"><div class="label">Fleet Online</div><div class="value">${num(stats.fleet_online)||num(stats.devices_online)}</div><div class="sub">of ${num(stats.fleet_total)} devices</div></div>
+      <div class="stat-card ${num(stats.total_threats)>0?'critical':'ok'}"><div class="label">Threats</div><div class="value">${num(stats.total_threats)}</div><div class="sub">detected</div></div>
+      <div class="stat-card ${num(stats.total_ioc_hits)>0?'warn':'ok'}"><div class="label">IoC Hits</div><div class="value">${num(stats.total_ioc_hits)}</div><div class="sub">feed matches</div></div>
+      <div class="stat-card ${num(stats.total_fim_changes)>0?'warn':'ok'}"><div class="label">FIM Changes</div><div class="value">${num(stats.total_fim_changes)}</div><div class="sub">file integrity</div></div>
+      <div class="stat-card ${num(stats.ir_blocked_ips)>0?'warn':'ok'}"><div class="label">Blocked IPs</div><div class="value">${num(stats.ir_blocked_ips)}</div><div class="sub">${num(stats.ir_quarantined)} quarantined</div></div>
+      <div class="stat-card ${num(stats.net_findings)>0?'warn':'ok'}"><div class="label">Net Findings</div><div class="value">${num(stats.net_findings)}</div><div class="sub">deep inspection</div></div>
+      <div class="stat-card info"><div class="label">IR Actions</div><div class="value">${num(stats.ir_actions_executed)}</div><div class="sub">${num(stats.ir_incidents)} incidents</div></div>
+      <div class="stat-card info"><div class="label">Uptime</div><div class="value">${num(stats.uptime_hours)}h</div><div class="sub">${num(stats.api_requests)} API reqs</div></div>
     `;
 
     // XSS DEFENSE: Every field below comes from the database and may contain
