@@ -22,7 +22,7 @@ New:
 10. `db/rest/dashboard: keep rows with odd text, show an outage as one`
 11. `agent: survive hostile input and dead links, deliver every log line`
 
-This file is the last commit. main still has the Phase 36 HANDOFF.md, which this one overwrites. Remove the file before the merge.
+After them comes one commit that makes the tests build and pass on Windows. This file is the last commit. main still has the Phase 36 HANDOFF.md, which this one overwrites. Remove the file before the merge.
 
 ## Why
 The commit messages say what was wrong in each area. The ones that hit every installation:
@@ -59,7 +59,8 @@ The commit messages say what was wrong in each area. The ones that hit every ins
 - correlation: 1.9 million events a second with a full window, 393 before with 20,000 stored; 590,476 incidents in 12,000 random streams, all identical to the previous engine
 - real server and agent, before and after: 800 log lines in 20 s (344 arrived, now 800); 100 lines over a link that is cut silently (58, now 100); a scan of 700 files of 100 MB (3 sessions and 2 telemetry reports in 200 s, now 1 and 99); a locked telemetry table (agents waited 19 s, now 2 s); 2,400 slow connections (the server was gone within 5 s, now 72 threads and agents are answered)
 - fresh installation, upgrade while running, and an upgrade from real 5.1.1 programs and certificates under systemd 255
-- could not run: a Windows host. The Windows parts compile in CI and were never executed.
+- Windows: server, agent and all 52 test programs cross-compiled with MinGW-w64, the tests run under Wine 9 and pass, also from a tree with Windows line endings (main: 25 of 25). With -Wshadow -Wconversion -Wsign-conversion there is no warning on an added line.
+- not run: MSVC, which CI starts only for a pull request since #51, and a real Windows host. The Windows job is the one to watch.
 
 ## Not done / watch out
 
@@ -89,7 +90,7 @@ Known weak spots, all from before:
 - The agent's receiver thread reads from the TLS object while the main thread writes to it. OpenSSL does not allow that. ThreadSanitizer shows it when a link breaks; no failure was seen. It needs a different read/write structure, and Phase 37 will put more traffic on that connection.
 - An accepted syslog collector that sends one record byte by byte holds up the shutdown of the server.
 - 64 slow connections can make the REST API unavailable for as long as somebody keeps them up; the agents are not affected.
-- The Windows branches of the agent, of the syslog listener and of the REST server compile in CI and have never been run.
+- The Windows branches of the agent, of the syslog listener and of the REST server have never run on a real Windows host.
 
 Open pull requests (both also delete this file): #59 merges with this branch without a conflict. #60 has three, all "keep both sides": the includes and the start of the session loop in `client/src/client.cpp`, and the test list in `tests/CMakeLists.txt`. In the loop keep `last_blocklist` in front of `guarded_send`, and `for (;;)` with its first `if` instead of the `while`.
 
