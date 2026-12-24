@@ -121,6 +121,25 @@ export const shown = {
 };
 
 /**
+ * The classes a severity cell and a change cell can have. There are no
+ * others: a value the page does not know gets the last one of its list.
+ */
+export const SEVERITY_CLASSES = ['sev-critical', 'sev-high', 'sev-medium', 'sev-low', 'sev-other'];
+export const CHANGE_CLASSES = ['change-added', 'change-modified', 'change-deleted', 'change-other'];
+
+/** The class of a severity cell. Letter case does not matter, and an empty severity counts as low. */
+export function severityClass(severity: string): string {
+  const name = `sev-${(severity || 'low').toLowerCase()}`;
+  return SEVERITY_CLASSES.includes(name) ? name : 'sev-other';
+}
+
+/** The class of a change cell. Letter case does not matter, and an empty change type counts as added. */
+export function changeClass(changeType: string): string {
+  const name = `change-${(changeType || 'added').toLowerCase()}`;
+  return CHANGE_CLASSES.includes(name) ? name : 'change-other';
+}
+
+/**
  * The elements and attributes the page's template writes for a row, in the
  * form Panel.outline() reports them: the tag, its attribute names in
  * alphabetical order (with the value for class and colspan), and its child
@@ -128,11 +147,11 @@ export const shown = {
  * template.
  */
 export const outlineOf = {
-  threats: (row: Threat) => `tr(td,td,td,td[class="sev-${row.severity.toLowerCase()}"],td[class="mitre"],td[title])`,
-  iocs: (row: IocMatch) => `tr(td,td,td(span[class="tag"]),td[title],td[class="sev-${row.severity.toLowerCase()}"],td)`,
+  threats: (row: Threat) => `tr(td,td,td,td[class="${severityClass(row.severity)}"],td[class="mitre"],td[title])`,
+  iocs: (row: IocMatch) => `tr(td,td,td(span[class="tag"]),td[title],td[class="${severityClass(row.severity)}"],td)`,
   fims: (row: FimEvent) =>
-    `tr(td,td,td[class="change-${row.change_type.toLowerCase()}"],td[title],td[class="sev-${row.severity.toLowerCase()}"],td[class="mitre"])`,
-  events: (row: SecurityEvent) => `tr(td,td,td,td[class="sev-${row.severity.toLowerCase()}"],td[title])`,
+    `tr(td,td,td[class="${changeClass(row.change_type)}"],td[title],td[class="${severityClass(row.severity)}"],td[class="mitre"])`,
+  events: (row: SecurityEvent) => `tr(td,td,td,td[class="${severityClass(row.severity)}"],td[title])`,
   emptyLine: (panel: PanelName) => `tr(td[class="empty"][colspan="${PANELS[panel].columns.length}"])`,
 };
 
@@ -148,13 +167,21 @@ export const TEMPLATE_ATTRIBUTES = [
   'style', 'title', 'type',
 ];
 
-/** The page's signal colours, as getComputedStyle() reports them. */
+/** Every class name the page's template (and its own script) can produce. */
+export const TEMPLATE_CLASSES = [
+  'badge', 'container', 'critical', 'dot', 'empty', 'error', 'green', 'info', 'label', 'login-box', 'login-overlay',
+  'mitre', 'ok', 'panel', 'panel-body', 'panel-header', 'panels', 'red', 'stat-card', 'stats-row', 'status', 'sub',
+  'tag', 'topbar', 'value', 'warn', ...SEVERITY_CLASSES, ...CHANGE_CLASSES,
+];
+
+/** The page's signal colours and that of plain text in a table, as getComputedStyle() reports them. */
 export const COLOUR = {
   red: 'rgb(248, 81, 73)',
   amber: 'rgb(210, 153, 34)',
   green: 'rgb(63, 185, 80)',
   blue: 'rgb(88, 166, 255)',
   grey: 'rgb(139, 148, 158)',
+  plain: 'rgb(201, 209, 217)',
 } as const;
 
 /** The name of a colour above, or the value itself for any other. */
@@ -266,6 +293,11 @@ export class Panel {
       };
       return Array.from(body.children, outline);
     });
+  }
+
+  /** The class attribute of one column's cells, top to bottom (null for none). Columns count from 0. */
+  classes(column: number): Promise<(string | null)[]> {
+    return this.body.evaluate((body, at) => Array.from(body.children, (row) => row.children[at].getAttribute('class')), column);
   }
 
   /** The text colour of one column's cells, top to bottom. Columns count from 0. */
@@ -502,13 +534,14 @@ export class Dashboard {
 
   /**
    * The whole document holds nothing the page's own template does not
-   * write: no other element or attribute, no event handler but the Sign In
-   * button's, no second script, no id used twice.
+   * write: no other element, attribute or class name, no event handler but
+   * the Sign In button's, no second script, no id used twice.
    */
   async expectOnlyTemplateMarkup(): Promise<void> {
     const found = await this.page.evaluate(() => {
       const elements = new Set<string>();
       const attributes = new Set<string>();
+      const classes = new Set<string>();
       const handlers: string[] = [];
       const ids = new Map<string, number>();
       for (const element of Array.from(document.querySelectorAll('*'))) {
@@ -517,11 +550,13 @@ export class Dashboard {
           attributes.add(attribute.name);
           if (attribute.name.startsWith('on')) handlers.push(`${element.localName}[${attribute.name}]`);
         }
+        for (const name of Array.from(element.classList)) classes.add(name);
         if (element.id) ids.set(element.id, (ids.get(element.id) ?? 0) + 1);
       }
       return {
         elements: [...elements],
         attributes: [...attributes],
+        classes: [...classes],
         handlers,
         repeatedIds: [...ids].filter(([, count]) => count > 1).map(([id]) => id),
         scripts: document.scripts.length,
@@ -529,6 +564,7 @@ export class Dashboard {
     });
     expect(found.elements.filter((name) => !TEMPLATE_ELEMENTS.includes(name)), 'elements the template does not write').toEqual([]);
     expect(found.attributes.filter((name) => !TEMPLATE_ATTRIBUTES.includes(name)), 'attributes the template does not write').toEqual([]);
+    expect(found.classes.filter((name) => !TEMPLATE_CLASSES.includes(name)), 'class names the template does not write').toEqual([]);
     expect(found.handlers, 'event handler attributes').toEqual(['button[onclick]']);
     expect(found.repeatedIds, 'ids used more than once').toEqual([]);
     expect(found.scripts, 'script elements').toBe(1);

@@ -210,6 +210,7 @@ test('a new threat is listed', async ({ dashboard, seed, issues }) => {
 | `specs/panels.spec.ts` | What the panels and the stats cards show |
 | `specs/refresh.spec.ts` | The refresh every 15 seconds, and a server that cannot be reached |
 | `specs/hostile-text.spec.ts` | Markup and other hostile text in the database is shown as text |
+| `specs/class-names.spec.ts` | Severity and change type get their class from a fixed list, whatever the value |
 | `specs/secrets.spec.ts` | The suite's own handling of secrets |
 | `support/fixtures.ts` | The fixtures of a test |
 | `support/dashboard.ts` | The page: opening, signing in, reading it, and what it should look like |

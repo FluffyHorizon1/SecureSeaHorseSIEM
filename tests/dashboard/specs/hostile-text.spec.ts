@@ -12,8 +12,8 @@
 //   - the rows before and after it, and the other panels, are all there;
 //   - nothing ran: no dialog, no request, no console error.
 //
-// severity and change_type are not covered here. They also choose the class
-// of their cell, and have tests of their own.
+// severity and change_type are not covered here. The page also uses those two
+// to choose a class, which is what class-names.spec.ts is about.
 
 import { expect, test } from '../support/fixtures';
 import { COLUMN_LENGTH } from '../support/rows';
