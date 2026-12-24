@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <iomanip>
 #include <algorithm>
 #include <cstdint>
 
@@ -42,6 +43,7 @@ struct ThreatDetection {
     std::string sub_type;      // Specific variant, e.g. "ddos_syn_flood"
     std::string severity;      // "low", "medium", "high", "critical"
     double      confidence = 0.0;    // 0.0 - 1.0
+    int         repeat_count = 1;    // Times this (device, sub_type) matched in the cooldown window
 
     // --- MITRE ATT&CK ---
     std::string mitre_id;      // e.g. "T1498.001"
@@ -81,10 +83,15 @@ struct ClassifierConfig {
     double exfil_outbound_abs_bytes  = 50e6; // Absolute: 50MB/interval outbound
     double exfil_ratio_z             = 2.5;  // In/out ratio anomaly
 
-    // --- C2 Beaconing thresholds ---
-    double c2_interval_jitter_max    = 0.15; // Max CoV (coefficient of variation)
-                                              // of report intervals to flag beaconing
-    int    c2_min_samples            = 10;   // Min intervals before checking
+    // --- C2 Beaconing ---
+    // Log signatures only. The gap between agent reports is the agent's own
+    // fixed sleep (CLIENT_SLEEP_MS, ~2 s), so a jitter threshold on that gap
+    // flags healthy hosts. cls_c2_jitter_max is not read: raising it widens
+    // the match and creates more false positives, not fewer.
+    // One stored alert per (device, sub_type) inside this window. Further
+    // matches increment repeat_count and are not emitted again. Clamped to
+    // 15..60 minutes; the default is 30.
+    int    c2_alert_cooldown_min     = 30;
 
     // --- Lateral Movement thresholds ---
     int    lateral_internal_scan_min = 5;    // Min internal scan indicators in logs
@@ -103,6 +110,7 @@ public:
                                 const BaselineTracker::Config& bl_cfg)
         : config_(cfg), baselines_(bl_cfg)
     {
+        config_.c2_alert_cooldown_min = clamp_c2_cooldown_min(config_.c2_alert_cooldown_min);
         compile_patterns();
     }
 
@@ -166,6 +174,27 @@ public:
     // --- Diagnostics ---
     size_t baselined_devices() const { return baselines_.device_count(); }
     const ClassifierConfig& config() const { return config_; }
+
+    // Repeat count for the C2 alert currently held for this device and
+    // sub_type (0 if none). The held alert is the one stored row: later
+    // matches in the cooldown window update this count and are not returned
+    // by classify(), so they are not written again or sent to incident response.
+    int c2_repeat_count(int32_t device_id, const std::string& sub_type) const {
+        std::lock_guard<std::mutex> lock(c2_mu_);
+        auto it = c2_slots_.find(c2_slot_key(device_id, sub_type));
+        if (it == c2_slots_.end()) return 0;
+        return it->second.repeat_count;
+    }
+
+    // Copy of that held alert, including the current repeat_count.
+    bool c2_stored_alert(int32_t device_id, const std::string& sub_type,
+                         ThreatDetection& out) const {
+        std::lock_guard<std::mutex> lock(c2_mu_);
+        auto it = c2_slots_.find(c2_slot_key(device_id, sub_type));
+        if (it == c2_slots_.end() || it->second.repeat_count <= 0) return false;
+        out = it->second.alert;
+        return true;
+    }
 
 private:
     ClassifierConfig config_;
@@ -232,10 +261,23 @@ private:
         pat_.service_probe   = rx(R"(service probe|banner grab|version detection|fingerprint)");
 
         // --- C2 Beaconing ---
+        // Case-insensitive, but anchored. The previous patterns matched
+        // ordinary text: "reverse.*shell" inside "Reverse DNS lookup ... shell",
+        // bare "type65" inside DNS HTTPS/SVCB records and "prototype655", and
+        // "check-in interval" / "callback interval" in config status lines.
         pat_.c2_cobalt_strike = rx(R"(cobalt\s*strike|beacon\.dll|cobaltstrike)");
-        pat_.c2_meterpreter   = rx(R"(meterpreter|reverse.*shell|reverse_tcp|reverse_https)");
-        pat_.c2_beacon_pattern = rx(R"(callback.*interval|beacon.*sleep|heartbeat.*c2|check.in.*interval)");
-        pat_.dns_txt_query    = rx(R"(dns.*txt\s*query|type65|iodine|dnscat|dns2tcp)");
+        pat_.c2_meterpreter   = rx(
+            R"(\bmeterpreter\b|\breverseshell\b|\breverse[ _-]shell\b|\breverse_tcp\b|\breverse_https\b)");
+        // Plain interval wording is not a beacon. Require beacon-sleep /
+        // heartbeat-c2, or an interval phrase next to an explicit C2 token.
+        pat_.c2_beacon_pattern = rx(
+            R"(\bbeacon[ _-]*sleep\b)"
+            R"(|\bheartbeat[ _-]*c2\b)"
+            R"(|(?:\bc2\b|\bbeacon\b|\bcobalt(?:\s*strike)?\b|\bmeterpreter\b).{0,60}(?:callback|check[-_ ]?in)[ _-]*interval)"
+            R"(|(?:callback|check[-_ ]?in)[ _-]*interval.{0,60}(?:\bc2\b|\bbeacon\b|\bcobalt(?:\s*strike)?\b|\bmeterpreter\b))");
+        // No bare type65. Tool names are whole words (dnscat and dnscat2).
+        pat_.dns_txt_query    = rx(
+            R"(\bdns\s+txt\s+quer(?:y|ies)\b|\biodine\b|\bdnscat2?\b|\bdns2tcp\b)");
 
         // --- Lateral Movement ---
         pat_.internal_scan  = rx(R"(scanning\s+(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)|internal\s+scan|subnet\s+scan)");
@@ -521,63 +563,106 @@ private:
                              int32_t dev, int64_t ts, const std::string& ip,
                              const DeviceBaseline& bl, const std::string& log)
     {
-        // --- Statistical: low-jitter periodic reporting (beaconing indicator) ---
-        // A legitimate host has variable report intervals.
-        // C2 beacons have very regular intervals (low coefficient of variation).
-        if (bl.report_interval_ms.is_ready() &&
-            bl.report_interval_ms.samples >= config_.c2_min_samples)
-        {
-            double mean = bl.report_interval_ms.mean;
-            double sd   = bl.report_interval_ms.stddev();
-
-            if (mean > 0) {
-                double cov = sd / mean;  // Coefficient of variation
-
-                if (cov < config_.c2_interval_jitter_max && cov > 0.001) {
-                    // Very regular intervals -- suspicious
-                    double conf = 0.4 + (config_.c2_interval_jitter_max - cov) / config_.c2_interval_jitter_max * 0.4;
-
-                    std::stringstream evidence;
-                    evidence << "interval_mean=" << std::fixed << std::setprecision(0) << mean
-                             << "ms stddev=" << std::setprecision(0) << sd
-                             << "ms CoV=" << std::setprecision(4) << cov;
-
-                    threats.push_back(make_threat(
-                        "c2_beaconing", "c2_periodic_beacon", "high", conf, dev, ts, ip,
-                        "Periodic callback pattern detected -- low jitter interval (possible C2 beacon)",
-                        evidence.str()));
-                }
-            }
-        }
+        (void)bl;  // report_interval_ms is the agent's own sleep, not a beacon
+        // Log signatures only. Spotting a real beacon needs per-destination
+        // connection timing, which this classifier does not have.
 
         // --- Log-based: Known C2 framework signatures ---
         if (count_matches(log, pat_.c2_cobalt_strike) > 0) {
-            threats.push_back(make_threat(
-                "c2_beaconing", "c2_known_framework", "critical", 0.9, dev, ts, ip,
+            emit_c2(threats, "c2_known_framework", "critical", 0.9, dev, ts, ip,
                 "Cobalt Strike beacon signature detected",
-                log.substr(0, 256)));
+                log.substr(0, 256));
         }
         if (count_matches(log, pat_.c2_meterpreter) > 0) {
-            threats.push_back(make_threat(
-                "c2_beaconing", "c2_known_framework", "critical", 0.9, dev, ts, ip,
+            emit_c2(threats, "c2_known_framework", "critical", 0.9, dev, ts, ip,
                 "Meterpreter / reverse shell signature detected",
-                log.substr(0, 256)));
+                log.substr(0, 256));
         }
         if (count_matches(log, pat_.c2_beacon_pattern) > 0) {
-            threats.push_back(make_threat(
-                "c2_beaconing", "c2_http_beacon", "high", 0.7, dev, ts, ip,
+            emit_c2(threats, "c2_http_beacon", "high", 0.7, dev, ts, ip,
                 "C2 beacon communication pattern in logs",
-                log.substr(0, 256)));
+                log.substr(0, 256));
         }
 
         // --- DNS-based C2 ---
         if (count_matches(log, pat_.dns_txt_query) > 0) {
-            threats.push_back(make_threat(
-                "c2_beaconing", "c2_dns_beacon", "high", 0.8, dev, ts, ip,
+            emit_c2(threats, "c2_dns_beacon", "high", 0.8, dev, ts, ip,
                 "DNS-based C2 channel indicators (TXT queries / tunneling tool)",
-                log.substr(0, 256)));
+                log.substr(0, 256));
         }
     }
+
+    // Emit a C2 alert only when this (device, sub_type) has not already been
+    // stored inside the cooldown window. Repeats update the held alert's
+    // repeat_count and are dropped, so threat_detections, alert history, and
+    // incident response each see one row per window.
+    void emit_c2(std::vector<ThreatDetection>& threats,
+                 const std::string& sub_type,
+                 const std::string& severity,
+                 double confidence,
+                 int32_t dev, int64_t ts, const std::string& ip,
+                 const std::string& desc,
+                 const std::string& evidence)
+    {
+        ThreatDetection t = make_threat(
+            "c2_beaconing", sub_type, severity, confidence, dev, ts, ip, desc, evidence);
+        if (admit_c2(t)) threats.push_back(std::move(t));
+    }
+
+    static int clamp_c2_cooldown_min(int minutes) {
+        if (minutes < 15) return 15;
+        if (minutes > 60) return 60;
+        return minutes;
+    }
+
+    static std::string c2_slot_key(int32_t device_id, const std::string& sub_type) {
+        return std::to_string(device_id) + "\n" + sub_type;
+    }
+
+    struct C2AlertSlot {
+        int64_t first_ms = 0;
+        int64_t last_ms = 0;
+        int repeat_count = 0;
+        std::string base_description;
+        ThreatDetection alert;
+    };
+
+    // true = caller should store this alert (a new window). false = repeat.
+    bool admit_c2(ThreatDetection& t) {
+        std::lock_guard<std::mutex> lock(c2_mu_);
+        const int64_t window_ms =
+            static_cast<int64_t>(config_.c2_alert_cooldown_min) * 60LL * 1000LL;
+        const std::string key = c2_slot_key(t.device_id, t.sub_type);
+        auto it = c2_slots_.find(key);
+        if (it != c2_slots_.end() && it->second.repeat_count > 0) {
+            const int64_t age = t.timestamp_ms - it->second.first_ms;
+            const int64_t abs_age = age < 0 ? -age : age;
+            if (abs_age < window_ms) {
+                C2AlertSlot& slot = it->second;
+                slot.repeat_count += 1;
+                slot.last_ms = t.timestamp_ms;
+                slot.alert.repeat_count = slot.repeat_count;
+                slot.alert.timestamp_ms = t.timestamp_ms;
+                slot.alert.evidence = t.evidence;
+                slot.alert.description = slot.base_description
+                    + " (repeated " + std::to_string(slot.repeat_count)
+                    + " times within the cooldown window)";
+                return false;
+            }
+        }
+        t.repeat_count = 1;
+        C2AlertSlot slot;
+        slot.first_ms = t.timestamp_ms;
+        slot.last_ms = t.timestamp_ms;
+        slot.repeat_count = 1;
+        slot.base_description = t.description;
+        slot.alert = t;
+        c2_slots_[key] = std::move(slot);
+        return true;
+    }
+
+    mutable std::mutex c2_mu_;
+    std::map<std::string, C2AlertSlot> c2_slots_;
 
     // =========================================================================
     // 6. LATERAL MOVEMENT DETECTION
