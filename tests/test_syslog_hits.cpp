@@ -19,7 +19,7 @@ using seahorse::syslog::SyslogIngestor;
 using seahorse::syslog::report_syslog_hits;
 
 static std::string slurp(const std::filesystem::path& p) {
-    std::ifstream in(p, std::ios::binary);
+    std::ifstream in(p);   // as text: Windows ends lines with \r\n
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 

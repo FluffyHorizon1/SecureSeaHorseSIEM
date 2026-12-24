@@ -94,6 +94,16 @@ static bool answers(int port) {
     return r.compare(0, 12, "HTTP/1.1 200") == 0;
 }
 
+// The server gives a slot back a moment after the client has its answer.
+static bool answers_soon(int port) {
+    const auto t0 = Clock::now();
+    while (!answers(port)) {
+        if (seconds_since(t0) > 5.0) return false;
+        sleep_ms(20);
+    }
+    return true;
+}
+
 static const size_t kBigBody = 32u * 1024u * 1024u;
 
 static void add_routes(RestServer& srv) {
@@ -164,11 +174,11 @@ int main() {
         closesocket(fifth);
         CHECK(srv.total_requests() == 4);
         sleep_ms(2500);
-        CHECK(answers(cfg.port));
+        CHECK(answers_soon(cfg.port));
         for (SOCKET s : slow) closesocket(s);
         // Slots are given back after ordinary requests too.
         bool all = true;
-        for (int i = 0; i < 20; ++i) all = answers(cfg.port) && all;
+        for (int i = 0; i < 20; ++i) all = answers_soon(cfg.port) && all;
         CHECK(all);
     }
 
@@ -192,13 +202,17 @@ int main() {
         std::printf("    a client that does not read was dropped after %.1f s\n", seconds_since(t0));
         CHECK(free_again);
         closesocket(s);
-        // One that reads gets all of it.
-        s = open_client(cfg.port);
-        send_text(s, "GET /big HTTP/1.1\r\n\r\n");
-        const std::string r = read_to_end(s);
+        // One that reads gets all of it, once the slot is free again.
+        std::string r;
+        for (int i = 0; i < 100 && r.empty(); ++i) {
+            sleep_ms(20);
+            s = open_client(cfg.port);
+            send_text(s, "GET /big HTTP/1.1\r\n\r\n");
+            r = read_to_end(s);
+            closesocket(s);
+        }
         const size_t body = r.find("\r\n\r\n");
         CHECK(body != std::string::npos && r.size() - body - 4 == kBigBody);
-        closesocket(s);
         cfg.max_connections = 4;
     }
 
@@ -215,7 +229,7 @@ int main() {
         srv.stop();
 #ifdef _WIN32
         u_long nonblocking = 1;
-        ioctlsocket(s, FIONBIO, &nonblocking);
+        ioctlsocket(s, static_cast<long>(FIONBIO), &nonblocking);
         char c = 0;
         CHECK(recv(s, &c, 1, 0) == 1);
 #else

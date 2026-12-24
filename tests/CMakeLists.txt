@@ -82,6 +82,11 @@ foreach(t ${SEAHORSE_TESTS})
     add_executable(${t} ${t}.cpp)
     target_compile_features(${t} PRIVATE cxx_std_17)
     target_include_directories(${t} PRIVATE ${SERVER_SRC} ${CLIENT_SRC} ${CMAKE_CURRENT_SOURCE_DIR})
+    if(WIN32)
+        # Many headers use sockets or inet_pton(), and only MSVC reads the
+        # "pragma comment" that some of them have for this.
+        target_link_libraries(${t} PRIVATE ws2_32)
+    endif()
     if(MSVC)
         target_compile_definitions(${t} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
         # /W3 must not follow /W4: MSVC keeps the last warning level.
