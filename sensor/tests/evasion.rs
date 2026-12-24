@@ -84,7 +84,7 @@ fn open_with_stamps(net: &mut Net) -> Conn {
 fn packets_that_the_server_does_not_take() {
     type Trick = fn(&mut Net) -> Conn;
     // Does the server get two versions of the same bytes?
-    let tricks: [(&str, bool, Trick); 28] = [
+    let tricks: [(&str, bool, Trick); 29] = [
         ("none", false, |net| open(net)),
         ("data before the SYN", false, |net| {
             net.frame(&new().up(0, 1_000_000, b"x"));
@@ -147,6 +147,22 @@ fn packets_that_the_server_does_not_take() {
         }),
         ("bytes outside the window", false, |net| {
             send(net, &|conn| conn.up(ACK, 3_000_000, b"x"), 0)
+        }),
+        ("a decoy that starts inside the window", true, |net| {
+            let mut conn = new();
+            net.frame(&conn.up(SYN, 0, b""));
+            conn.client_seq += 1;
+            conn.window = 10;
+            net.frame(&conn.down(SYN | ACK, 0, b""));
+            conn.window = u16::MAX;
+            conn.server_seq += 1;
+            net.frame(&conn.up(ACK, 0, b""));
+            net.frame(&conn.up(ACK, 0, &[&EVIL[..10], &DECOY[10..]].concat()));
+            // The server takes ten bytes of it, and then it has room for more.
+            conn.client_seq += 10;
+            net.frame(&conn.down(ACK, 0, b""));
+            conn.client_seq -= 10;
+            conn
         }),
         ("a decoy that confirms too much", true, |net| {
             let conn = open(net);
@@ -254,6 +270,91 @@ fn packets_that_the_server_does_not_take() {
                 let anomalies = net.of_type("anomaly");
                 assert_eq!(anomalies.len(), usize::from(two_versions), "{place}");
             }
+        }
+    }
+}
+
+/// TCP Fast Open: the server takes the data in a SYN, and a connection on the
+/// same ports was there before.
+#[test]
+fn data_in_a_syn_on_used_ports() {
+    type End = fn(&mut Conn, &mut Net);
+    let ends: [(&str, End); 4] = [
+        ("closed", |conn, net| conn.close(net)),
+        ("reset", |conn, net| net.frame(&conn.up(RST, 0, b""))),
+        ("reset by the server", |conn, net| net.frame(&conn.down(RST, 0, b""))),
+        ("not closed as far as the sensor knows", |_, _| {}),
+    ];
+    // SYNs that the server does not answer, before and after the one that it
+    // does, and their hops.
+    let others = [(0, 0, 64), (1, 0, 64), (0, 1, 64), (9, 0, 3), (4, 5, 64), (0, 9, 65)];
+    // And if the sensor cannot remember all of them.
+    let too_many = [(20, 0, 64), (0, 20, 65)];
+    for (how, end) in ends {
+        for cut in [7, 20, EVIL.len()] {
+            for (before, after, hops) in others.into_iter().chain(too_many) {
+                let place = format!("{how}, cut at {cut}, {before} and {after}");
+                let mut net = Net::new(&rules());
+                let mut conn = open(&mut net);
+                conn.say(&mut net, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+                conn.answer(&mut net, OK);
+                end(&mut conn, &mut net);
+                (conn.client_seq, conn.server_seq) = (700_000_000, 900_000_000);
+                for i in 0..before + after + 1 {
+                    if i == before {
+                        net.frame(&conn.up(SYN, 0, &EVIL[..cut]));
+                    } else {
+                        conn.hops = hops;
+                        net.frame(&conn.up(SYN, 70_000 * (i + 1), DECOY));
+                        conn.hops = 64;
+                    }
+                }
+                conn.client_seq += 1 + cut as u32;
+                net.frame(&conn.down(SYN | ACK, 0, b""));
+                conn.server_seq += 1;
+                net.frame(&conn.up(ACK, 0, b""));
+                conn.say(&mut net, &EVIL[cut..]);
+                conn.answer(&mut net, OK);
+                net.finish();
+                if before + after < 10 {
+                    let mut alerts = sorted(&net);
+                    // The SYN by itself is looked at, too.
+                    alerts.dedup();
+                    assert_eq!(alerts, [1, 2, 3], "{place}");
+                    assert_eq!(net.of_type("anomaly").len(), 0, "{place}");
+                } else {
+                    assert_eq!(net.of_type("anomaly").len(), 1, "{place}");
+                }
+            }
+        }
+    }
+}
+
+/// The server's answer comes after a lot of bytes that may never arrive.
+#[test]
+fn behind_many_doubtful_bytes() {
+    for size in [10_000, 100_000, 900_000] {
+        for piece in [100, 1400, 60_000] {
+            let mut net = Net::new(&rules());
+            let mut conn = new();
+            conn.options = vec![1, 3, 3, 7];
+            net.frame(&conn.up(SYN, 0, b""));
+            let mut conn = answer_syn(&mut net, conn, 0);
+            conn.options.clear();
+            net.frame(&conn.down(ACK, 0, b""));
+            // Fewer hops than the SYN.
+            conn.hops = 63;
+            let head =
+                [b"GET / HTTP/1.1\r\nX: ", vec![b'x'; size].as_slice(), b"\r\n\r\n"].concat();
+            for part in head.chunks(piece) {
+                conn.say(&mut net, part);
+            }
+            conn.say(&mut net, &EVIL[..7]);
+            conn.say(&mut net, &EVIL[7..]);
+            conn.answer(&mut net, OK);
+            net.finish();
+            assert_eq!(net.engine.counts().gaps, 0, "{size} {piece}");
+            assert_eq!(sorted(&net), [1, 2, 3], "{size} {piece}");
         }
     }
 }

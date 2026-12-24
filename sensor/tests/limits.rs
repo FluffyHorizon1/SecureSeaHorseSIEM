@@ -73,7 +73,7 @@ fn memory() {
     // How often to send something, what to send, and the most memory in KiB.
     // 1024 KiB of that are for streams and for understanding them.
     type Send = fn(u32) -> Vec<Vec<u8>>;
-    let cases: [(&str, u32, Send, usize); 8] = [
+    let cases: [(&str, u32, Send, usize); 10] = [
         (
             "a SYN with data and always another number",
             5000,
@@ -108,6 +108,30 @@ fn memory() {
                 })
             },
             1024 + 700,
+        ),
+        (
+            "many SYNs with a single byte",
+            300 * 20,
+            |i| vec![conn(i % 300).up(SYN, i / 300 * 1000, b"x")],
+            1024 + 700,
+        ),
+        // Nothing of all that is needed any more in the end.
+        (
+            "holes that are filled",
+            300,
+            |i| {
+                let mut conn = conn(i);
+                let mut frames = open(&mut conn);
+                let mut first = [conn.up(ACK, 0, b"y"), conn.down(ACK, 0, b"y")];
+                first.iter_mut().for_each(|frame| frame[22] = 3);
+                frames.extend(first);
+                frames.extend([conn.up(ACK, 1, b"x"), conn.down(ACK, 1, b"x")]);
+                conn.client_seq += 2;
+                conn.server_seq += 2;
+                frames.extend([conn.up(ACK, 0, b""), conn.down(ACK, 0, b"")]);
+                frames
+            },
+            700,
         ),
         (
             "different copies that may not arrive",

@@ -5,25 +5,15 @@
 //! later copy that is different is reported, since an honest sender has no
 //! reason to send one.
 
-use std::collections::BTreeMap;
+use crate::pieces::{Pieces, DAMAGED, JOINED};
 
 /// Bytes that usually stay available for matching.
 pub const WINDOW: usize = 8 * 1024;
 /// Bytes in front of a TLS record.
 const RECORD_HEADER: usize = 5;
-/// Pieces to hold while something before them is missing, for each KiB that may
-/// wait.
-const PIECES: usize = 8;
-/// Bytes and pieces to hold if nothing is seen from the other side, so that
-/// nobody says what has arrived.
-const MAX_WAITING_ALONE: (usize, usize) = (64 * 1024, 64);
-/// The same for doubtful bytes.
-const MAX_ASIDE: (usize, usize) = (64 * 1024, 64);
-/// Bytes that are at least as doubtful as this have a wrong checksum. So it is
-/// no wonder if they are different.
-pub const DAMAGED: u16 = 1024;
-/// Small pieces that follow each other become one, up to this size.
-const JOINED: usize = 4 * 1024;
+/// Bytes that may wait when memory is short, or if nothing is seen from the
+/// other side, so that nobody says what has arrived.
+pub const LITTLE_ROOM: usize = 64 * 1024;
 /// Bytes to hand out at once.
 const STEP: usize = 64 * 1024;
 /// A segment further away than this does not belong to the connection, or else
@@ -73,14 +63,6 @@ pub struct Segment<'a> {
     pub doubt: Option<u16>,
 }
 
-impl Segment<'_> {
-    /// A single byte that the other side has got already. This is how some
-    /// systems ask whether it is still there, and it can be any byte.
-    fn is_question(&self) -> bool {
-        self.data.len() == 1 && self.acked.is_none_or(|acked| distance(acked, self.seq) > 0)
-    }
-}
-
 /// What is unusual about a segment.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Odd {
@@ -91,13 +73,6 @@ pub struct Odd {
     pub differs: bool,
     /// One more urgent byte than there is a reason for.
     pub urgent: bool,
-}
-
-/// Doubtful bytes.
-struct Aside {
-    doubt: u16,
-    place: u64,
-    data: Vec<u8>,
 }
 
 /// New bytes at the end of the window.
@@ -112,6 +87,7 @@ pub struct Fresh {
 /// or are missing, so it goes with the window and with rules. A place also
 /// counts the urgent bytes that were left out, so it goes with the sequence
 /// numbers.
+#[derive(Clone)]
 pub struct Stream {
     /// Bytes to keep available for matching.
     pub keep: usize,
@@ -126,12 +102,10 @@ pub struct Stream {
     fresh: usize,
     /// Bytes missing before them.
     missing: u64,
-    /// Pieces by their place. They do not overlap.
-    waiting: BTreeMap<u64, Vec<u8>>,
-    waiting_bytes: usize,
-    /// The most likely ones come first.
-    aside: Vec<Aside>,
-    aside_bytes: usize,
+    /// Bytes that others before them are missing for.
+    waiting: Pieces,
+    /// Doubtful bytes.
+    aside: Pieces,
     /// Doubtful bytes were different from others in the same place. One of the
     /// two is there only to fool somebody.
     pub differs: bool,
@@ -174,10 +148,8 @@ impl Stream {
             window: Vec::new(),
             fresh: 0,
             missing: 0,
-            waiting: BTreeMap::new(),
-            waiting_bytes: 0,
-            aside: Vec::new(),
-            aside_bytes: 0,
+            waiting: Pieces::default(),
+            aside: Pieces::default(),
             differs: false,
             skipped: Vec::new(),
             gaps: 0,
@@ -230,57 +202,74 @@ impl Stream {
     }
 
     pub fn memory(&self) -> usize {
-        // Every piece in the map also takes some room of its own.
         size_of::<Self>()
             + self.window.capacity()
-            + self.waiting_bytes
-            + self.waiting.len() * 64
-            + self.aside_bytes
-            + self.aside.capacity() * size_of::<Aside>()
+            + self.waiting.memory()
+            + self.aside.memory()
             + self.skipped.capacity() * size_of::<(i64, i64)>()
             + self.candidates.capacity() * size_of::<Candidate>()
     }
 
-    pub fn insert(&mut self, segment: &Segment<'_>) -> Odd {
-        let mut odd = Odd::default();
+    /// Takes the bytes of a segment. There is `room` for so many doubtful ones.
+    pub fn insert(&mut self, segment: &Segment<'_>, room: usize) -> Odd {
+        let mut odd = Odd { alone: segment.doubt.is_some(), ..Odd::default() };
         if segment.data.is_empty() {
-            return odd;
+            return Odd::default();
         }
-        if let Some(doubt) = segment.doubt {
-            odd.alone = true;
-            let ahead = self.next.map(|next| distance(segment.seq, next));
-            if let Some(ahead) = ahead.filter(|ahead| ahead.unsigned_abs() < MAX_AHEAD) {
-                self.set_aside(doubt, ahead, segment);
-            }
-            return odd;
-        }
-        let next = *self.next.get_or_insert(segment.seq);
+        let next = match (self.next, segment.doubt) {
+            (None, Some(_)) => return odd,
+            (next, _) => *self.next.insert(next.unwrap_or(segment.seq)),
+        };
         let mut ahead = distance(segment.seq, next);
-        if ahead.unsigned_abs() < MAX_AHEAD {
-            self.misfits = 0;
-        } else if self.catch_up(next, segment) {
+        if ahead.unsigned_abs() >= MAX_AHEAD {
+            if segment.doubt.is_some() || !self.catch_up(next, segment) {
+                odd.alone = true;
+                return odd;
+            }
             ahead = distance(segment.seq, self.next.unwrap_or(segment.seq));
-        } else {
-            odd.alone = true;
-            return odd;
+        } else if segment.doubt.is_none() {
+            self.misfits = 0;
         }
-        let place = self.place() as i64 + i64::from(ahead);
+
+        let here = self.place();
+        let place = here as i64 + i64::from(ahead);
+        let question = self.is_question(place, segment);
         let old = ahead.min(0).unsigned_abs() as usize;
         let (old, new) = segment.data.split_at(old.min(segment.data.len()));
-        if !old.is_empty() && !segment.is_question() {
-            odd = self.look_back(place, old);
+        let copy = if question { Odd::default() } else { self.look_back(place, old) };
+        let place_of_new = here + ahead.max(0).unsigned_abs() as u64;
+        if let Some(doubt) = segment.doubt {
+            let differs = self.aside.add(place_of_new, new, doubt) && !question;
+            self.differs |= differs || (copy.differs && doubt < DAMAGED);
+            self.aside.shorten(room);
+            return odd;
         }
+        odd = copy;
         if let Some(after) = segment.urgent {
             self.expect_urgent(place + i64::from(after), &mut odd);
         }
         if ahead <= 0 && self.waiting.is_empty() {
             self.append(new);
         } else {
-            let place = self.place() + ahead.max(0).unsigned_abs() as u64;
-            odd.differs |= self.wait(place, new);
+            odd.differs |= self.waiting.add(place_of_new, new, 0) && !question;
         }
         odd.alone |= odd.differs;
         odd
+    }
+
+    /// Some systems ask whether the other side is still there by sending the
+    /// last byte again. It can be any byte, and Windows sends a 0.
+    fn is_question(&self, place: i64, segment: &Segment<'_>) -> bool {
+        let [byte] = segment.data else { return false };
+        let ends = [self.waiting.end(), self.aside.end()].into_iter().flatten();
+        let end = ends.fold(self.place(), u64::max);
+        segment.acked.is_none_or(|acked| distance(acked, segment.seq) > 0)
+            || (*byte == 0 && place + 1 == end as i64)
+    }
+
+    /// All doubtful bytes came with wrong checksums, and that means nothing.
+    pub fn accept_sums(&mut self) {
+        self.aside.accept_sums();
     }
 
     /// Is the connection really where this segment is, far from the others?
@@ -300,25 +289,8 @@ impl Stream {
             }
         };
         self.waiting.clear();
-        self.waiting_bytes = 0;
         self.skip_to(self.place() + u64::from(new.wrapping_sub(next)));
         true
-    }
-
-    fn set_aside(&mut self, doubt: u16, ahead: i32, segment: &Segment<'_>) {
-        let old = ahead.min(0).unsigned_abs() as usize;
-        let (old, new) = segment.data.split_at(old.min(segment.data.len()));
-        if doubt < DAMAGED && !segment.is_question() {
-            let place = self.place() as i64 + i64::from(ahead);
-            self.differs |= self.look_back(place, old).differs;
-        }
-        let place = self.place() + ahead.max(0).unsigned_abs() as u64;
-        let full = self.aside_bytes + new.len() > MAX_ASIDE.0 || self.aside.len() >= MAX_ASIDE.1;
-        if !new.is_empty() && !full {
-            let at = self.aside.partition_point(|other| other.doubt <= doubt);
-            self.aside.insert(at, Aside { doubt, place, data: new.to_vec() });
-            self.aside_bytes += new.len();
-        }
     }
 
     /// Takes the doubtful bytes that the other side has, unless there are
@@ -331,34 +303,23 @@ impl Stream {
             }
             _ => u64::MAX,
         };
-        if self.aside.iter().all(|aside| aside.place >= confirmed) {
-            return;
-        }
-        self.aside_bytes = 0;
-        for mut aside in std::mem::take(&mut self.aside) {
-            if aside.place < here {
-                // There were others.
-                let old = aside.data.len().min((here - aside.place) as usize);
-                let new = aside.data.split_off(old);
-                let differs = self.look_back(aside.place as i64, &aside.data).differs;
-                self.differs |= differs && aside.doubt < DAMAGED;
-                (aside.place, aside.data) = (here, new);
-            }
-            let known = confirmed.saturating_sub(aside.place);
-            let known = usize::try_from(known).unwrap_or(usize::MAX).min(aside.data.len());
-            let differs = self.wait(aside.place, aside.data.get(..known).unwrap_or_default());
-            self.differs |= differs && aside.doubt < DAMAGED;
-            if known < aside.data.len() {
-                aside.data.drain(..known);
-                aside.place += known as u64;
-                self.aside_bytes += aside.data.len();
-                self.aside.push(aside);
-            }
+        while let Some((place, piece)) = self.aside.take_before(confirmed) {
+            let bytes = |from: u64, to: u64| {
+                let up_to = |to: u64| to.saturating_sub(place).min(piece.data.len() as u64);
+                piece.data.get(up_to(from) as usize..up_to(to) as usize).unwrap_or_default()
+            };
+            let mut differs = self.look_back(place as i64, bytes(0, here)).differs;
+            differs |= self.waiting.add(place.max(here), bytes(here, confirmed), 0);
+            self.differs |= differs && piece.doubt < DAMAGED;
+            self.aside.add(place.max(confirmed), bytes(confirmed, u64::MAX), piece.doubt);
         }
     }
 
     /// Bytes from before `next`. They are a copy, or come late.
     fn look_back(&self, place: i64, data: &[u8]) -> Odd {
+        if data.is_empty() {
+            return Odd::default();
+        }
         let end = place + data.len() as i64;
         let late = (self.in_the_middle && place < 0)
             || self.skipped.iter().any(|(from, to)| place < *to && *from < end);
@@ -385,55 +346,6 @@ impl Stream {
         odd.urgent = self.left_out >= MAX_URGENT;
         if !odd.urgent {
             self.urgent = Some(place);
-        }
-    }
-
-    /// Keeps bytes for later. Returns whether they are different where there
-    /// are some already.
-    fn wait(&mut self, mut place: u64, mut data: &[u8]) -> bool {
-        let mut differs = false;
-        while !data.is_empty() {
-            let after = self.waiting.range(place + 1..).next().map(|(at, _)| (at - place) as usize);
-            let mut n = data.len().min(after.unwrap_or(usize::MAX));
-            let mut joined = None;
-            if let Some((start, piece)) = self.waiting.range_mut(..=place).next_back() {
-                let into = (place - start) as usize;
-                if into < piece.len() {
-                    n = data.len().min(piece.len() - into);
-                    differs |= piece.get(into..into + n) != data.get(..n);
-                    place += n as u64;
-                    data = data.get(n..).unwrap_or_default();
-                    continue;
-                }
-                if into == piece.len() && into < JOINED {
-                    n = n.min(JOINED - into);
-                    piece.extend_from_slice(data.get(..n).unwrap_or_default());
-                    joined = Some(*start);
-                }
-            }
-            if joined.is_none() {
-                self.waiting.insert(place, data.get(..n).unwrap_or_default().to_vec());
-            }
-            self.waiting_bytes += n;
-            self.join(joined.unwrap_or(place));
-            place += n as u64;
-            data = data.get(n..).unwrap_or_default();
-        }
-        differs
-    }
-
-    /// Makes one piece out of two small ones if nothing is between them.
-    fn join(&mut self, place: u64) {
-        let size = |at: &u64| self.waiting.get(at).map(Vec::len);
-        let Some(first) = size(&place) else { return };
-        let next = place + first as u64;
-        if size(&next).is_none_or(|second| first + second > JOINED) {
-            return;
-        }
-        if let Some(second) = self.waiting.remove(&next) {
-            if let Some(piece) = self.waiting.get_mut(&place) {
-                piece.extend_from_slice(&second);
-            }
         }
     }
 
@@ -466,17 +378,16 @@ impl Stream {
             self.believe(missing);
         }
         while self.fresh < STEP {
-            let Some((&place, _)) = self.waiting.first_key_value() else { break };
+            let Some(place) = self.waiting.first() else { break };
             if place > self.place() {
                 if self.fresh > 0 || !self.gives_up(place, missing, room) {
                     break;
                 }
                 self.skip_to(place);
             }
-            if let Some((_, piece)) = self.waiting.pop_first() {
-                self.waiting_bytes -= piece.len();
+            if let Some((_, piece)) = self.waiting.take_before(place + 1) {
                 let known = (self.place() - place) as usize;
-                self.append(piece.get(known..).unwrap_or_default());
+                self.append(piece.data.get(known..).unwrap_or_default());
             }
         }
         (self.fresh > 0).then(|| Fresh {
@@ -487,10 +398,7 @@ impl Stream {
 
     /// Is it time to go on without the bytes up to `place`?
     fn gives_up(&self, place: u64, missing: Missing, room: usize) -> bool {
-        let (bytes, pieces) = match missing {
-            Missing::WaitAWhile => MAX_WAITING_ALONE,
-            _ => (room, room / 1024 * PIECES),
-        };
+        let room = if let Missing::WaitAWhile = missing { LITTLE_ROOM } else { room };
         let confirmed = match (missing, self.next) {
             (Missing::Wait(acked), Some(next)) => {
                 i64::from(distance(acked, next)) >= (place - self.place()) as i64
@@ -498,7 +406,7 @@ impl Stream {
             (Missing::GoOn, _) => true,
             _ => false,
         };
-        confirmed || self.waiting_bytes > bytes || self.waiting.len() > pieces
+        confirmed || self.waiting.exceeds(room)
     }
 
     /// Nothing from before a gap may take part in a match after it.
@@ -541,7 +449,7 @@ mod tests {
     const ROOM: usize = 1 << 20;
 
     fn insert(s: &mut Stream, seq: u32, data: &[u8]) -> Odd {
-        s.insert(&segment(seq, data))
+        s.insert(&segment(seq, data), ROOM)
     }
 
     fn segment(seq: u32, data: &[u8]) -> Segment<'_> {
@@ -567,7 +475,7 @@ mod tests {
             read(&mut s, Missing::WaitAWhile, &mut out);
         }
         read(&mut s, Missing::GoOn, &mut out);
-        assert_eq!((s.waiting_bytes, s.waiting.len()), (0, 0));
+        assert!(s.waiting.is_empty());
         out
     }
 
@@ -607,14 +515,28 @@ mod tests {
             assert_eq!(insert(&mut s, first + 7, b"Xijk"), odd(true, true));
         }
         // Asking whether the other side is still there.
-        let mut s = Stream::new(Some(100));
-        insert(&mut s, 100, b"abc");
-        assert_eq!(insert(&mut s, 102, b"\0"), odd(false, false));
-        for (acked, answer) in [(103, odd(false, false)), (102, odd(true, true))] {
-            let byte = Segment { acked: Some(acked), ..segment(102, b"\0") };
-            assert_eq!(s.insert(&byte), answer);
+        for (first, doubt) in [(100, None), (110, None), (100, Some(5)), (110, Some(5))] {
+            let mut s = Stream::new(Some(100));
+            s.insert(&Segment { doubt, ..segment(first, b"abc") }, ROOM);
+            // Where the byte is, how far the other side has got, and whether it
+            // is strange.
+            for (byte, at, acked, strange) in [
+                (b"\0", 2, Some(3), false),
+                (b"\0", 2, Some(2), false),
+                (b"\0", 2, None, false),
+                (b"X", 2, Some(3), false),
+                (b"\0", 1, Some(1), true),
+                (b"X", 2, Some(2), true),
+            ] {
+                let acked = acked.map(|n| first + n);
+                let byte = Segment { acked, doubt, ..segment(first + at, byte) };
+                let noticed = s.insert(&byte, ROOM).differs | std::mem::take(&mut s.differs);
+                assert_eq!(noticed, strange, "{first} {doubt:?} {at} {acked:?}");
+            }
         }
         // What the window has lost cannot be compared.
+        let mut s = Stream::new(Some(100));
+        insert(&mut s, 100, b"abc");
         let long = [b'x'; 3 * WINDOW];
         insert(&mut s, 103, &long);
         while s.advance(Missing::WaitAWhile, ROOM).is_some() {}
@@ -667,7 +589,7 @@ mod tests {
         let mut s = Stream::new(Some(100));
         for i in 0..50 {
             let segment = Segment { acked: Some(100), ..segment(90_000_000 + i, b"z") };
-            assert!(s.insert(&segment).alone);
+            assert!(s.insert(&segment, ROOM).alone);
         }
         insert(&mut s, 100, b"abc");
         assert_eq!(s.window(), b"abc");
@@ -687,8 +609,8 @@ mod tests {
         // At once if the other side says so, also over the end of the numbers.
         for seq in [900_000_000, 4_000_000_000] {
             let acked = Some(seq - 2);
-            s.insert(&Segment { acked, ..segment(seq + 1, b"d") });
-            s.insert(&Segment { acked, ..segment(seq - 2, b"abc") });
+            s.insert(&Segment { acked, ..segment(seq + 1, b"d") }, ROOM);
+            s.insert(&Segment { acked, ..segment(seq - 2, b"abc") }, ROOM);
             out.clear();
             read(&mut s, Missing::Wait(seq - 2), &mut out);
             assert_eq!(out, b"~abcd");
@@ -743,30 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn many_small_pieces_become_few() {
-        let text: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let every_other = (0..10_000).map(|i| i * 2).chain((0..10_000).map(|i| i * 2 + 1));
-        let orders: [Vec<u32>; 3] =
-            [(1..20_000).collect(), (1..20_000).rev().collect(), every_other.skip(1).collect()];
-        for order in orders {
-            let mut s = Stream::new(Some(5));
-            let mut most = 0;
-            for at in order {
-                let odd = insert(&mut s, 5 + at, &text[at as usize..][..1]);
-                assert_eq!(odd, Odd::default());
-                most = most.max(s.waiting.len());
-            }
-            assert!(s.waiting.len() < 12, "{}", s.waiting.len());
-            assert!(most <= 10_000);
-            assert_eq!(s.waiting_bytes, 19_999);
-            insert(&mut s, 5, &text[..1]);
-            let mut out = Vec::new();
-            read(&mut s, Missing::Wait(5), &mut out);
-            assert!(out == text);
-        }
-    }
-
-    #[test]
     fn the_window_stays_small() {
         let mut s = Stream::new(None);
         let block = [b'x'; 1460];
@@ -782,7 +680,7 @@ mod tests {
     #[test]
     fn an_urgent_byte_is_left_out() {
         let with = |s: &mut Stream, seq, data, urgent| {
-            s.insert(&Segment { urgent: Some(urgent), ..segment(seq, data) })
+            s.insert(&Segment { urgent: Some(urgent), ..segment(seq, data) }, ROOM)
         };
         let mut s = Stream::new(Some(100));
         assert_eq!(with(&mut s, 100, b"ab!cd", 2), Odd { alone: true, ..Odd::default() });
@@ -808,8 +706,9 @@ mod tests {
 
     #[test]
     fn doubtful_bytes_need_the_other_sides_word() {
-        let doubtful =
-            |s: &mut Stream, seq, data| s.insert(&Segment { doubt: Some(5), ..segment(seq, data) });
+        let doubtful = |s: &mut Stream, seq, data| {
+            s.insert(&Segment { doubt: Some(5), ..segment(seq, data) }, ROOM)
+        };
         // Better ones take their place.
         let mut s = Stream::new(Some(100));
         assert!(doubtful(&mut s, 103, b"XYZ").alone);
@@ -836,12 +735,16 @@ mod tests {
             read(&mut s, missing, &mut out);
             assert_eq!(out, b"abc");
         }
-        // However many there are.
+        // There are a lot of them, and the first ones come last.
         let mut s = Stream::new(Some(100));
-        for i in 0..100_000 {
-            doubtful(&mut s, 100 + i % 5000, &[b'x'; 1400]);
+        for i in (0..2000).rev() {
+            let piece = Segment { doubt: Some(5), ..segment(100 + i * 1000, &[b'x'; 1000]) };
+            s.insert(&piece, LITTLE_ROOM);
+            assert!(s.memory() < 100_000, "{}", s.memory());
         }
-        assert!(s.memory() < 70_000, "{}", s.memory());
+        out.clear();
+        read(&mut s, Missing::Wait(2_000_100), &mut out);
+        assert!(out.len() > 60_000 && !out.contains(&b'~'), "{}", out.len());
     }
 
     #[test]
@@ -868,11 +771,11 @@ mod tests {
                     };
                     let one = piece(100, b"abcdef", first);
                     let two = piece(100 + from as u32, &b"abcXef"[from..to], second);
-                    let mut noticed = s.insert(&one).differs;
+                    let mut noticed = s.insert(&one, ROOM).differs;
                     if when == 1 {
                         read(&mut s, Missing::Wait(100), &mut out);
                     }
-                    noticed |= s.insert(&two).differs;
+                    noticed |= s.insert(&two, ROOM).differs;
                     read(&mut s, Missing::Wait(103), &mut out);
                     if when == 2 {
                         read(&mut s, Missing::Wait(104), &mut out);
@@ -885,7 +788,7 @@ mod tests {
                     // One of the pieces has only a part of the bytes.
                     let text: &[u8] = if other { wanted } else { b"abcdef" };
                     assert_eq!(out, text, "{place}");
-                    assert_eq!((s.aside.len(), s.aside_bytes), (0, 0));
+                    assert!(s.aside.is_empty());
                 }
             }
         }

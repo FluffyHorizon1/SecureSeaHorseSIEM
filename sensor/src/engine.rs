@@ -10,7 +10,7 @@ use crate::inspect::{check, Effort, Input, Verdict};
 use crate::limiter::{Budget, Limiter};
 use crate::matcher::{Matcher, KEPT};
 use crate::rules::{number, Buffer, Kind, Proto, Rule, Set, Test};
-use crate::stream::{Candidate, Missing, Odd, Segment, Stream, WINDOW};
+use crate::stream::{distance, Candidate, Missing, Odd, Segment, Stream, LITTLE_ROOM, WINDOW};
 use crate::tcp::Trust;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -25,10 +25,9 @@ const PATIENCE: u64 = 4 * 1024;
 /// No more rules than this can wait at a time if their fast contents have at
 /// least four bytes.
 const MAX_CANDIDATES: usize = PATIENCE as usize / 4;
-/// Bytes that may wait for missing ones before them, in one direction.
+/// Bytes that may wait for missing ones before them, in one direction. As many
+/// may wait because they are doubtful.
 const ROOM: usize = 1024 * 1024;
-/// The same when more than half of the memory is in use.
-const LITTLE_ROOM: usize = 64 * 1024;
 /// What comes later in a TLS connection is encrypted.
 const TLS_HANDSHAKE: u64 = 16 * 1024;
 /// Work that a connection may cause at once. It earns more with each packet
@@ -578,24 +577,43 @@ impl Work {
         }
     }
 
+    /// Bytes out of order are the first thing to go when memory is short.
+    fn room(&self) -> usize {
+        let short = self.counts.stream_memory > self.max_memory / 2;
+        if short {
+            LITTLE_ROOM
+        } else {
+            ROOM
+        }
+    }
+
     fn add(&mut self, flow: &mut Flow, direction: Direction, trust: Trust, tcp: &Tcp<'_>) -> Odd {
+        // Somebody with a forged address gets less.
+        let room = if flow.handshake { self.room() } else { LITTLE_ROOM };
         let half = flow.half(direction);
-        let start = half.start;
-        self.counts.doubtful += u64::from(trust != Trust::Yes);
+        // If the start was missed, the other side may know what comes before.
+        let before = half.tcp.acked.filter(|acked| distance(tcp.seq, *acked) > 0);
+        let start = half.start.or(before).or(half.tcp.acked.map(|_| tcp.seq));
+        let end = tcp.seq.wrapping_add(tcp.payload.len() as u32);
+        let next = half.stream.as_ref().and_then(|stream| stream.next());
+        // Not if it is only a copy of others.
+        let new = trust == Trust::No || next.is_none_or(|next| distance(end, next) > 0);
+        self.counts.doubtful += u64::from(trust != Trust::Yes && new);
         // Without a start, there is no place for doubtful bytes.
         let nowhere = trust == Trust::Maybe && half.stream.is_none() && start.is_none();
         if trust == Trust::No || nowhere {
             return Odd { alone: true, ..Odd::default() };
         }
         let stream = half.stream.get_or_insert_with(|| Box::new(Stream::new(start)));
-        let odd = stream.insert(&Segment {
+        let segment = Segment {
             // A SYN comes before the first byte.
             seq: tcp.seq.wrapping_add(u32::from(tcp.flags & SYN != 0)),
             data: tcp.payload,
             urgent: tcp.urgent,
             acked: half.tcp.acked,
             doubt: (trust == Trust::Maybe).then_some(half.tcp.unlikely),
-        });
+        };
+        let odd = stream.insert(&segment, room);
         self.counts.urgent += u64::from(odd.urgent);
         if odd.differs {
             self.two_versions(flow, direction);
@@ -626,9 +644,7 @@ impl Work {
     /// Checks the bytes that have come in order since the last call. If the
     /// connection is `over`, it goes on after missing ones.
     fn read(&mut self, index: &Index, flow: &mut Flow, direction: Direction, over: bool) {
-        // Out-of-order bytes are the first thing to go when memory is short.
-        let short = self.counts.stream_memory > self.max_memory / 2;
-        let room = if short { LITTLE_ROOM } else { ROOM };
+        let room = self.room();
         loop {
             let half = flow.half(direction);
             let missing = match half.tcp.acked {

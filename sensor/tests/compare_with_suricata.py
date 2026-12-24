@@ -19,9 +19,10 @@ purpose:
   longer than its `dsize` allows, even if one of them must not be there.
 - Suricata gives up after the first place where a content is found if the next
   one has a position of its own, although a later one depends on that place.
-- Suricata looks at a stream every 2560 bytes and at its end. The sensor also
-  looks whenever the other side answers, so `content:!` and `isdataat:!` are
-  decided earlier, and `offset` and `depth` count from there as well.
+- Suricata looks at a stream every 2560 bytes, after a web request and at its
+  end, and misses what lies across two looks. The sensor also looks whenever the
+  other side answers, so `content:!` and `isdataat:!` are decided earlier, and
+  `offset` and `depth` count from there as well.
 - Suricata wants an unusual flag as well for `flags:*RU`.
 - Suricata does not turn a host into lower case if it comes with a port, makes
   one name out of two `Host` headers, prefers the host in the request line to

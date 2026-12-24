@@ -207,6 +207,8 @@ pub struct Conn {
     pub server_seq: u32,
     /// Routers that the client's packets may still pass.
     pub hops: u8,
+    /// The room that both sides say they have.
+    pub window: u16,
     /// TCP options in all packets.
     pub options: Vec<u8>,
 }
@@ -219,6 +221,7 @@ impl Conn {
             client_seq: 1000,
             server_seq: 5000,
             hops: 64,
+            window: u16::MAX,
             options: Vec::new(),
         }
     }
@@ -238,13 +241,14 @@ impl Conn {
         let ack = if flags & ACK != 0 { self.server_seq } else { 0 };
         let seq = self.client_seq.wrapping_add(ahead);
         let segment = tcp((self.client.1, self.server.1), seq, ack, flags, data);
-        let mut frame = frame(self.client.0, self.server.0, 6, &self.with_options(segment));
+        let mut frame = frame(self.client.0, self.server.0, 6, &self.with_header(segment));
         frame[if self.client.0.is_ipv4() { 22 } else { 21 }] = self.hops;
         frame
     }
 
-    fn with_options(&self, mut segment: Vec<u8>) -> Vec<u8> {
+    fn with_header(&self, mut segment: Vec<u8>) -> Vec<u8> {
         segment[12] += (self.options.len() / 4 * 16) as u8;
+        segment[14..16].copy_from_slice(&self.window.to_be_bytes());
         segment.splice(20..20, self.options.iter().copied());
         segment
     }
@@ -252,7 +256,7 @@ impl Conn {
     pub fn down(&self, flags: u8, ahead: u32, data: &[u8]) -> Vec<u8> {
         let seq = self.server_seq.wrapping_add(ahead);
         let segment = tcp((self.server.1, self.client.1), seq, self.client_seq, flags, data);
-        frame(self.server.0, self.client.0, 6, &self.with_options(segment))
+        frame(self.server.0, self.client.0, 6, &self.with_header(segment))
     }
 
     pub fn say(&mut self, net: &mut Net, data: &[u8]) {

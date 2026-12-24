@@ -18,6 +18,7 @@ pub mod linux;
 pub mod matcher;
 pub mod output;
 pub mod pcap;
+pub mod pieces;
 pub mod reader;
 pub mod rules;
 pub mod stream;

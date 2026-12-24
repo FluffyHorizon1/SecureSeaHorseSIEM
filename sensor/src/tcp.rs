@@ -9,7 +9,8 @@
 use crate::app;
 use crate::decode::{Tcp, ACK, BAD_SUM, FIN, RST, SIGNED, SYN};
 use crate::flow::{Direction, Flow};
-use crate::stream::{distance, DAMAGED, MAX_AHEAD};
+use crate::pieces::DAMAGED;
+use crate::stream::{distance, Segment, Stream, LITTLE_ROOM, MAX_AHEAD};
 
 /// Reasons to doubt that the other end takes a packet, next to those that
 /// `decode` knows. It has no time stamp, although both ends use them.
@@ -26,6 +27,8 @@ const HABITS: u8 = BAD_SUM | SIGNED | UNSTAMPED;
 /// The packet that completes the handshake may have been missed, so allow for
 /// some data after it.
 const MISSED: i32 = 1 << 20;
+/// SYNs with different numbers to remember.
+const MAX_SYNS: usize = 10;
 
 /// Does the other end take the bytes of a packet?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,25 +39,63 @@ pub enum Trust {
     No,
 }
 
-#[derive(Clone, Copy)]
+/// If it came several times, nobody knows which one arrives. So this has the
+/// latest time stamp, the most hops and what is odd about all of them.
+#[derive(Clone)]
 struct Syn {
     /// The number of the first byte after it.
     first: u32,
-    /// It can carry data already.
-    data: u32,
-    /// If there were several, nobody knows which one arrives. So this is the
-    /// latest time stamp, the most hops and what is odd about all of them.
     scale: Option<u8>,
     stamp: Option<u32>,
     hops: u8,
     odd: u8,
-    /// There were others with different numbers. No honest client does that.
-    several: bool,
+    /// It can bring bytes already. The server says whether it takes them.
+    data: u32,
+    stream: Option<Box<Stream>>,
 }
 
 impl Syn {
+    fn new(first: u32, tcp: &Tcp<'_>) -> Self {
+        let Tcp { scale, stamp, hops, odd, payload, .. } = *tcp;
+        Syn { first, scale, stamp, hops, odd, data: payload.len() as u32, stream: None }
+    }
+
     fn is_answered_by(&self, ack: u32) -> bool {
         ack.wrapping_sub(self.first) <= self.data
+    }
+
+    /// It could be either of the two that arrives.
+    fn or(&mut self, other: &Syn) {
+        self.scale = self.scale.max(other.scale);
+        self.stamp = latest(self.stamp, other.stamp);
+        self.hops = self.hops.max(other.hops);
+        self.odd &= other.odd;
+        self.data = self.data.max(other.data);
+    }
+
+    fn came_as(&mut self, tcp: &Tcp<'_>) {
+        self.or(&Syn::new(self.first, tcp));
+        if tcp.payload.is_empty() {
+            return;
+        }
+        let segment = Segment {
+            seq: self.first,
+            data: tcp.payload,
+            urgent: tcp.urgent,
+            acked: None,
+            doubt: Some(unlikely(tcp.odd, tcp.hops)),
+        };
+        let new = || Box::new(Stream::new(Some(self.first)));
+        self.stream.get_or_insert_with(new).insert(&segment, LITTLE_ROOM);
+    }
+
+    /// The bytes that it brings into a connection.
+    fn stream(self) -> Option<Box<Stream>> {
+        let mut stream = self.stream?;
+        if self.odd & BAD_SUM != 0 {
+            stream.accept_sums();
+        }
+        Some(stream)
     }
 }
 
@@ -66,13 +107,18 @@ struct Doubt {
     odd: u8,
     hops: u8,
     stamp: Option<u32>,
+    /// The number after a FIN.
+    fin: Option<u32>,
 }
 
 /// The numbers of one end's bytes.
 #[derive(Default)]
 pub struct Side {
-    /// A SYN that has not led to a connection yet.
-    syn: Option<Syn>,
+    /// SYNs that have not led to a connection yet, the most likely ones first.
+    /// Honest clients send one at a time.
+    syns: Vec<Syn>,
+    /// Any of the others, if there were too many.
+    any_syn: Option<Box<Syn>>,
     /// The first byte, if the start was seen.
     first: Option<u32>,
     /// Another first byte. The client's answer tells which one it is.
@@ -120,6 +166,71 @@ fn latest(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 }
 
 impl Side {
+    fn add_syn(&mut self, tcp: &Tcp<'_>) {
+        let first = tcp.seq.wrapping_add(1);
+        if !self.syns.iter().any(|syn| syn.first == first) {
+            self.syns.reserve_exact(1);
+            self.syns.push(Syn::new(first, tcp));
+        }
+        if let Some(syn) = self.syns.iter_mut().find(|syn| syn.first == first) {
+            syn.came_as(tcp);
+        }
+        // If they are equally likely, the server takes the first one.
+        self.syns.sort_by_key(|syn| unlikely(syn.odd, syn.hops));
+        if self.syns.len() > MAX_SYNS {
+            if let Some(last) = self.syns.pop() {
+                let any = || Box::new(Syn { stream: None, ..last.clone() });
+                self.any_syn.get_or_insert_with(any).or(&last);
+            }
+        }
+    }
+
+    /// The SYN that the other end answers with `ack`.
+    fn answered(&self, ack: u32) -> Option<Syn> {
+        let known = self.syns.iter().find(|syn| syn.is_answered_by(ack));
+        if known.is_some() {
+            return known.cloned();
+        }
+        let mut any = Syn { first: ack, ..Syn::clone(self.any_syn.as_ref()?) };
+        if any.data > 0 {
+            // There were several versions of the first bytes, and nobody knows
+            // any more which one the server has.
+            let mut stream = Stream::new(Some(ack));
+            stream.differs = true;
+            any.stream = Some(Box::new(stream));
+        }
+        Some(any)
+    }
+
+    /// What a SYN of this end and the answer to it say about later packets.
+    fn agree(&mut self, syn: &Syn, answer: &Tcp<'_>) {
+        self.scale = Some(syn.scale.filter(|_| answer.scale.is_some()).unwrap_or(0));
+        self.stamp = syn.stamp.filter(|_| answer.stamp.is_some());
+        self.hops = syn.hops;
+        self.fine = syn.odd & HABITS;
+    }
+
+    fn is_answered_by(&self, ack: u32) -> bool {
+        self.any_syn.is_some() || self.syns.iter().any(|syn| syn.is_answered_by(ack))
+    }
+
+    fn forget_syns(&mut self) {
+        self.syns = Vec::new();
+        self.any_syn = None;
+    }
+
+    /// Bytes held for connections that may still start.
+    pub fn memory(&self) -> usize {
+        let streams = self.syns.iter().flat_map(|syn| &syn.stream);
+        streams.map(|stream| stream.memory()).sum()
+    }
+
+    pub fn release(&mut self) {
+        for syn in &mut self.syns {
+            syn.stream = None;
+        }
+    }
+
     /// Does `ack` cover everything up to `next`, where the stream ends?
     pub fn has_all(&self, next: Option<u32>, ack: u32) -> bool {
         next.is_some_and(|next| ack.wrapping_sub(next) <= u32::from(self.fin))
@@ -141,6 +252,7 @@ impl Side {
                 self.hops = self.hops.min(doubt.hops);
             }
             self.stamp = self.stamp.and_then(|known| later(doubt.stamp, known));
+            self.fin |= doubt.fin == Some(ack);
             doubt.from = if distance(ack, doubt.to) > 0 { doubt.to } else { ack };
             self.top = later(self.top, doubt.from);
             if doubt.from == doubt.to {
@@ -160,7 +272,8 @@ impl Side {
         if distance(end, from) <= 0 {
             return;
         }
-        let new = Doubt { from, to: end, odd, hops: tcp.hops, stamp: tcp.stamp };
+        let fin = (tcp.flags & FIN != 0).then_some(end);
+        let new = Doubt { from, to: end, odd, hops: tcp.hops, stamp: tcp.stamp, fin };
         let doubt = self.doubt.get_or_insert(new);
         if distance(from, doubt.from) < 0 {
             doubt.from = from;
@@ -171,6 +284,7 @@ impl Side {
         doubt.odd &= odd;
         doubt.hops = doubt.hops.max(tcp.hops);
         doubt.stamp = latest(doubt.stamp, tcp.stamp);
+        doubt.fin = fin.or(doubt.fin);
     }
 
     /// The other end takes everything up to `end`.
@@ -223,14 +337,14 @@ impl Flow {
     pub(crate) fn is_replaced_by(&mut self, direction: Direction, tcp: &Tcp<'_>) -> bool {
         let (open, closed) = (self.established(), self.closed);
         let maybe_not_closed = open && self.reset_by.is_some();
+        let first = tcp.seq.wrapping_add(1);
+        let late = self.is_late(direction, first);
         let (mine, other) = self.sides(direction);
         match tcp.flags & (SYN | ACK | RST) {
             SYN => closed && !maybe_not_closed,
             both if both == SYN | ACK => {
-                let first = Some(tcp.seq.wrapping_add(1));
-                let again = mine.first == first || mine.also == first;
-                let asked = other.syn.is_some_and(|s| s.several || s.is_answered_by(tcp.ack));
-                !again && (closed || (open && asked))
+                let new = !late && ![mine.first, mine.also].contains(&Some(first));
+                new && (closed || (open && other.is_answered_by(tcp.ack)))
             }
             _ => false,
         }
@@ -238,11 +352,17 @@ impl Flow {
 
     /// If a new connection starts with the server's answer, the SYN before it
     /// was taken for a part of the old one.
-    pub(crate) fn begins_like(&mut self, old: &Flow, tcp: &Tcp<'_>) {
-        if tcp.flags & (SYN | ACK) != SYN {
-            let (up, down) = (old.up.tcp.syn, old.down.tcp.syn);
-            let turned = self.client != old.client;
-            (self.up.tcp.syn, self.down.tcp.syn) = if turned { (down, up) } else { (up, down) };
+    pub(crate) fn begins_like(&mut self, old: &mut Flow, tcp: &Tcp<'_>) {
+        if tcp.flags & (SYN | ACK) == SYN {
+            return;
+        }
+        let (mut up, mut down) = (&mut old.up, &mut old.down);
+        if self.client != old.client {
+            std::mem::swap(&mut up, &mut down);
+        }
+        for (new, old) in [(&mut self.up.tcp, &mut up.tcp), (&mut self.down.tcp, &mut down.tcp)] {
+            new.syns = std::mem::take(&mut old.syns);
+            new.any_syn = old.any_syn.take();
         }
     }
 
@@ -264,51 +384,25 @@ impl Flow {
     }
 
     fn syn(&mut self, direction: Direction, tcp: &Tcp<'_>) -> Trust {
-        let new = Syn {
-            first: tcp.seq.wrapping_add(1),
-            data: tcp.payload.len() as u32,
-            scale: tcp.scale,
-            stamp: tcp.stamp,
-            hops: tcp.hops,
-            odd: tcp.odd,
-            several: false,
-        };
-        let open = self.established();
-        let half = self.half(direction);
-        half.tcp.unlikely = unlikely(0, tcp.hops);
-        let known = half.tcp.syn;
-        half.tcp.syn = Some(known.map_or(new, |old| {
-            let again = old.first == new.first;
-            Syn {
-                first: new.first,
-                data: if again { old.data.max(new.data) } else { new.data },
-                scale: old.scale.max(new.scale),
-                stamp: latest(old.stamp, new.stamp),
-                hops: old.hops.max(new.hops),
-                odd: old.odd & new.odd,
-                several: old.several || !again,
-            }
-        }));
-        if open {
-            return Trust::No;
-        }
-        if known.is_none_or(|old| old.first != new.first) {
-            half.stream = None;
-            half.start = Some(new.first);
-        }
-        if self.up.tcp.first.is_none() {
+        self.half(direction).tcp.add_syn(tcp);
+        if !self.established() && self.up.tcp.first.is_none() {
             self.guessed = false;
             if direction == Direction::ToClient {
                 self.turn();
             }
         }
-        Trust::Maybe
+        // Its bytes count if the server's answer says so.
+        Trust::No
     }
 
     /// The server says which SYN it has taken, and which data with it.
     fn syn_ack(&mut self, direction: Direction, tcp: &Tcp<'_>) -> Trust {
         let first = tcp.seq.wrapping_add(1);
         let open = self.established();
+        if open && self.is_late(direction, first) {
+            self.complete_late(first, tcp);
+            return Trust::Maybe;
+        }
         let nothing_before = self.up.packets + self.down.packets == 0;
         let (mine, other) = self.sides(direction);
         if mine.first == Some(first) {
@@ -316,13 +410,12 @@ impl Flow {
             mine.hops = mine.hops.max(tcp.hops);
             return Trust::Maybe;
         }
-        let syn = other.syn;
-        let answers = syn.is_some_and(|syn| syn.is_answered_by(tcp.ack));
-        if open || !(answers || nothing_before || syn.is_some_and(|syn| syn.several)) {
+        if open || !(nothing_before || other.is_answered_by(tcp.ack)) {
             other.confirm(tcp.ack);
             return Trust::No;
         }
-        let start = syn.filter(|_| answers).map_or(tcp.ack, |syn| syn.first);
+        let syn = other.answered(tcp.ack);
+        let start = syn.as_ref().map_or(tcp.ack, |syn| syn.first);
         if other.first == Some(start) && mine.first.is_some() {
             mine.also = Some(first);
             return Trust::No;
@@ -331,27 +424,26 @@ impl Flow {
             self.turn();
         }
         self.guessed = false;
-        // Without the SYN it is not known how the windows are to be read.
-        let scaled = tcp.scale.is_some() && syn.is_some_and(|syn| syn.scale.is_some());
-        let shift = |scale: Option<u8>| syn.map(|_| scale.filter(|_| scaled).unwrap_or(0));
+        // If the client does not shift its windows, neither does the server.
+        let scaled = syn.as_ref().is_none_or(|syn| syn.scale.is_some());
         let window = u32::from(tcp.window);
         self.up.tcp = Side {
-            syn,
+            syns: std::mem::take(&mut self.up.tcp.syns),
+            any_syn: self.up.tcp.any_syn.take(),
             first: Some(start),
-            scale: shift(syn.and_then(|syn| syn.scale)),
             top: Some(tcp.ack),
             acked: Some(tcp.ack),
             // The window of a SYN is never shifted.
-            edge: syn.map(|_| tcp.ack.wrapping_add(window)),
+            edge: Some(tcp.ack.wrapping_add(window)),
             room: window,
-            stamp: syn.and_then(|syn| syn.stamp).filter(|_| tcp.stamp.is_some()),
-            hops: syn.map_or(0, |syn| syn.hops),
-            fine: syn.map_or(0, |syn| syn.odd & HABITS),
             ..Side::default()
         };
+        if let Some(syn) = &syn {
+            self.up.tcp.agree(syn, tcp);
+        }
         self.down.tcp = Side {
             first: Some(first),
-            scale: shift(tcp.scale),
+            scale: Some(tcp.scale.filter(|_| scaled).unwrap_or(0)),
             top: Some(first),
             stamp: tcp.stamp,
             hops: tcp.hops,
@@ -360,13 +452,34 @@ impl Flow {
             ..Side::default()
         };
         self.down.tcp.doubt(tcp, first.wrapping_add(tcp.payload.len() as u32), 0);
-        if self.up.stream.as_ref().is_some_and(|stream| stream.next() != Some(start)) {
-            self.up.stream = None;
-        }
+        self.up.stream = syn.and_then(Syn::stream);
         self.down.stream = None;
         self.up.start = Some(start);
         self.down.start = Some(first);
         Trust::Maybe
+    }
+
+    /// The server chooses the number `first`. Has the client confirmed that
+    /// already? Then the server's packets are captured late.
+    fn is_late(&self, direction: Direction, first: u32) -> bool {
+        let server = &self.down.tcp;
+        let known = !self.handshake && !self.guessed && direction == Direction::ToClient;
+        known && server.first.is_none() && server.acked == Some(first)
+    }
+
+    fn complete_late(&mut self, first: u32, tcp: &Tcp<'_>) {
+        self.midstream = false;
+        self.handshake = true;
+        if let Some(syn) = self.up.tcp.answered(tcp.ack) {
+            self.up.tcp.agree(&syn, tcp);
+        }
+        self.up.tcp.forget_syns();
+        let half = &mut self.down;
+        half.tcp.first = Some(first);
+        half.tcp.top = later(half.tcp.top, first);
+        if half.stream.is_none() {
+            half.start = Some(first);
+        }
     }
 
     /// The client answers with the number that the server has chosen. Somebody
@@ -383,8 +496,8 @@ impl Flow {
             half.stream = None;
         }
         half.tcp.also = None;
-        half.tcp.syn = None;
-        self.up.tcp.syn = None;
+        half.tcp.forget_syns();
+        self.up.tcp.forget_syns();
         self.handshake = true;
     }
 
@@ -410,19 +523,27 @@ impl Flow {
             false => after(other.first) < 0,
         };
         let wrong_ack = visible && (after(other.top) > 0 || too_little);
-        // The other end has no room for it.
-        let beyond = mine.edge.is_some_and(|edge| distance(tcp.seq, edge) >= i32::from(data == 0));
-        let far = mine.acked.is_some()
-            && mine.top.is_some_and(|top| distance(tcp.seq, top).unsigned_abs() >= MAX_AHEAD);
+        // The other end does not have room for all of it. Some take a part, and
+        // others nothing.
+        let after_data = tcp.seq.wrapping_add(data);
+        let beyond = mine.edge.is_some_and(|edge| distance(after_data, edge) > 0);
+        let is_far = |number: u32, top: Option<u32>| {
+            top.is_some_and(|top| distance(number, top).unsigned_abs() >= MAX_AHEAD)
+        };
+        let far = mine.acked.is_some() && is_far(tcp.seq, mine.top);
         let numbers = if wrong_ack || beyond || far { NUMBERS } else { 0 };
         let odd = mine.doubts(tcp) | numbers;
         let trust = if odd == 0 { Trust::Yes } else { Trust::Maybe };
-        if trust == Trust::Yes {
-            if let Some(scale) = mine.scale {
-                let window = u32::from(tcp.window) << scale;
+        let readable = odd & BAD_SUM == 0 && !far && !is_far(tcp.ack, other.top);
+        if let Some(scale) = mine.scale.filter(|_| readable) {
+            // This end has so much room, whether the other gets to know or not.
+            let window = u32::from(tcp.window) << scale;
+            other.edge = later(other.edge, tcp.ack.wrapping_add(window));
+            if trust == Trust::Yes {
                 other.room = other.room.max(window);
-                other.edge = later(other.edge, tcp.ack.wrapping_add(window));
             }
+        }
+        if trust == Trust::Yes {
             mine.trust(end);
             mine.stamp = mine.stamp.and_then(|known| later(tcp.stamp, known));
             mine.fin |= tcp.flags & FIN != 0;
@@ -436,7 +557,9 @@ impl Flow {
         if self.reset_by.is_some_and(|by| by != direction || data > 0) {
             self.reset_by = None;
         }
-        if !self.handshake && !self.midstream && (settled || (data > 0 && trust == Trust::Yes)) {
+        // Nobody settles a doubt if the other end's packets are not seen.
+        let taken = trust == Trust::Yes || (!visible && odd & BAD_SUM == 0);
+        if !self.handshake && !self.midstream && (settled || (data > 0 && taken)) {
             self.start_in_the_middle(direction, tcp);
         }
         let from_client = || app::is_from_client(tcp.payload);
@@ -450,13 +573,12 @@ impl Flow {
     fn start_in_the_middle(&mut self, direction: Direction, tcp: &Tcp<'_>) {
         self.midstream = true;
         let half = self.half(direction);
-        // The SYN need not be the one that has led here.
         if half.tcp.first.is_none() {
-            let after = half.start.map(|start| tcp.seq.wrapping_sub(start));
-            if after.is_none_or(|after| after > u32::from(u16::MAX)) {
-                half.start = None;
-                half.stream = None;
-            }
+            // The SYN that has led here, if it was seen.
+            let near = |syn: &&Syn| tcp.seq.wrapping_sub(syn.first) <= u32::from(u16::MAX);
+            let syn = half.tcp.syns.iter().find(near).cloned();
+            half.start = syn.as_ref().map(|syn| syn.first);
+            half.stream = syn.and_then(Syn::stream);
         }
     }
 
@@ -465,15 +587,13 @@ impl Flow {
     fn reset(&mut self, direction: Direction, tcp: &Tcp<'_>) {
         let next = self.half(direction).stream.as_ref().and_then(|stream| stream.next());
         let (mine, other) = self.sides(direction);
-        let fits = match (mine.top, other.syn) {
-            // The answer to a SYN.
-            (None, Some(syn)) => tcp.flags & ACK == 0 || syn.is_answered_by(tcp.ack),
-            (None, None) => true,
+        let fits = if mine.top.is_some() {
             // Many systems send one without a time stamp.
-            (top, _) => {
-                mine.doubts(tcp) & !UNSTAMPED == 0
-                    && [top, mine.acked, next].contains(&Some(tcp.seq))
-            }
+            mine.doubts(tcp) & !UNSTAMPED == 0
+                && [mine.top, mine.acked, next].contains(&Some(tcp.seq))
+        } else {
+            // The answer to a SYN.
+            other.syns.is_empty() || tcp.flags & ACK == 0 || other.is_answered_by(tcp.ack)
         };
         if fits {
             self.reset_by = Some(direction);
@@ -525,6 +645,47 @@ mod tests {
         net.send(S, C, &Tcp { window: 5000, ..tcp(ACK, 5001, 1001, b"") });
         net.send(S, C, &Tcp { window: 0, ..tcp(ACK, 5001, 1001, b"") });
         assert_eq!(net.tcp(C, S, ACK, (3000, 5001), b"x"), Yes);
+    }
+
+    #[test]
+    fn whose_word_makes_room() {
+        let changes: [(Change, bool); 7] = [
+            (|_| {}, true),
+            (|t| t.hops = 3, true),
+            (|t| t.stamp = Some(99), true),
+            (|t| t.seq = 1_000_000, true),
+            // It could say anything.
+            (|t| t.odd = BAD_SUM, false),
+            (|t| t.seq = 2_000_000_000, false),
+            (|t| t.ack = 2_000_000_000, false),
+        ];
+        for (i, (change, makes_room)) in changes.into_iter().enumerate() {
+            let mut net = open_with_stamps();
+            let up = |seq, data| Tcp { stamp: Some(100), ..tcp(ACK, seq, 5001, data) };
+            // Up to the end of what the server had room for at first, and then
+            // one byte too many.
+            assert_eq!(net.send(C, S, &up(1001 + 65_534, b"x")), Yes);
+            assert_eq!(net.send(C, S, &up(1001 + 65_534, b"xy")), Maybe);
+            let mut packet = Tcp { stamp: Some(100), ..tcp(ACK, 5001, 1002, b"") };
+            change(&mut packet);
+            net.send(S, C, &packet);
+            let trust = if makes_room { Yes } else { Maybe };
+            assert_eq!(net.send(C, S, &up(1001 + 65_534, b"xy")), trust, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_doubtful_end() {
+        for (said, closes) in [(1001, false), (1002, false), (1003, false), (1004, true)] {
+            let mut net = open_with_stamps();
+            let stamped = |packet| Tcp { stamp: Some(100), ..packet };
+            net.send(S, C, &stamped(tcp(FIN | ACK, 5001, 1001, b"")));
+            let end = Tcp { hops: 63, ..stamped(tcp(FIN | ACK, 1001, 5002, b"ab")) };
+            assert_eq!(net.send(C, S, &end), Maybe);
+            assert!(!net.flow().closed);
+            net.send(S, C, &stamped(tcp(ACK, 5002, said, b"")));
+            assert_eq!(net.flow().closed, closes, "{said}");
+        }
     }
 
     #[test]
@@ -657,7 +818,7 @@ mod tests {
         // Something before the SYN, which no system takes.
         assert_eq!(net.tcp(S, C, 0, (7, 7), b"x"), No);
         assert_eq!(net.tcp(C, S, SYN | FIN, (7, 7), b"x"), No);
-        assert_eq!(net.tcp(C, S, SYN, (1000, 0), b""), Maybe);
+        assert_eq!(net.tcp(C, S, SYN, (1000, 0), b""), No);
         assert_eq!(net.tcp(C, S, SYN | ACK, (5000, 1001), b""), No);
         assert_eq!(net.tcp(S, C, SYN | ACK, (5000, 999), b""), No);
         assert!(net.flow().down.tcp.first.is_none() && net.flow().up.tcp.first.is_none());
@@ -669,15 +830,51 @@ mod tests {
 
     #[test]
     fn the_server_chooses_one_of_several_syns() {
-        for real in [1000, 2000, 3000] {
-            let mut net = Net::new(10);
-            for seq in [1000, 2000, 3000] {
-                net.tcp(C, S, SYN, (seq, 0), b"abc");
+        for count in [2, MAX_SYNS, MAX_SYNS + 1, 20] {
+            for real in 0..count {
+                let mut net = Net::new(10);
+                for i in 0..count {
+                    let mut syn = tcp(SYN, 1000 * i as u32, 0, b"abc");
+                    // The last ones look best.
+                    (syn.hops, syn.stamp) = (10 + i as u8, Some(50 + i as u32));
+                    net.send(C, S, &syn);
+                }
+                let first = 1000 * real as u32 + 1;
+                net.send(S, C, &Tcp { stamp: Some(1), ..tcp(SYN | ACK, 5000, first, b"") });
+                assert_eq!(net.flow().up.start, Some(first));
+                // Like one of them, and like none of them.
+                let packet = |hops, stamp| {
+                    let stamp = Some(stamp);
+                    Tcp { hops, stamp, ..tcp(ACK, first, 5001, b"x") }
+                };
+                assert_eq!(net.send(C, S, &packet(99, 99)), Yes);
+                assert!(net.flow().handshake);
+                assert_eq!(net.flow().up.tcp.memory(), 0);
+                assert_eq!(net.send(C, S, &packet(9, 99)), Maybe, "{real} of {count}");
+                assert_eq!(net.send(C, S, &packet(99, 49)), Maybe, "{real} of {count}");
             }
-            net.tcp(S, C, SYN | ACK, (5000, real + 1), b"");
-            assert_eq!(net.tcp(C, S, ACK, (real + 1, 5001), b"x"), Yes);
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_captured_late() {
+        for (ack, same) in [(5001, true), (5002, false), (5000, false)] {
+            let mut net = Net::new(10);
+            net.send(C, S, &Tcp { scale: Some(4), hops: 60, ..tcp(SYN, 1000, 0, b"") });
+            let id = net.flow().id;
+            net.tcp(C, S, ACK, (1001, ack), b"");
+            assert_eq!(net.tcp(C, S, ACK, (1001, ack), b"GET /"), Yes);
+            assert!(net.flow().midstream);
+            // Only the server can send it.
+            net.tcp(C, S, SYN | ACK, (7000, ack), b"");
+            net.send(S, C, &Tcp { scale: Some(3), ..tcp(SYN | ACK, 5000, 1001, b"") });
+            assert_eq!((net.flow().id == id, net.flow().handshake), (same, same), "{ack}");
+            net.tcp(C, S, ACK, (1006, 5001), b"");
             assert!(net.flow().handshake);
-            assert_eq!(net.flow().up.start, Some(real + 1));
+            assert_eq!((net.flow().client, net.flow().up.start), (C, Some(1001)));
+            assert_eq!(net.flow().down.start, Some(5001));
+            let up = &net.flow().up.tcp;
+            assert_eq!((up.scale, up.hops), (Some(4), 60));
         }
     }
 
@@ -698,8 +895,10 @@ mod tests {
     fn data_in_a_syn_counts_if_the_server_says_so() {
         for taken in [0, 5] {
             let mut net = Net::new(10);
-            assert_eq!(net.tcp(C, S, SYN, (1000, 0), b"hello"), Maybe);
+            assert_eq!(net.tcp(C, S, SYN, (1000, 0), b"hello"), No);
+            assert!(net.flow().up.stream.is_none() && net.flow().memory() > 0);
             assert_eq!(net.tcp(S, C, SYN | ACK, (5000, 1001 + taken), b"hi"), Maybe);
+            assert!(net.flow().up.stream.is_some());
             assert_eq!(net.flow().up.tcp.acked, Some(1001 + taken));
             assert_eq!(net.flow().up.start, Some(1001));
             assert_eq!(net.tcp(C, S, ACK, (1001 + taken, 5003), b"x"), Yes);

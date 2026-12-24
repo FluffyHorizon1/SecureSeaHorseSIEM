@@ -201,11 +201,13 @@ impl Flow {
 
     /// Bytes held to put the connection back together and to understand it.
     pub fn memory(&self) -> usize {
-        let streams = [&self.up, &self.down].into_iter().flat_map(|half| &half.stream);
+        let halves = [&self.up, &self.down].map(|half| {
+            half.stream.as_ref().map_or(0, |stream| stream.memory()) + half.tcp.memory()
+        });
         let talk = self.talk.as_ref().map_or(0, |talk| {
             size_of::<Talk>() + talk.hello.as_ref().map_or(0, Vec::capacity) + talk.http.memory()
         });
-        streams.map(|stream| stream.memory()).sum::<usize>() + talk
+        halves.iter().sum::<usize>() + talk
     }
 
     /// Drops all of that. The streams go on where they were.
@@ -214,6 +216,7 @@ impl Flow {
             if let Some(stream) = half.stream.take() {
                 half.start = stream.next();
             }
+            half.tcp.release();
         }
         self.talk = None;
     }
@@ -364,7 +367,7 @@ impl Table {
                 ended.push((self.evict()?, End::Evicted));
             }
             let mut flow = self.create(seen);
-            if let (Some((old, _)), Some(tcp)) = (&old, seen.tcp) {
+            if let (Some((old, _)), Some(tcp)) = (&mut old, seen.tcp) {
                 flow.begins_like(old, tcp);
             }
             self.deadlines.push(Reverse((flow.due, flow.id, key)));
@@ -384,7 +387,8 @@ impl Table {
                 flow.due = soon;
                 self.deadlines.push(Reverse((soon, flow.id, key)));
             }
-            if !flow.held && !tcp.payload.is_empty() {
+            // It may already hold what came with a SYN.
+            if !flow.held && (!tcp.payload.is_empty() || flow.memory() > 0) {
                 flow.held = true;
                 let proven = flow.handshake;
                 let [first, second] = &mut self.holders;
@@ -718,6 +722,21 @@ pub(crate) mod tests {
         }
         // Nothing to say once the connection is quiet.
         assert_eq!(reports, [62, 122, 152]);
+    }
+
+    #[test]
+    fn what_came_with_a_syn_makes_room() {
+        for (size, other) in [(1000, 0), (0, 1000), (1000, 1000)] {
+            let mut net = Net::new(10);
+            // The ports were used before, and the server answers only one of two.
+            net.open();
+            net.tcp(C, S, SYN, (700_000, 0), &vec![b'x'; other]);
+            net.tcp(C, S, SYN, (900_000, 0), &vec![b'x'; size]);
+            net.tcp(S, C, SYN | ACK, (80_000, 900_001 + size as u32), b"");
+            assert_eq!(net.ended.len(), 1);
+            assert!(net.flow().memory() > 1000);
+            assert_eq!(net.table.release().map(|flow| flow.memory()), Some(0));
+        }
     }
 
     #[test]
