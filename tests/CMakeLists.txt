@@ -263,6 +263,11 @@ if(TARGET test_fim_severity)
     target_link_libraries(test_fim_severity PRIVATE OpenSSL::Crypto Threads::Threads)
 endif()
 
+if(TARGET test_ml)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_ml PRIVATE Threads::Threads)
+endif()
+
 # test_ml_features reads server.cpp to check what process_report feeds the forest.
 if(TARGET test_ml_features)
     target_compile_definitions(test_ml_features PRIVATE

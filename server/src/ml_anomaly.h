@@ -541,6 +541,7 @@ public:
     size_t beacon_tracked_devices() const { return beaconing_.tracked_devices(); }
 
     // --- Diagnostics ---
+    size_t total_trainings() const { return total_trainings_.load(); }
     size_t total_observed() const { return total_observed_.load(); }
     size_t total_findings() const { return total_findings_.load(); }
     size_t pool_size() const {
@@ -559,34 +560,33 @@ private:
     std::deque<std::vector<double>> training_pool_;
     std::chrono::steady_clock::time_point last_retrain_;
 
+    std::atomic<bool>   training_{false};
+    std::atomic<size_t> total_trainings_{0};
     std::atomic<size_t> total_observed_{0};
     std::atomic<size_t> total_findings_{0};
 
+    // Every agent's thread comes by here. One of them trains; the forest has one
+    // random generator, which is not made for two at a time. The others go on with
+    // the forest there is.
     void maybe_retrain() {
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-            now - last_retrain_).count();
+        if (training_.exchange(true)) return;
+        struct Done { std::atomic<bool>& flag; ~Done() { flag = false; } } done{training_};
 
+        const auto now = std::chrono::steady_clock::now();
         std::vector<std::vector<double>> snapshot;
-        bool should_train = false;
         {
             std::lock_guard<std::mutex> lock(pool_mutex_);
             if (static_cast<int>(training_pool_.size()) < config_.warmup_samples)
                 return;
-            if (!forest_.is_trained()) {
-                should_train = true;  // First time as soon as warmed
-            } else if (elapsed >= config_.retrain_interval_s) {
-                should_train = true;
-            }
-            if (should_train) {
-                snapshot.assign(training_pool_.begin(), training_pool_.end());
-            }
+            // The first time as soon as there are enough samples.
+            if (forest_.is_trained()
+                && now - last_retrain_ < std::chrono::seconds(config_.retrain_interval_s))
+                return;
+            snapshot.assign(training_pool_.begin(), training_pool_.end());
         }
-
-        if (should_train) {
-            forest_.train(snapshot);
-            last_retrain_ = now;
-        }
+        forest_.train(snapshot);
+        last_retrain_ = now;
+        total_trainings_++;
     }
 
     // Heuristic: pick the most MITRE-meaningful technique based on which

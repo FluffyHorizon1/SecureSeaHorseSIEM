@@ -4,6 +4,9 @@
 #include "test_util.h"
 #include "ml_anomaly.h"
 
+#include <thread>
+#include <vector>
+
 static AnomalyFeatures normal_sample(double jitter) {
     AnomalyFeatures f;
     f.cpu_pct = 10.0 + jitter;
@@ -16,8 +19,29 @@ static AnomalyFeatures normal_sample(double jitter) {
     return f;
 }
 
+// Every agent has a thread of its own, and they all bring samples at the same
+// time. They used to train the forest all at once, with one random generator.
+static void one_thread_trains() {
+    MlAnomalyDetector::Config cfg;
+    cfg.window_size = 1024;
+    cfg.warmup_samples = 64;
+    cfg.retrain_interval_s = 3600;
+    cfg.forest_config.seed = 7;
+    MlAnomalyDetector det(cfg);
+    std::vector<std::thread> agents;
+    for (int32_t a = 0; a < 8; ++a)
+        agents.emplace_back([&det, a] {
+            for (int i = 0; i < 200; ++i) det.observe(a, 1000 + i, "198.51.100.10", normal_sample((i % 5) - 2));
+        });
+    for (auto& t : agents) t.join();
+    CHECK(det.is_trained());
+    CHECK(det.total_observed() == 1600);
+    CHECK(det.total_trainings() == 1);
+}
+
 int main() {
     std::printf("test_ml\n");
+    one_thread_trains();
 
     // Threshold 0 so observe() always returns the iforest finding with its raw
     // score -- we test the RELATIVE separation (outlier >> normal), which is the
