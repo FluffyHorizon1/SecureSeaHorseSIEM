@@ -140,20 +140,35 @@ export function changeClass(changeType: string): string {
 }
 
 /**
- * The elements and attributes the page's template writes for a row, in the
- * form Panel.outline() reports them: the tag, its attribute names in
- * alphabetical order (with the value for class and colspan), and its child
- * elements in brackets. Anything else in a row was not written by the
- * template.
+ * The elements and attributes the page's template writes for a row of each
+ * panel, in the form Panel.outline() reports them: the tag, its attribute
+ * names in alphabetical order (with the value for class and colspan), and its
+ * child elements in brackets. Anything else in a row was not written by the
+ * template. "sev-*" and "change-*" stand for a class of the lists above.
  */
+export const ROW_OUTLINE: Record<PanelName, string> = {
+  threats: 'tr(td,td,td,td[class="sev-*"],td[class="mitre"],td[title])',
+  iocs: 'tr(td,td,td(span[class="tag"]),td[title],td[class="sev-*"],td)',
+  fims: 'tr(td,td,td[class="change-*"],td[title],td[class="sev-*"],td[class="mitre"])',
+  events: 'tr(td,td,td,td[class="sev-*"],td[title])',
+};
+
+/** The outline of one row, with the classes that go with its severity and change type. */
 export const outlineOf = {
-  threats: (row: Threat) => `tr(td,td,td,td[class="${severityClass(row.severity)}"],td[class="mitre"],td[title])`,
-  iocs: (row: IocMatch) => `tr(td,td,td(span[class="tag"]),td[title],td[class="${severityClass(row.severity)}"],td)`,
+  threats: (row: Threat) => ROW_OUTLINE.threats.replace('sev-*', severityClass(row.severity)),
+  iocs: (row: IocMatch) => ROW_OUTLINE.iocs.replace('sev-*', severityClass(row.severity)),
   fims: (row: FimEvent) =>
-    `tr(td,td,td[class="${changeClass(row.change_type)}"],td[title],td[class="${severityClass(row.severity)}"],td[class="mitre"])`,
-  events: (row: SecurityEvent) => `tr(td,td,td,td[class="${severityClass(row.severity)}"],td[title])`,
+    ROW_OUTLINE.fims.replace('change-*', changeClass(row.change_type)).replace('sev-*', severityClass(row.severity)),
+  events: (row: SecurityEvent) => ROW_OUTLINE.events.replace('sev-*', severityClass(row.severity)),
   emptyLine: (panel: PanelName) => `tr(td[class="empty"][colspan="${PANELS[panel].columns.length}"])`,
 };
+
+/** An outline as in ROW_OUTLINE: a class that is on one of the two lists becomes "sev-*" or "change-*". */
+export function withAnyClass(outline: string): string {
+  return outline.replace(/"(sev|change)-[^"]*"/g, (quoted, list: string) =>
+    [...SEVERITY_CLASSES, ...CHANGE_CLASSES].includes(quoted.slice(1, -1)) ? `"${list}-*"` : quoted,
+  );
+}
 
 /** Every element the page's template can produce. */
 export const TEMPLATE_ELEMENTS = [
@@ -237,6 +252,22 @@ export function signedIn(calls: string[]): ApiCall[] {
   return calls.map((call): ApiCall => ({ call, credential: 'right' })).sort(byCall);
 }
 
+/** The elements and attributes of an element's children, in the form described at ROW_OUTLINE. */
+function childOutlines(parent: Locator): Promise<string[]> {
+  return parent.evaluate((element) => {
+    const outline = (child: Element): string => {
+      const attributes = Array.from(child.attributes, (attribute) =>
+        attribute.name === 'class' || attribute.name === 'colspan'
+          ? `[${attribute.name}="${attribute.value}"]`
+          : `[${attribute.name}]`,
+      );
+      const children = Array.from(child.children, outline);
+      return child.localName + attributes.sort().join('') + (children.length ? `(${children.join(',')})` : '');
+    };
+    return Array.from(element.children, outline);
+  });
+}
+
 export class Panel {
   /** The number in the panel's header. */
   readonly badge: Locator;
@@ -279,20 +310,9 @@ export class Panel {
     );
   }
 
-  /** The elements and attributes of each row; see outlineOf. */
+  /** The elements and attributes of each row; see ROW_OUTLINE. */
   outline(): Promise<string[]> {
-    return this.body.evaluate((body) => {
-      const outline = (element: Element): string => {
-        const attributes = Array.from(element.attributes, (attribute) =>
-          attribute.name === 'class' || attribute.name === 'colspan'
-            ? `[${attribute.name}="${attribute.value}"]`
-            : `[${attribute.name}]`,
-        );
-        const children = Array.from(element.children, outline);
-        return element.localName + attributes.sort().join('') + (children.length ? `(${children.join(',')})` : '');
-      };
-      return Array.from(body.children, outline);
-    });
+    return childOutlines(this.body);
   }
 
   /** The class attribute of one column's cells, top to bottom (null for none). Columns count from 0. */
@@ -328,6 +348,7 @@ export class Dashboard {
   private latestStats: Promise<Record<string, number>> | undefined;
   private probeInstalled = false;
   private cutOff: ((url: URL) => boolean) | undefined;
+  private readonly replaced = new Map<string, (url: URL) => boolean>();
 
   constructor(
     readonly page: Page,
@@ -449,6 +470,20 @@ export class Dashboard {
     await expect(this.updatedText).toHaveText(this.updatedNow());
   }
 
+  /**
+   * Moves to the next refresh and waits until the page is done with it,
+   * whether it drew the answers or refused them ("Connection lost").
+   */
+  async refreshAnyway(): Promise<void> {
+    // The page writes its status text at the end of every refresh, also when
+    // the text stays the same.
+    const end = await this.statusText.evaluateHandle((status) => ({
+      reached: new Promise<void>((resolve) => new MutationObserver(() => resolve()).observe(status, { childList: true })),
+    }));
+    await this.tick();
+    await end.evaluate(({ reached }) => reached);
+  }
+
   /** The stats cards, left to right. */
   async cards(): Promise<StatCard[]> {
     const cards = await this.statsRow.evaluate((row) =>
@@ -461,6 +496,11 @@ export class Dashboard {
     return cards.map((card) => ({ ...card, colour: colourName(card.colour) }));
   }
 
+  /** The elements and attributes of each stats card; see ROW_OUTLINE for the form. */
+  cardOutlines(): Promise<string[]> {
+    return childOutlines(this.statsRow);
+  }
+
   /** The latest /api/stats answer the page received from the server. */
   async serverStats(): Promise<Record<string, number>> {
     if (!this.latestStats) throw new Error('The page has not received an /api/stats answer yet.');
@@ -468,15 +508,24 @@ export class Dashboard {
   }
 
   /**
-   * From now on the page gets this object as its /api/stats answer. Call it
-   * after signing in: signing in itself asks /api/stats, and that request
-   * must reach the server.
+   * From now on the page gets this answer to one of its requests, such as
+   * "/api/threats", and the server is not asked. An object is sent as JSON, a
+   * string as it is. Replace "/api/stats" only after signing in: signing in
+   * itself asks it, and that request must reach the server.
    */
-  async replaceStats(stats: object): Promise<void> {
-    await this.page.route(
-      (url) => url.origin === this.origin && url.pathname === '/api/stats',
-      (route) => route.fulfill({ json: stats }),
-    );
+  async replaceAnswer(path: string, answer: object | string): Promise<void> {
+    await this.restoreAnswer(path);
+    const matches = (url: URL) => url.origin === this.origin && url.pathname === path;
+    this.replaced.set(path, matches);
+    const body = typeof answer === 'string' ? answer : JSON.stringify(answer);
+    await this.page.route(matches, (route) => route.fulfill({ contentType: 'application/json', body }));
+  }
+
+  /** Lets the server answer this request again. */
+  async restoreAnswer(path: string): Promise<void> {
+    const matches = this.replaced.get(path);
+    if (matches) await this.page.unroute(matches);
+    this.replaced.delete(path);
   }
 
   /**
@@ -504,8 +553,13 @@ export class Dashboard {
     return this.calls.splice(0).sort(byCall);
   }
 
-  /** The four panels compared with stored rows, newest first: cells, titles, outline and badge. */
-  async expectRows(rows: StoredRows): Promise<void> {
+  /**
+   * The panels compared with stored rows, newest first: cells, titles,
+   * outline and badge. All four of them unless `panels` names some. With
+   * `anyClass`, a severity or change cell may have any class of its list and
+   * not only the one that goes with the value.
+   */
+  async expectRows(rows: StoredRows, options: { panels?: PanelName[]; anyClass?: boolean } = {}): Promise<void> {
     const threats = newestFirst(rows.threats);
     const iocs = newestFirst(rows.iocs);
     const fims = newestFirst(rows.fims);
@@ -516,7 +570,8 @@ export class Dashboard {
       fims: { shown: fims.map(shown.fims), outline: fims.map(outlineOf.fims) },
       events: { shown: events.map(shown.events), outline: events.map(outlineOf.events) },
     };
-    for (const name of PANEL_NAMES) {
+    const form = options.anyClass ? withAnyClass : (outline: string) => outline;
+    for (const name of options.panels ?? PANEL_NAMES) {
       const panel = this.panels[name];
       const want = expected[name];
       if (want.shown.length === 0) {
@@ -528,7 +583,7 @@ export class Dashboard {
       }
       expect(await panel.read(), `${name}: rows`).toEqual(want.shown);
       expect(await panel.outsideCells(), `${name}: text outside the cells`).toBe('');
-      expect(await panel.outline(), `${name}: elements and attributes of the rows`).toEqual(want.outline);
+      expect((await panel.outline()).map(form), `${name}: elements and attributes of the rows`).toEqual(want.outline.map(form));
     }
   }
 

@@ -191,9 +191,9 @@ test('a new threat is listed', async ({ dashboard, seed, issues }) => {
 - The page's clock stands still at 10:00:00. `dashboard.refresh()` moves it to
   the next refresh and waits for the new data; `tick()` and `wait()` only move
   it. No test should wait for real time to pass.
-- `disconnect()` makes the page's requests fail as if the server were gone,
-  `reconnect()` ends that, and `replaceStats()` hands the page another
-  `/api/stats` answer. Everything else comes from the real server.
+- `disconnect()` makes the page's requests fail as if the server were gone, and
+  `reconnect()` ends that. `replaceAnswer()` hands the page an answer the test
+  made up. Everything else comes from the real server.
 - `issues` records what a healthy page never does: console errors and warnings,
   exceptions, dialogs, new windows, failed requests, HTTP errors, requests to
   another origin, WebSockets. End a test with
@@ -211,6 +211,7 @@ test('a new threat is listed', async ({ dashboard, seed, issues }) => {
 | `specs/refresh.spec.ts` | The refresh every 15 seconds, and a server that cannot be reached |
 | `specs/hostile-text.spec.ts` | Markup and other hostile text in the database is shown as text |
 | `specs/class-names.spec.ts` | Severity and change type get their class from a fixed list, whatever the value |
+| `specs/unexpected-answers.spec.ts` | Answers the real server does not give: wrong types, too long, no list |
 | `specs/secrets.spec.ts` | The suite's own handling of secrets |
 | `support/fixtures.ts` | The fixtures of a test |
 | `support/dashboard.ts` | The page: opening, signing in, reading it, and what it should look like |

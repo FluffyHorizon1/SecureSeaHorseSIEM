@@ -204,7 +204,7 @@ test('each stats card shows its own number from the /api/stats answer', async ({
   // different number in every field it reads.
   await dashboard.open();
   await dashboard.signIn();
-  await dashboard.replaceStats({
+  await dashboard.replaceAnswer('/api/stats', {
     fleet_online: 7, fleet_total: 9, devices_online: 5, total_threats: 11, total_ioc_hits: 12, total_fim_changes: 13,
     ir_blocked_ips: 14, ir_quarantined: 15, net_findings: 16, ir_actions_executed: 17, ir_incidents: 18,
     uptime_hours: 19, api_requests: 20, total_events: 21,
@@ -224,7 +224,7 @@ test('each stats card shows its own number from the /api/stats answer', async ({
 
   // With no fleet count the card falls back to devices_online, and a card
   // whose number is zero is green.
-  await dashboard.replaceStats({ fleet_online: 0, fleet_total: 0, devices_online: 5 });
+  await dashboard.replaceAnswer('/api/stats', { fleet_online: 0, fleet_total: 0, devices_online: 5 });
   await dashboard.refresh();
 
   expect(await dashboard.cards()).toEqual([
