@@ -383,13 +383,15 @@ private:
 
         auto xml_data = [&](const char* name) -> std::string {
             // Name is a compile-time constant (TargetUserName / IpAddress).
-            std::string pat = std::string(R"(<Data Name=")") + name + R"(">([^<]*)</Data>)";
+            // EvtRender writes single quotes; other exporters use double quotes.
+            std::string pat = std::string(R"(<Data Name=["'])") + name + R"(["']>([^<]*)</Data>)";
             std::regex rx(pat);
             std::smatch dm;
             if (std::regex_search(log, dm, rx)) return dm[1].str();
             return {};
         };
         std::string user = xml_data("TargetUserName");
+        if (user.empty()) user = xml_data("SubjectUserName");   // 4672 has no target
         std::string ip   = xml_data("IpAddress");
         if (ip == "-" || ip == "::1" || ip == "127.0.0.1") {
             // keep loopback IPs (they are real), only drop the Windows placeholder

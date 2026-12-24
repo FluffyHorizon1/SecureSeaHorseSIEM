@@ -27,6 +27,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 ### Fixed
 - **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
 - **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
+- **Windows logon events keep their username and address.** The parser accepted only double-quoted XML attributes, and Windows writes single quotes. Event 4672 now shows the account that got the privileges.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
 - **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 
