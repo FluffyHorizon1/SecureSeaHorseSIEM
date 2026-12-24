@@ -31,7 +31,12 @@
 //   predicate  ::= predicate "AND" predicate
 //   predicate  ::= predicate "OR"  predicate
 //
-// Valid sources: events, threats, ioc, fim, correlations, audit
+// Several "where" stages must all hold: "where A OR B | where C" is
+// (A OR B) AND C. "stats count by" returns the largest groups first.
+// device_id and timestamp_ms take whole numbers, confidence takes a number;
+// "~" (contains) works on text fields only.
+//
+// Valid sources: events, threats, ioc, fim
 // Example:
 //   search threats | where severity=critical AND mitre_id~T1110 | head 20
 //   search ioc     | where feed_source=malicious_ips | stats count by ioc_value
@@ -40,7 +45,9 @@
 // =============================================================================
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -123,7 +130,7 @@ struct HuntPredicate {
     std::string field;
     std::string op;            // =, !=, >, <, >=, <=, ~
     std::string value;
-    std::string connector;     // "", "AND", "OR"
+    std::string connector;     // "" for the first one of a "where" stage, "AND", "OR"
 };
 
 struct HuntStats {
@@ -271,6 +278,7 @@ private:
                 return false;
             }
             p.value = tk.value;
+            if (!value_fits(p, error)) return false;
             out.predicates.push_back(std::move(p));
 
             tk = lex.next();
@@ -279,6 +287,43 @@ private:
                 continue;
             }
             break;
+        }
+        return true;
+    }
+
+    template <typename Int>
+    static bool is_whole_number(const std::string& s) {
+        Int n = 0;
+        const char* end = s.data() + s.size();
+        const auto r = std::from_chars(s.data(), end, n);
+        return r.ec == std::errc() && r.ptr == end;
+    }
+
+    static bool is_number(const std::string& s) {
+        if (s.empty() || s.find_first_of("xX") != std::string::npos) return false;
+        char* end = nullptr;
+        std::strtod(s.c_str(), &end);
+        return end == s.c_str() + s.size();
+    }
+
+    // Whether PostgreSQL can compare the value with the field's column at all.
+    // What this lets through and PostgreSQL still refuses (a received_at that is
+    // not a time) is answered with 400 as well, but less precisely.
+    static bool value_fits(const HuntPredicate& p, std::string& error) {
+        const bool whole = p.field == "device_id" || p.field == "timestamp_ms";
+        const bool number = whole || p.field == "confidence";
+        if (p.op == "~" && (number || p.field == "received_at")) {
+            error = "'~' works on text fields only, not on '" + p.field + "'";
+            return false;
+        }
+        bool fits = true;
+        if (p.field == "device_id") fits = is_whole_number<int32_t>(p.value);
+        else if (p.field == "timestamp_ms") fits = is_whole_number<int64_t>(p.value);
+        else if (number) fits = is_number(p.value);
+        if (!fits) {
+            error = "field '" + p.field + "' needs a " + (whole ? "whole " : "")
+                  + "number, not '" + p.value + "'";
+            return false;
         }
         return true;
     }
@@ -304,9 +349,6 @@ private:
             {"fim",         {"device_id","timestamp_ms","machine_ip","change_type",
                              "file_path","old_hash","new_hash","severity",
                              "mitre_id","description","received_at"}},
-            {"correlations",{"incident_id","rule_name","severity","mitre_tactic",
-                             "mitre_technique","description","first_seen_ms","last_seen_ms"}},
-            {"audit",       {"username","tenant_id","action","source_ip","success","timestamp_ms"}},
         };
         return s;
     }
@@ -337,9 +379,7 @@ public:
             {"events",       "security_events"},
             {"threats",      "threat_detections"},
             {"ioc",          "ioc_matches"},
-            {"fim",          "fim_events"},
-            {"correlations", "correlations_view"},   // view created at startup if needed
-            {"audit",        "audit_log"}
+            {"fim",          "fim_events"}
         };
         auto it = table_map.find(q.source);
         if (it == table_map.end()) return out;
@@ -369,7 +409,9 @@ public:
             int param_idx = 1;
             for (size_t i = 0; i < q.predicates.size(); i++) {
                 const auto& p = q.predicates[i];
-                if (i > 0) sql << " " << (p.connector.empty() ? "AND" : p.connector) << " ";
+                // Each "where" stage is one bracket, and all of them must hold.
+                if (p.connector.empty()) sql << (i > 0 ? ") AND (" : "(");
+                else sql << " " << p.connector << " ";
                 if (p.op == "~") {
                     // LIKE-style; translate ~ to ILIKE %val%
                     sql << p.field << " ILIKE $" << param_idx++;
@@ -379,10 +421,11 @@ public:
                     out.params.push_back(p.value);
                 }
             }
+            sql << ")";
         }
 
         if (q.stats.enabled && !q.stats.group_by.empty()) {
-            sql << " GROUP BY " << q.stats.group_by;
+            sql << " GROUP BY " << q.stats.group_by << " ORDER BY COUNT(*) DESC";
         }
 
         if (!q.stats.enabled) {

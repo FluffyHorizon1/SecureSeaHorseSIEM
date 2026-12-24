@@ -58,7 +58,15 @@ set(SEAHORSE_TESTS
     test_ir_actions
     test_manual_examples
     test_network_inspector
+    test_db_layer
+    test_rest_limits
 )
+
+# db_layer.h needs the PostgreSQL client headers, which only a server build
+# requires.
+if(NOT BUILD_SERVER)
+    list(REMOVE_ITEM SEAHORSE_TESTS test_db_layer)
+endif()
 
 foreach(t ${SEAHORSE_TESTS})
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${t}.cpp")
@@ -299,6 +307,28 @@ if(TARGET test_correlation_rules)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
+# test_db_layer compiles db_layer.h against tests/fake_libpq.h: it needs the
+# libpq header the server build already requires, but neither the library nor a
+# database.
+if(TARGET test_db_layer)
+    find_path(SEAHORSE_LIBPQ_INCLUDE_DIR libpq-fe.h
+        HINTS ${PostgreSQL_INCLUDE_DIR}
+        PATHS /usr/include /usr/local/include
+        PATH_SUFFIXES postgresql)
+    if(NOT SEAHORSE_LIBPQ_INCLUDE_DIR)
+        message(FATAL_ERROR "test_db_layer needs libpq-fe.h (PostgreSQL client headers)")
+    endif()
+    target_include_directories(test_db_layer PRIVATE ${SEAHORSE_LIBPQ_INCLUDE_DIR})
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_db_layer PRIVATE Threads::Threads)
+endif()
+
+# RestServer answers each request on its own thread.
+if(TARGET test_rest_limits)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_rest_limits PRIVATE Threads::Threads)
+endif()
+
 # Optional: full unread-key audit (lists every shipped key the code never
 # conf.get-s). Skipped if Python is not on PATH or the script is absent.
 find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -314,6 +344,14 @@ if(UNIX AND Python3_Interpreter_FOUND
     add_test(NAME test_release_workflow
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_release_workflow.py"
                 --root "${CMAKE_SOURCE_DIR}")
+endif()
+
+# Optional: runs the script of the embedded dashboard page. Skipped if Node is
+# not on PATH.
+find_program(SEAHORSE_NODE NAMES node nodejs)
+if(SEAHORSE_NODE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_dashboard.js")
+    add_test(NAME test_dashboard
+        COMMAND ${SEAHORSE_NODE} "${CMAKE_CURRENT_SOURCE_DIR}/test_dashboard.js")
 endif()
 
 # Several tests use a folder with a fixed name in the temporary directory. Two

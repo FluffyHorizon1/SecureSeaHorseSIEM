@@ -116,6 +116,7 @@ tr:hover td{background:#1c2129}
 
 <script>
 let TOKEN='';
+let refreshTimer=null;
 const API=window.location.origin;
 
 function doLogin(){
@@ -124,9 +125,10 @@ function doLogin(){
   .then(r=>{if(!r.ok)throw new Error();return r.json()})
   .then(()=>{
     document.getElementById('login').style.display='none';
+    document.getElementById('login-error').style.display='none';
     document.getElementById('app').style.display='block';
     refresh();
-    setInterval(refresh,15000);
+    if(refreshTimer===null)refreshTimer=setInterval(refresh,15000);
   })
   .catch(()=>{
     document.getElementById('login-error').style.display='block';
@@ -136,14 +138,32 @@ function doLogin(){
 document.getElementById('token-input').addEventListener('keypress',e=>{if(e.key==='Enter')doLogin()});
 
 function api(path){
-  return fetch(API+path,{headers:{'Authorization':'Bearer '+TOKEN}}).then(r=>r.json());
+  return fetch(API+path,{headers:{'Authorization':'Bearer '+TOKEN}}).then(r=>{
+    if(!r.ok){const e=new Error('HTTP '+r.status);e.status=r.status;throw e}
+    return r.json();
+  });
 }
 
-function sevClass(s){return 'sev-'+(s||'low').toLowerCase()}
-function changeClass(c){return 'change-'+(c||'added').toLowerCase()}
+// The API no longer accepts the token (a login token expires).
+function showLogin(){
+  clearInterval(refreshTimer);
+  refreshTimer=null;
+  document.getElementById('login').style.display='flex';
+  document.getElementById('token-input').focus();
+}
+
+// These go into a class attribute, and a severity can come from a feed or rule
+// file, so only known values become a class.
+function knownClass(prefix,known,v){
+  const s=String(v).toLowerCase();
+  return known.includes(s)?prefix+s:'';
+}
+function sevClass(s){return knownClass('sev-',['critical','high','medium','low'],s)}
+function changeClass(c){return knownClass('change-',['added','modified','deleted'],c)}
 function fmtTime(ms){if(!ms)return'-';const d=new Date(Number(ms));return d.toLocaleTimeString()}
 
 async function refresh(){
+  const usedToken=TOKEN;
   try{
     const[stats,threats,iocs,fims,events]=await Promise.all([
       api('/api/stats'),
@@ -153,9 +173,13 @@ async function refresh(){
       api('/api/events?limit=50')
     ]);
 
+    // Absent when no database is configured. While it is false the totals that
+    // come from the database are 0, so the old cards stay.
+    const dbDown=stats.db_connected===false;
+
     // Stats cards (no user input -- stats.* are all numeric)
     const sr=document.getElementById('stats-row');
-    sr.innerHTML=`
+    if(!dbDown)sr.innerHTML=`
       <div class="stat-card info"><div class="label">Fleet Online</div><div class="value">${stats.fleet_online||stats.devices_online||0}</div><div class="sub">of ${stats.fleet_total||0} devices</div></div>
       <div class="stat-card ${(stats.total_threats||0)>0?'critical':'ok'}"><div class="label">Threats</div><div class="value">${stats.total_threats||0}</div><div class="sub">detected</div></div>
       <div class="stat-card ${(stats.total_ioc_hits||0)>0?'warn':'ok'}"><div class="label">IoC Hits</div><div class="value">${stats.total_ioc_hits||0}</div><div class="sub">feed matches</div></div>
@@ -204,12 +228,15 @@ async function refresh(){
       eb.innerHTML=events.map(e=>`<tr><td>${esc(fmtTime(e.timestamp_ms))}</td><td>${esc(e.device_id)}</td><td>${esc(e.rule_name)}</td><td class="${sevClass(e.severity)}">${esc(e.severity)}</td><td title="${esc(e.matched_text)}">${esc((e.matched_text||'').substring(0,50))}</td></tr>`).join('');
     } else eb.innerHTML='<tr><td colspan="5" class="empty">No security events</td></tr>';
 
-    document.getElementById('conn-dot').className='dot green';
-    document.getElementById('conn-text').textContent='Connected';
+    document.getElementById('conn-dot').className=dbDown?'dot red':'dot green';
+    document.getElementById('conn-text').textContent=dbDown?'Database not connected':'Connected';
     document.getElementById('refresh-text').textContent='Updated '+new Date().toLocaleTimeString();
   }catch(err){
+    // A late answer to a request sent before signing in again.
+    if(usedToken!==TOKEN)return;
+    if(err.status===401)showLogin();
     document.getElementById('conn-dot').className='dot red';
-    document.getElementById('conn-text').textContent='Connection lost';
+    document.getElementById('conn-text').textContent=err.status===503?'Database not connected':'Connection lost';
   }
 }
 </script>

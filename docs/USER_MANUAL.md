@@ -972,6 +972,20 @@ Authorization: Bearer your-secret-token-here
 | `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin) |
 | `GET` | `/api/correlations?limit=50` | Correlated incidents |
 
+`GET /api/alerts?limit=50&disposition=...` lists the alert history, `POST /api/alerts/disposition` labels an alert, `GET /api/anomalies` lists ML findings and `POST /api/hunt` runs a hunt.
+
+**Errors:** every error is a JSON object with an `error` text.
+
+| Status | Meaning |
+|---|---|
+| `400` | The request is not valid |
+| `401`, `403` | Token missing, wrong or expired; role not sufficient |
+| `503` | The endpoint reads from the database (`/api/threats`, `/api/ioc`, `/api/fim`, `/api/events`, `/api/alerts`, `/api/anomalies`, `/api/hunt`) and the database is unreachable or the query failed. The reason is in the server log. An empty list `[]` with `200` means that there is nothing to show |
+
+The server handles at most 64 API connections at a time and closes further ones without an answer. A request has to arrive completely within 10 seconds, and a client that takes no data for 10 seconds, or needs more than a minute for the answer, is disconnected. These limits are fixed.
+
+Without a configured database (`db_enabled = false`) these endpoints answer `200` with `[]`, and `/api/hunt` with the SQL it would have run.
+
 **Example usage with curl:**
 
 ```bash
@@ -989,6 +1003,24 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/devices
 # Get correlated incidents
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/correlations
 ```
+
+**Hunting (`POST /api/hunt`, analyst role when RBAC is on):**
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/hunt \
+  -d '{"query":"search threats | where severity=critical AND mitre_id~T1110 | head 20"}'
+```
+
+A hunt starts with `search` and a source, followed by any of these stages, separated by `|`: `where`, `sort FIELD [asc|desc]`, `fields A, B`, `stats count [by FIELD]`, `limit N` (or `head N`; default 50, at most 10000).
+
+| Source | Fields |
+|---|---|
+| `events` | `device_id`, `timestamp_ms`, `machine_ip`, `rule_name`, `severity`, `category`, `matched_text`, `received_at` |
+| `threats` | `device_id`, `timestamp_ms`, `machine_ip`, `category`, `sub_type`, `severity`, `confidence`, `mitre_id`, `mitre_name`, `mitre_tactic`, `description`, `received_at` |
+| `ioc` | `device_id`, `timestamp_ms`, `machine_ip`, `ioc_type`, `ioc_value`, `severity`, `feed_source`, `matched_in`, `mitre_id`, `description`, `tags`, `received_at` |
+| `fim` | `device_id`, `timestamp_ms`, `machine_ip`, `change_type`, `file_path`, `old_hash`, `new_hash`, `severity`, `mitre_id`, `description`, `received_at` |
+
+The comparisons are `=`, `!=`, `>`, `<`, `>=`, `<=` and `~` (contains, text fields only). `device_id` and `timestamp_ms` take whole numbers and `confidence` a number. Within one `where`, `AND` binds more tightly than `OR`; several `where` stages must all hold, so `where A OR B | where C` means (A or B) and C. `stats count by` returns the largest groups first. A result that was cut at the limit is not marked as such. A hunt that does not parse, or that PostgreSQL refuses, is answered with `400`; for the latter the server log has the reason. Correlated incidents are not in the database: use `/api/correlations`. The login audit trail is the file set in `rbac_audit_log`.
 
 **Stats response fields:**
 
@@ -1010,9 +1042,13 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/api/correlations
   "net_findings": 7,
   "corr_incidents": 2,
   "corr_active": 1,
-  "api_requests": 342
+  "api_requests": 342,
+  "db_connected": true,
+  "db_rows_lost": 0
 }
 ```
+
+`/api/stats` always answers `200`. `db_connected` is `false` when the database is not reachable or did not answer; the figures that come from it (`devices_online`, `total_threats`, `total_events`, `total_ioc_hits`, `total_fim_changes`) are then `0`. `db_rows_lost` counts the rows it did not take since the server started. Both fields are absent with `db_enabled = false`.
 
 ---
 
@@ -1028,7 +1064,13 @@ The dashboard displays:
 - **Panel 3: FIM Events** -- File integrity changes with change type highlighting (green=added, yellow=modified, red=deleted).
 - **Panel 4: Security Events** -- Regex-matched log events with rule name and matched text.
 
-The dashboard auto-refreshes every 15 seconds. A status indicator in the top-right shows connection health.
+The dashboard auto-refreshes every 15 seconds. A status indicator in the top-right shows connection health:
+
+- **Green, "Connected"** -- the figures are current.
+- **Red, "Connection lost"** -- the server did not answer. The tables keep what was last received; the time of the last update is next to the indicator.
+- **Red, "Database not connected"** -- the server answers, but could not read from its database, or reports a problem with it: new detections may not be stored (see Section 10). The cards in the top row keep their last figures.
+
+When the token is no longer accepted, for example because an RBAC login token has expired, the login box appears again.
 
 ---
 
@@ -1057,10 +1099,26 @@ db_pass = your-password
 
 The shipped file already has all of these except the password. Restart the
 server. The log says `PostgreSQL: connected to ...`, or `PostgreSQL: connection
-failed -- CSV fallback only.` The password must not contain a `#` (§4.1). To run
-without a database on purpose, set `db_enabled = false`.
+failed -- CSV fallback only.` To run without a database on purpose, set
+`db_enabled = false`.
 
-Tables are created automatically on first connection. The database stores telemetry, threat detections, IoC matches, FIM events, and security events with full query support via the REST API.
+Each value is passed to PostgreSQL as it is written, so a password may contain spaces, quotes and backslashes. Only a value that is in single quotes as a whole is read without them, with `\'` and `\\` inside for a quote and a backslash; version 5.1.2 and older needed that for a password with a space (`db_pass = 'two words'`). It may not contain `#`, which starts a comment in `server.conf` (§4.1). A further connection setting appended to `db_pass` or `db_name` (for example `sslmode=require`) is not read as a setting any more, and the server logs an error when it sees a TLS setting there. To require TLS to the database, set libpq's own variable in the environment of the server process, for example `Environment=PGSSLMODE=verify-full` in the systemd unit.
+
+Tables and indexes are created automatically on the first successful connection, also when that happens after the server has started. The database stores telemetry, threat detections, IoC matches, FIM events, and security events with full query support via the REST API.
+
+The server opens two connections, one for storing rows and one for API queries; allow for both in `max_connections` and in a pooler. On the first start after an upgrade from 5.1.2 or older it also builds an index on `telemetry(received_at)`. On a large table that takes a while, and the server does not accept agents until it is done. If the database only becomes reachable after the server has started, the tables and indexes are checked then; rows that arrive meanwhile are not stored, and the one agent whose report made the connection waits.
+
+**When the database is slow, locked or down:**
+
+Detection does not wait for the database for long. A row that cannot be stored is given up: after 5 seconds, after 2 seconds behind a lock on its table, or at once while the server leaves the database alone after such a failure or a failed connection (at least 2 seconds, otherwise twice as long as the failure took). Rows are not kept and stored later. The server log then contains, at most every 30 seconds,
+
+```
+[DB] Rows not stored: 12 since the last report, 340 since the server started. ...
+```
+
+Alerts, incident response and the server log are not affected. The server reconnects by itself, and a PostgreSQL restart between two reports costs no row. A single row can be stored twice if the database went down just after it had stored it.
+
+These limits do not apply when PostgreSQL itself hangs while its connection stays open: a stopped server process, storage that does not answer, or `synchronous_standby_names` naming a standby that is not there. Agent reports then wait until PostgreSQL continues.
 
 ---
 
@@ -1134,6 +1192,7 @@ For large deployments (100+ agents):
 - Confirm `server_ip` in client.conf matches the server's address
 
 **Dashboard shows no data:**
+- If the indicator is red, the figures are old; see "Database connection failures" below
 - Verify at least one client is connected and sending telemetry
 - Check the server log for errors
 - Confirm the API token in the dashboard matches `rest_api_token` in server.conf
@@ -1147,6 +1206,7 @@ For large deployments (100+ agents):
 - Verify PostgreSQL is running: `systemctl status postgresql`
 - Test connection: `psql -h localhost -U seahorse -d seahorse`
 - Check `pg_hba.conf` allows the connection method
+- Look for `[DB]` lines in the server log; `Rows not stored` counts what is missing from the database (see Section 10)
 
 **FIM generating too many alerts:**
 - Add frequently-changing files to `fim_exclude_ext` (e.g., `.log`, `.tmp`)

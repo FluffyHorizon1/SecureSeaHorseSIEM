@@ -339,6 +339,17 @@ int main() {
     expect_eq(seahorse::json_escape("\xC2 "), "\\ufffd ", "lead then non-continuation");
     CHECK(seahorse::json_escape(std::string(1, '\x7f')) == std::string(1, '\x7f'));
 
+    // clean_utf8 is the same decoder for text bound to a statement: U+FFFD in
+    // the same places, NUL gone, everything else (quotes, controls) as it was.
+    expect_eq(seahorse::clean_utf8("caf\xC3\xA9 \xF0\x9F\x94\x92"), "caf\xC3\xA9 \xF0\x9F\x94\x92", "clean: valid text");
+    expect_eq(seahorse::clean_utf8("a\"b\\\t\n"), "a\"b\\\t\n", "clean: ascii untouched");
+    expect_eq(seahorse::clean_utf8("ok\xFF!"), "ok" + replacement() + "!", "clean: bad byte");
+    expect_eq(seahorse::clean_utf8("\xC0\x80\xED\xA0\x80"), replacement() + replacement(), "clean: overlong, surrogate");
+    expect_eq(seahorse::clean_utf8("\xE2\x82"), replacement() + replacement(), "clean: cut character");
+    expect_eq(seahorse::clean_utf8(std::string("a\0b", 3)), "ab", "clean: NUL dropped");
+    for (int c = 0x80; c < 0x100; c++)
+        CHECK(utf8_well_formed(seahorse::clean_utf8(std::string(3, static_cast<char>(c)))));
+
     // Round-trip a hostile log line: quote breakout, backslash, every control,
     // a NUL, and non-ASCII text. The encoded document must be strict-JSON.
     std::string tricky = "x\",\"admin\":true\\";
@@ -496,6 +507,30 @@ int main() {
     CHECK(seahorse::json_number_field("{\"id\":true}", "id") == "");
     CHECK(seahorse::json_number_field("{\"id\":42abc}", "id") == "");
     CHECK(seahorse::json_number_field("{}", "id") == "");
+
+    // json_field reads the request bodies. Go escapes < > & and Python
+    // everything outside ASCII, so both must arrive as the characters meant.
+    const auto get = [](const std::string& value) {
+        return seahorse::json_field("{\"query\": \"" + value + "\", \"x\":1}", "query");
+    };
+    expect_eq(get("confidence\\u003e0.7"), "confidence>0.7", "field: \\u003e");
+    expect_eq(get("Verify\\u0026Pass\\u003C9\\u003E"), "Verify&Pass<9>", "field: mixed case hex");
+    expect_eq(get("M\\u00fcller \\u20ac"), "M\xC3\xBCller \xE2\x82\xAC", "field: two and three bytes");
+    expect_eq(get("\\ud83d\\udd12!"), "\xF0\x9F\x94\x92!", "field: surrogate pair");
+    expect_eq(get("a\\ud83d"), "a" + replacement(), "field: lone high surrogate");
+    expect_eq(get("\\udd12b"), replacement() + "b", "field: lone low surrogate");
+    expect_eq(get("\\ud83d\\u0041"), replacement() + "A", "field: high surrogate, then a letter");
+    expect_eq(get("\\ud83d\\ud83d\\udd12"), replacement() + "\xF0\x9F\x94\x92", "field: high, then a pair");
+    expect_eq(get("\\\"\\\\\\/\\b\\f\\n\\r\\t"), "\"\\/\b\f\n\r\t", "field: short escapes");
+    expect_eq(get("caf\xC3\xA9"), "caf\xC3\xA9", "field: raw UTF-8");
+    expect_eq(get("\\\\u003e"), "\\u003e", "field: escaped backslash before u");
+    // A NUL would cut the value short wherever it is used as a C string.
+    expect_eq(get("root\\u0000x"), "", "field: escaped NUL refused");
+    expect_eq(get(std::string("root\0x", 6)), "", "field: raw NUL refused");
+    // Not JSON: read as before.
+    expect_eq(get("\\u00g1"), "u00g1", "field: not four hex digits");
+    expect_eq(seahorse::json_field("{\"query\":\"\\u00", "query"), "u00", "field: body cut off");
+    expect_eq(seahorse::json_field("{\"query\":5}", "query"), "", "field: not a string");
 
     TEST_MAIN_RETURN();
 }

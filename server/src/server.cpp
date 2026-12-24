@@ -69,6 +69,7 @@ using SOCKET = int;
 #include "fim_common.h"           // Phase 6: FIM data structures
 #include "fim_monitor.h"          // Phase 6: Server-side FIM monitor
 #include "rest_server.h"          // Phase 7: REST API server
+#include "db_rest.h"              // Database result -> REST answer
 #include "socket_io.h"            // SIGPIPE / MSG_NOSIGNAL
 #include "mtls_identity.h"        // Cert CN/SAN -> device_id
 #include "mtls_peer.h"            // Read the verified peer certificate
@@ -230,35 +231,6 @@ static std::string generate_strong_password(size_t len = 24) {
 // Phase 31: RBAC gate for a route. With RBAC disabled the legacy bearer-token
 // check in RestServer already applies, so this returns true (no double gate).
 static bool rbac_require(const HttpRequest& req, Role need);  // defined after globals
-
-// Phase 30: minimal JSON string-field extractor for REST bodies (no JSON dep).
-// Handles the escapes the dashboard/CLI actually send. Returns "" if absent.
-static std::string json_field(const std::string& body, const std::string& key) {
-    std::string needle = "\"" + key + "\"";
-    size_t k = body.find(needle);
-    if (k == std::string::npos) return "";
-    size_t colon = body.find(':', k + needle.size());
-    if (colon == std::string::npos) return "";
-    size_t i = colon + 1;
-    while (i < body.size() && (body[i]==' '||body[i]=='\t'||body[i]=='\n'||body[i]=='\r')) i++;
-    if (i >= body.size() || body[i] != '"') return "";
-    i++;
-    std::string out;
-    while (i < body.size() && body[i] != '"') {
-        if (body[i] == '\\' && i + 1 < body.size()) {
-            char n = body[i+1];
-            if      (n=='"')  out += '"';
-            else if (n=='\\') out += '\\';
-            else if (n=='/')  out += '/';
-            else if (n=='n')  out += '\n';
-            else if (n=='t')  out += '\t';
-            else if (n=='r')  out += '\r';
-            else              out += n;
-            i += 2;
-        } else { out += body[i++]; }
-    }
-    return out;
-}
 
 // PgStore log bridge
 void PgStore::log_msg(const std::string& msg, bool is_error) {
@@ -765,7 +737,8 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                     pg_store->insert_threat_detection(
                         nf.device_id, nf.timestamp_ms, nf.machine_ip.c_str(),
                         nf.category, nf.indicator, nf.severity, nf.confidence,
-                        nf.mitre_id, "", "", nf.description, nf.raw_evidence);
+                        nf.mitre_id, "", "", nf.description,
+                        network_finding_evidence(nf));
                 }
                 g_total_threats++;
 
@@ -2113,11 +2086,27 @@ int main(int argc, char* argv[]) {
                 j.kv_int("uptime_hours", uptime_s / 3600);
                 j.kv_int("uptime_seconds", uptime_s);
                 if (pg_store) {
-                    j.kv_int("devices_online", pg_store->count_online_devices());
-                    j.kv_int("total_threats", pg_store->count_table("threat_detections"));
-                    j.kv_int("total_events", pg_store->count_table("security_events"));
-                    j.kv_int("total_ioc_hits", pg_store->count_table("ioc_matches"));
-                    j.kv_int("total_fim_changes", pg_store->count_table("fim_events"));
+                    // Asked first: this is also what connects, and creates the tables,
+                    // when the database came up late and no agent reports yet.
+                    const bool connected = pg_store->is_connected();
+                    // After the first count the database did not answer, the rest
+                    // are not asked for: each could take the full time limit.
+                    int64_t n = 0;
+                    bool counted = pg_store->count_online_devices(n);
+                    j.kv_int("devices_online", n);
+                    const auto count_rows = [&](const char* key, const char* table) {
+                        n = 0;
+                        counted = counted && pg_store->count_table(table, n);
+                        j.kv_int(key, n);
+                    };
+                    count_rows("total_threats", "threat_detections");
+                    count_rows("total_events", "security_events");
+                    count_rows("total_ioc_hits", "ioc_matches");
+                    count_rows("total_fim_changes", "fim_events");
+                    if (pg_store->enabled()) {
+                        j.kv_bool("db_connected", connected && counted);
+                        j.kv_int("db_rows_lost", static_cast<int64_t>(pg_store->rows_lost()));
+                    }
                 } else {
                     j.kv_int("devices_online", 0);
                     j.kv_int("total_threats", static_cast<int64_t>(g_total_threats.load()));
@@ -2187,7 +2176,7 @@ int main(int argc, char* argv[]) {
             rest_server->get("/api/threats", [clamp_limit](const HttpRequest& req) {
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 int dev   = req.get_param_int("device_id", -1);
-                if (pg_store) return HttpResponse::json(pg_store->query_threats(limit, dev));
+                if (pg_store) return db_response(pg_store->query_threats(limit, dev));
                 return HttpResponse::json("[]");
             });
 
@@ -2195,7 +2184,7 @@ int main(int argc, char* argv[]) {
             rest_server->get("/api/ioc", [clamp_limit](const HttpRequest& req) {
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 int dev   = req.get_param_int("device_id", -1);
-                if (pg_store) return HttpResponse::json(pg_store->query_ioc_matches(limit, dev));
+                if (pg_store) return db_response(pg_store->query_ioc_matches(limit, dev));
                 return HttpResponse::json("[]");
             });
 
@@ -2203,7 +2192,7 @@ int main(int argc, char* argv[]) {
             rest_server->get("/api/fim", [clamp_limit](const HttpRequest& req) {
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 int dev   = req.get_param_int("device_id", -1);
-                if (pg_store) return HttpResponse::json(pg_store->query_fim_events(limit, dev));
+                if (pg_store) return db_response(pg_store->query_fim_events(limit, dev));
                 return HttpResponse::json("[]");
             });
 
@@ -2211,7 +2200,7 @@ int main(int argc, char* argv[]) {
             rest_server->get("/api/events", [clamp_limit](const HttpRequest& req) {
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 int dev   = req.get_param_int("device_id", -1);
-                if (pg_store) return HttpResponse::json(pg_store->query_security_events(limit, dev));
+                if (pg_store) return db_response(pg_store->query_security_events(limit, dev));
                 return HttpResponse::json("[]");
             });
 
@@ -2303,7 +2292,7 @@ int main(int argc, char* argv[]) {
                 if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
-                const std::string ip  = json_field(req.body, "ip");
+                const std::string ip  = seahorse::json_field(req.body, "ip");
                 const std::string dev = seahorse::json_number_field(req.body, "device_id");
                 if (ip.empty() == dev.empty())
                     return HttpResponse::error(400, "exactly one of ip or device_id required");
@@ -2322,7 +2311,7 @@ int main(int argc, char* argv[]) {
             // automation takes an analyst; letting it act again takes an admin.
             rest_server->post("/api/ir/kill-switch", [ir_actor](const HttpRequest& req) {
                 if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
-                const std::string action = json_field(req.body, "action");
+                const std::string action = seahorse::json_field(req.body, "action");
                 if (action == "engage") {
                     if (!rbac_require(req, Role::ANALYST))
                         return HttpResponse::error(403, "analyst role required");
@@ -2353,7 +2342,7 @@ int main(int argc, char* argv[]) {
                 if (!pg_store) return HttpResponse::json("[]");
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 std::string disp = req.get_param("disposition", "");
-                return HttpResponse::json(pg_store->query_alerts(limit, disp));
+                return db_response(pg_store->query_alerts(limit, disp));
             });
 
             // Record an analyst's disposition (the label). Body:
@@ -2365,10 +2354,10 @@ int main(int argc, char* argv[]) {
                 // Phase 31: labeling requires analyst+ when RBAC is enabled.
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
-                std::string id      = json_field(req.body, "id");
+                std::string id      = seahorse::json_field(req.body, "id");
                 if (id.empty()) id = seahorse::json_number_field(req.body, "id");
-                std::string disp    = json_field(req.body, "disposition");
-                std::string analyst = json_field(req.body, "analyst");
+                std::string disp    = seahorse::json_field(req.body, "disposition");
+                std::string analyst = seahorse::json_field(req.body, "analyst");
                 if (id.empty() || disp.empty())
                     return HttpResponse::error(400, "id and disposition required");
                 if (!PgStore::is_valid_disposition(disp))
@@ -2384,19 +2373,14 @@ int main(int argc, char* argv[]) {
                 if (!pg_store) return HttpResponse::json("[]");
                 int limit = clamp_limit(req.get_param_int("limit", 50));
                 int dev   = req.get_param_int("device_id", -1);
-                if (pg_store->is_connected()) {
-                    std::string sql =
-                        "SELECT device_id, timestamp_ms, machine_ip, sub_type AS detector, "
-                        "confidence AS score, severity, mitre_id, description, evidence "
-                        "FROM threat_detections WHERE category = 'ml_anomaly'";
-                    std::string dev_str; const char* params[1] = { nullptr }; int n = 0;
-                    if (dev >= 0) { sql += " AND device_id = $1"; dev_str = std::to_string(dev);
-                                    params[0] = dev_str.c_str(); n = 1; }
-                    sql += " ORDER BY received_at DESC";
-                    std::string j = pg_store->query_json(sql.c_str(), n, n ? params : nullptr, limit);
-                    if (!j.empty()) return HttpResponse::json(j);
-                }
-                return HttpResponse::json("[]");
+                std::string sql =
+                    "SELECT device_id, timestamp_ms, machine_ip, sub_type AS detector, "
+                    "confidence AS score, severity, mitre_id, description, evidence "
+                    "FROM threat_detections WHERE category = 'ml_anomaly'";
+                std::vector<std::string> params;
+                if (dev >= 0) { sql += " AND device_id = $1"; params.push_back(std::to_string(dev)); }
+                sql += " ORDER BY received_at DESC";
+                return db_response(pg_store->query_json(sql.c_str(), params, limit));
             });
 
             // --- Phase 23/33: Hunt DSL ---
@@ -2406,7 +2390,7 @@ int main(int argc, char* argv[]) {
             rest_server->post("/api/hunt", [clamp_limit](const HttpRequest& req) {
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
-                std::string q = json_field(req.body, "query");
+                std::string q = seahorse::json_field(req.body, "query");
                 if (q.empty()) return HttpResponse::error(400, "query required");
                 int limit = clamp_limit(req.get_param_int("limit", 100));
 
@@ -2414,19 +2398,11 @@ int main(int argc, char* argv[]) {
                 if (!r.ok) return HttpResponse::error(400, r.error.c_str());
 
                 // Execute the compiled plan with bound parameters.
-                if (pg_store && pg_store->is_connected()) {
-                    std::vector<const char*> pc;
-                    pc.reserve(r.compiled.params.size());
-                    for (const auto& p : r.compiled.params) pc.push_back(p.c_str());
-                    std::string exec_json = pg_store->query_json(
-                        r.compiled.sql.c_str(),
-                        static_cast<int>(r.compiled.params.size()),
-                        pc.empty() ? nullptr : pc.data(),
-                        limit);
-                    if (!exec_json.empty()) return HttpResponse::json(exec_json);
-                }
+                if (pg_store && pg_store->enabled())
+                    return hunt_response(pg_store->query_json(
+                        r.compiled.sql.c_str(), r.compiled.params, limit));
 
-                // DB offline / empty: return the compiled SQL + params as a
+                // No database configured: return the compiled SQL + params as a
                 // preview so the analyst still sees what was planned.
                 std::string params_json = "[";
                 for (size_t i = 0; i < r.compiled.params.size(); i++) {
@@ -2460,8 +2436,8 @@ int main(int argc, char* argv[]) {
 
             rest_server->post("/api/auth/login", [login_user_throttle, login_ip_throttle](const HttpRequest& req) {
                 if (!rbac) return HttpResponse::error(503, "RBAC disabled");
-                std::string u = json_field(req.body, "username");
-                std::string p = json_field(req.body, "password");
+                std::string u = seahorse::json_field(req.body, "username");
+                std::string p = seahorse::json_field(req.body, "password");
                 if (u.empty() || p.empty())
                     return HttpResponse::error(400, "username+password required");
                 // No control bytes (a newline would split the audit record) and
@@ -2495,7 +2471,7 @@ int main(int argc, char* argv[]) {
 
             rest_server->post("/api/auth/me", [](const HttpRequest& req) {
                 if (!rbac) return HttpResponse::error(503, "RBAC disabled");
-                std::string t = json_field(req.body, "token");
+                std::string t = seahorse::json_field(req.body, "token");
                 if (t.empty()) t = req.bearer_token();
                 auto c = rbac->verify_jwt(t);
                 if (!c.valid) return HttpResponse::error(401, "Invalid token");
