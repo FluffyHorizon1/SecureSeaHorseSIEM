@@ -141,7 +141,8 @@ Uses per-device baselines plus the raw log and regex events:
 - `detect_portscan` — refused connections / log patterns
 - `detect_bruteforce` — auth-failure counts from regex events + log
 - `detect_exfiltration` — outbound volume vs baseline / absolute cap
-- `detect_c2_beaconing` — regular outbound interval / low jitter
+- `detect_c2_beaconing` — log patterns. It also reports a regular report
+  interval, at low severity, because that is the agent's own interval
 - `detect_lateral_movement` — log-pattern heuristics
 
 Threshold keys are `cls_*` in `server.conf`. Findings can carry a MITRE

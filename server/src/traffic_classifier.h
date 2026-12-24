@@ -534,7 +534,9 @@ private:
                 double cov = sd / mean;  // Coefficient of variation
 
                 if (cov < config_.c2_interval_jitter_max && cov > 0.001) {
-                    // Very regular intervals -- suspicious
+                    // This is the interval of our own agent's reports, which is
+                    // regular on a healthy host. Low severity, so that no
+                    // playbook quarantines a device for it.
                     double conf = 0.4 + (config_.c2_interval_jitter_max - cov) / config_.c2_interval_jitter_max * 0.4;
 
                     std::stringstream evidence;
@@ -543,7 +545,7 @@ private:
                              << "ms CoV=" << std::setprecision(4) << cov;
 
                     threats.push_back(make_threat(
-                        "c2_beaconing", "c2_periodic_beacon", "high", conf, dev, ts, ip,
+                        "c2_beaconing", "c2_periodic_beacon", "low", conf, dev, ts, ip,
                         "Periodic callback pattern detected -- low jitter interval (possible C2 beacon)",
                         evidence.str()));
                 }

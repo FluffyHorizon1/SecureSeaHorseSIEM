@@ -25,6 +25,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
 
 ### Fixed
+- **The brute force, C2 and exfiltration playbooks fire.** They waited for category names the traffic classifier never emits. A brute force block now has an address: 5 failed logins from one source within 5 minutes in the forwarded auth logs.
+- **A regular report interval no longer counts as a high-severity C2 beacon.** The detector measures the SIEM agent's own reports, so healthy devices matched. It is now low severity.
+- **Rate limiting is recorded as `failed`.** The action was audited as done, but nothing implements it.
 - **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
 - **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.

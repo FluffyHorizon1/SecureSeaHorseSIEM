@@ -39,6 +39,7 @@ set(SEAHORSE_TESTS
     test_wire_auth_log
     test_syslog_listener
     test_ir_guardrails
+    test_ir_playbooks
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -124,13 +125,15 @@ if(TARGET test_mtls_x509)
 endif()
 
 # incident_response.h parses addresses with inet_pton and runs a worker thread.
-if(TARGET test_ir_guardrails)
-    find_package(Threads REQUIRED)
-    target_link_libraries(test_ir_guardrails PRIVATE Threads::Threads)
-    if(WIN32)
-        target_link_libraries(test_ir_guardrails PRIVATE ws2_32)
+foreach(t test_ir_guardrails test_ir_playbooks)
+    if(TARGET ${t})
+        find_package(Threads REQUIRED)
+        target_link_libraries(${t} PRIVATE Threads::Threads)
+        if(WIN32)
+            target_link_libraries(${t} PRIVATE ws2_32)
+        endif()
     endif()
-endif()
+endforeach()
 
 if(TARGET test_socket_io AND WIN32)
     target_link_libraries(test_socket_io PRIVATE ws2_32)

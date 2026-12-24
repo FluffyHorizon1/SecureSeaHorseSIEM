@@ -72,7 +72,7 @@ struct Incident {
     int64_t     timestamp_ms = 0;
     std::string machine_ip;
     std::string source;        // "traffic_classifier","threat_intel","fim","alert_engine"
-    std::string category;      // "brute_force","c2_beacon","ioc_match","fim_modified"
+    std::string category;      // "bruteforce","c2_beaconing","ioc_match","fim_modified"
     std::string severity;      // "low","medium","high","critical"
     std::string mitre_id;
     std::string description;
@@ -116,6 +116,7 @@ struct PlaybookRule {
     std::string min_severity;     // Minimum severity to trigger
     std::vector<ResponseAction> actions;
     int cooldown_seconds = 300;
+    bool per_indicator = false;   // One cooldown per ioc_value, not per device
     bool enabled = true;
 };
 
@@ -185,7 +186,9 @@ public:
 
             // Cooldown check
             std::string ckey = std::to_string(incident.device_id) + ":" + incident.category + ":" + rule.name;
+            if (rule.per_indicator) ckey += ":" + incident.ioc_value;
             const int64_t now_ms = clock_();
+            if (cooldown_map_.size() > 10000) prune_cooldowns_locked(now_ms);
             auto it = cooldown_map_.find(ckey);
             if (it != cooldown_map_.end() && (now_ms - it->second) < (rule.cooldown_seconds * 1000LL))
                 continue;
@@ -536,7 +539,8 @@ private:
             r.target = qa.action.target;
 
             const bool notify_only = qa.action.type == ActionType::ACT_LOG
-                                  || qa.action.type == ActionType::ACT_WEBHOOK;
+                                  || qa.action.type == ActionType::ACT_WEBHOOK
+                                  || qa.action.type == ActionType::ACT_RATE_LIMIT;  // does nothing
             if (notify_only || gate_locked(qa, now_ms, r)) {
                 apply_locked(qa, now_ms, r);
                 r.outcome = r.success ? "done" : "failed";
@@ -588,8 +592,8 @@ private:
                 r.detail = r.success ? "Script queued: " + qa.action.target : "Invalid script path";
                 break;
             case ActionType::ACT_RATE_LIMIT:
-                r.success = true;
-                r.detail = "Rate limit applied: " + qa.action.target;
+                r.success = false;
+                r.detail = "Rate limiting is not implemented; nothing was limited";
                 break;
             case ActionType::ACT_DISABLE_USER:
                 r.success = true;
@@ -598,6 +602,14 @@ private:
         }
     }
 
+    void prune_cooldowns_locked(int64_t now_ms) {
+        int longest_s = 0;
+        for (const auto& r : playbooks_) longest_s = std::max(longest_s, r.cooldown_seconds);
+        for (auto it = cooldown_map_.begin(); it != cooldown_map_.end();)
+            it = now_ms - it->second >= longest_s * 1000LL ? cooldown_map_.erase(it) : std::next(it);
+    }
+
+    // Categories must be the ones the detectors emit; test_ir_playbooks checks it.
     void init_default_playbooks() {
         // Critical threats -> log + block IP (1hr) + quarantine
         { PlaybookRule r; r.name="critical_response"; r.min_severity="critical"; r.cooldown_seconds=600;
@@ -606,18 +618,19 @@ private:
           r.actions.push_back({ActionType::ACT_QUARANTINE,"","",0});
           playbooks_.push_back(std::move(r)); }
         // Brute force -> block IP 30min
-        { PlaybookRule r; r.name="brute_force_block"; r.match_category="brute_force"; r.min_severity="high"; r.cooldown_seconds=300;
+        { PlaybookRule r; r.name="brute_force_block"; r.match_category="bruteforce"; r.min_severity="high"; r.cooldown_seconds=300;
+          r.per_indicator=true;   // several attackers at once are each blocked
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_BLOCK_IP,"","",1800});
           playbooks_.push_back(std::move(r)); }
         // C2 -> block + quarantine
-        { PlaybookRule r; r.name="c2_containment"; r.match_category="c2_beacon"; r.min_severity="high"; r.cooldown_seconds=600;
+        { PlaybookRule r; r.name="c2_containment"; r.match_category="c2_beaconing"; r.min_severity="high"; r.cooldown_seconds=600;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_BLOCK_IP,"","",7200});
           r.actions.push_back({ActionType::ACT_QUARANTINE,"","",0});
           playbooks_.push_back(std::move(r)); }
         // Exfiltration -> rate limit
-        { PlaybookRule r; r.name="exfil_throttle"; r.match_category="data_exfiltration"; r.min_severity="high"; r.cooldown_seconds=300;
+        { PlaybookRule r; r.name="exfil_throttle"; r.match_category="exfiltration"; r.min_severity="high"; r.cooldown_seconds=300;
           r.actions.push_back({ActionType::ACT_LOG,"","",0});
           r.actions.push_back({ActionType::ACT_RATE_LIMIT,"","",1800});
           playbooks_.push_back(std::move(r)); }
