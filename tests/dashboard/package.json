@@ -1,0 +1,14 @@
+{
+  "name": "seahorse-dashboard-tests",
+  "private": true,
+  "description": "Browser tests for the dashboard embedded in SeaHorseServer",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

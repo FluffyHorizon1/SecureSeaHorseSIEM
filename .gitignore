@@ -53,3 +53,9 @@ scripts/*.ps1
 
 # Phase 9: Fleet snapshots (generated at runtime)
 fleet_snapshot_*.json
+
+# Dashboard browser tests: installed packages and what a run leaves behind
+tests/dashboard/node_modules/
+tests/dashboard/test-results/
+tests/dashboard/playwright-report/
+tests/dashboard/blob-report/
