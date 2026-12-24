@@ -120,9 +120,10 @@ source tag (`windows-security` -> Windows XML parser; `linux-auth` /
   categories.
 - Every auth event is ingested by `CorrelationEngine` (source `session`);
   that includes the new `auth_brute_force` rule (3 failed logons in 60s,
-  per device). The second stage of `brute_force_then_login` accepts any
-  `session` event, so a failed logon also satisfies it; do not describe it
-  as "brute force then confirmed successful login".
+  per device). `brute_force_then_login` needs a successful logon on the host
+  the brute force was seen on, within 10 minutes. It does not compare the
+  user or the source address, so on a host that is under attack all the time
+  an ordinary logon raises it too.
 
 Limits:
 - Auth parsing runs only on `MSG_LOG_BATCH` records. If the batch is not

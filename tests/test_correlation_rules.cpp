@@ -269,6 +269,7 @@ int main() {
 
     // ---- Names shared with the agent's auth_event_str() ---------------------
     CHECK(auth_event_str(AuthEventType::AUTH_LOGIN_FAILED) == cat::kLoginFailed);
+    CHECK(auth_event_str(AuthEventType::AUTH_LOGIN_SUCCESS) == cat::kLoginSuccess);
     CHECK(auth_event_str(AuthEventType::AUTH_PRIVILEGE_ESCALATION) == cat::kPrivEscalation);
 
     // ---- Everything the producers emit --------------------------------------
@@ -378,11 +379,20 @@ int main() {
 
     // ---- The rules that never fired now fire from real producer output -------
     {
-        // Classifier brute force on one host, then logins on another.
+        // Classifier brute force on a host, then a login on it.
         CorrelationEngine corr;
         ingest_all(corr, brute_force_events(201));
-        ingest_auth_lines(corr, 202, {kAcceptedLine, kAcceptedLine});
+        ingest_auth_lines(corr, 201, {kAcceptedLine, kAcceptedLine});
         CHECK(fired(corr, "brute_force_then_login"));
+    }
+    {
+        // The failed logins every brute force consists of are no compromise, and
+        // neither is somebody who logs in on another host meanwhile.
+        CorrelationEngine corr;
+        ingest_all(corr, brute_force_events(201));
+        ingest_auth_lines(corr, 201, {kFailedLine, kFailedLine, kFailedLine, kFailedLine, kSudoLine});
+        ingest_auth_lines(corr, 202, {kAcceptedLine, kAcceptedLine, kAcceptedLine});
+        CHECK(!fired(corr, "brute_force_then_login"));
     }
     {
         CorrelationEngine corr;

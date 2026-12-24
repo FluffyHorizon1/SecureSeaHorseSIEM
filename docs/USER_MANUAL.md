@@ -903,7 +903,7 @@ The server-side correlation engine links events across multiple devices and time
 
 | Rule | Description | Scope | Window |
 |---|---|---|---|
-| `brute_force_then_login` | Brute force followed by successful auth | Cross-device | 10min |
+| `brute_force_then_login` | Brute force and a successful login on the same host | Single device | 10min |
 | `ioc_then_exfil` | IoC match followed by data exfiltration | Single device | 15min |
 | `fim_and_c2` | File modification + C2 communication | Single device | 10min |
 | `multi_device_campaign` | Multiple high-severity events across devices | Cross-device | 5min |

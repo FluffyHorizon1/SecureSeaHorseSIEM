@@ -444,19 +444,21 @@ private:
         namespace src = seahorse::corr_source;
         namespace cat = seahorse::category;
 
-        // Rule 1: Brute force followed by successful login (lateral movement)
+        // Rule 1: Brute force and a successful login on the same host. Every brute
+        // force comes with failed logins, and somebody always logs in somewhere in
+        // the fleet, so neither of these may complete it.
         {
             CorrelationRule r;
             r.name = "brute_force_then_login";
             r.description = "Brute force attack followed by successful authentication -- possible credential compromise";
             r.severity = "critical";
-            r.mitre_tactic = "Lateral Movement";
+            r.mitre_tactic = "Credential Access";
             r.mitre_technique = "T1110";
             r.window_seconds = 600;
             r.min_events = 3;
-            r.cross_device = true;
+            r.cross_device = false;
             r.stages.push_back({src::kTraffic, cat::kBruteforce, "high"});
-            r.stages.push_back({src::kSession, "", "low"});
+            r.stages.push_back({src::kSession, cat::kLoginSuccess, "low"});
             rules_.push_back(std::move(r));
         }
 

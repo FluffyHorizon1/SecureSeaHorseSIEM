@@ -56,6 +56,7 @@ inline constexpr const char* kSuspiciousProcess = "suspicious";
 // Auth events. These equal auth_event_str() in session_tracker.h, which is
 // shared byte-for-byte with the agent and keeps its own literals; the test
 // checks that the two agree.
+inline constexpr const char* kLoginSuccess   = "login_success";
 inline constexpr const char* kLoginFailed    = "login_failed";
 inline constexpr const char* kPrivEscalation = "priv_escalation";
 } // namespace category
