@@ -610,8 +610,8 @@ syslog daemon write it to one of these.
 | `fim_enabled` | `true` | Enable file integrity scanning |
 | `fim_scan_interval_s` | `300` | FIM scan interval |
 | `fim_watch_paths` | `/etc,/usr/sbin` (Linux) | Comma-separated paths to monitor |
-| `fim_max_file_size` | `104857600` | Max file size to hash (100 MiB) |
-| `fim_max_files` | `50000` | Max files per scan |
+| `fim_max_file_size` | `104857600` | Max file size to hash (100 MiB). A larger file is reported with an empty hash, see §7.4 |
+| `fim_max_files` | `50000` | Max files per scan. The agent logs how many files are left out, see §7.4 |
 
 #### Phase 11: Process Monitor
 
@@ -619,7 +619,7 @@ syslog daemon write it to one of these.
 |---|---|---|
 | `process_monitor_enabled` | `true` | Enable process scanning |
 | `process_scan_interval_s` | `60` | Process scan interval |
-| `process_track_cmdline` | `true` | Capture command line arguments |
+| `process_track_cmdline` | `true` | Capture command line arguments (Linux; at most 4 KiB each, see §7.9) |
 
 #### Phase 12: Connection Inventory
 
@@ -829,6 +829,11 @@ Feeds are reloaded every `feeds_reload_interval_s` seconds (default 300).
 
 The client hashes files in configured watch paths using SHA-256. On each scan, it compares against the previous baseline and reports additions, modifications, and deletions. The server processes FIM reports, assigns severity based on file location, and maps changes to MITRE ATT&CK techniques (T1547 Boot/Autostart, T1543 System Service, etc.).
 
+The scan runs on its own thread, so telemetry, logs and heartbeats continue however long it takes. `fim_scan_interval_s` counts from the end of one scan to the start of the next. Every new connection starts a scan, because the server keeps its baseline in memory; a scan that is still running when the connection drops is finished and sent over the next one. Only regular files, and symbolic links to them, are hashed. Directories whose name starts with a dot are included, for example `/etc/skel/.ssh`.
+
+- **File larger than `fim_max_file_size`:** reported with its size and an empty hash. A file that grows past the limit shows once as modified, with an empty new hash; later changes to it are not noticed until it is below the limit again.
+- **More files than fit:** a scan holds at most `fim_max_files` files and goes to the server as one message of at most 1 MiB, which is about 8,000 files with typical paths. Files from the previous scan keep their place. New ones take what is free: first those outside directories with a leading dot, then those inside, upper levels first, so that `/root/.ssh` comes before the depths of `/root/.cache`. The agent logs a warning with the number of files that are not watched. The selection is kept in memory; after a restart of the agent it can differ, which shows as added and deleted files.
+
 ### 7.5 REST API & Web Dashboard (Phase 7)
 
 The server includes an embedded HTTP/1.1 server providing a single-page web dashboard and JSON API. See Section 8 for the full endpoint reference.
@@ -878,9 +883,11 @@ Four specialized analyzers examine log content for advanced network threats:
 
 The client enumerates all running processes including PID, parent PID, name, full path, command line, memory usage, and elevation status. Between scans, it detects newly started and terminated processes. A built-in suspicious process detector flags known attack tools (mimikatz, psexec, nmap, certutil, xmrig, etc.).
 
+Command lines are collected on Linux. One longer than 4 KiB is reported as its first 3 KiB and last 1 KiB with `[... N bytes left out ...]` in between. When a report with many long command lines does not fit in one message (1 MiB), the agent sends it without command lines and logs a warning; the process list, the changes and the suspicious flags still arrive. Control characters and `|` in names and command lines are shown as spaces.
+
 ### 7.10 Network Connection Inventory (Phase 12)
 
-The client scans all active TCP/UDP connections (equivalent to `netstat -an`), tracking local/remote address, port, state, and owning PID. It detects new and closed connections between scans, and flags connections to known suspicious ports (4444, 1337, 31337, 6667, etc.).
+The client scans all active TCP/UDP connections (equivalent to `netstat -an`), tracking local/remote address, port and state. It detects new and closed connections between scans, and flags connections to known suspicious ports (4444, 1337, 31337, 6667, etc.). On Linux it covers IPv4 and IPv6; an IPv4 peer of an IPv6 socket is shown with its plain IPv4 address under protocol `tcp6` or `udp6`. On Windows it covers IPv4 only. The owning PID is reported for TCP on Windows only; on Linux the field is always 0.
 
 ### 7.11 User Session & Auth Tracker (Phase 13)
 

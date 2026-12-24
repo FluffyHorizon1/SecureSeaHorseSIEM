@@ -89,5 +89,38 @@ int main() {
                                  "Set process_track_cmdline = false.").empty());
     }
 
+    // So the agent sends such a report without them, changes included, and
+    // leaves one that fits alone.
+    {
+        ProcessReport r;
+        r.device_id = 7001;
+        for (uint32_t i = 0; i < ProcessMonitorConfig{}.max_processes; ++i) {
+            ProcessEntry p;
+            p.pid = 1000 + i;
+            p.name = i == 17 ? "xmrig" : "java";
+            p.cmdline = std::string(300, 'x');
+            r.processes.push_back(p);
+        }
+        r.changes = ProcessScanner().diff(r.processes);
+        const size_t full = serialize_process_report(r).size();
+        CHECK(full > cap);
+        size_t dropped = 0;
+        const std::string sent = serialize_process_report_to_fit(r, dropped);
+        CHECK(dropped == full);
+        CHECK(sent.size() <= cap);
+        const ProcessReport out = deserialize_process_report(sent);
+        CHECK(out.processes.size() == r.processes.size());
+        CHECK(out.changes.size() == r.processes.size() + 1);
+        CHECK(!out.changes.empty() && out.changes.back().type == ProcessChangeType::PROC_SUSPICIOUS);
+
+        r.processes.resize(10);
+        r.changes.clear();
+        for (auto& p : r.processes) p.cmdline = "java -jar app.jar";
+        const std::string small = serialize_process_report_to_fit(r, dropped);
+        CHECK(dropped == 0);
+        CHECK(small == serialize_process_report(r));
+        CHECK(small.find("java -jar app.jar") != std::string::npos);
+    }
+
     TEST_MAIN_RETURN();
 }

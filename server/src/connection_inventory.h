@@ -15,7 +15,8 @@
 //   - Listening port inventory
 //   - New/closed connection detection between scans
 //   - Unusual port and outbound connection flagging
-//   - Windows: GetTcpTable2/GetUdpTable / Linux: /proc/net/tcp, /proc/net/udp
+//   - Windows: GetTcpTable2/GetUdpTable (IPv4) / Linux: /proc/net/tcp, tcp6,
+//     udp and udp6. The owning process is known on Windows (TCP) only.
 // =============================================================================
 
 #include <string>
@@ -33,7 +34,9 @@
 #include <iphlpapi.h>
 #pragma comment(lib, "iphlpapi.lib")
 #else
+#include <charconv>
 #include <fstream>
+#include <system_error>
 #include <arpa/inet.h>
 #endif
 
@@ -41,7 +44,7 @@
 // CONNECTION ENTRY
 // =============================================================================
 struct ConnectionEntry {
-    std::string protocol;       // "tcp", "udp"
+    std::string protocol;       // "tcp", "tcp6", "udp", "udp6"
     std::string local_addr;     // "192.168.1.5"
     uint16_t    local_port  = 0;
     std::string remote_addr;    // "93.184.216.34"
@@ -204,6 +207,7 @@ public:
         scan_proc_net(conns, "/proc/net/tcp", "tcp");
         scan_proc_net(conns, "/proc/net/tcp6", "tcp6");
         scan_proc_net(conns, "/proc/net/udp", "udp");
+        scan_proc_net(conns, "/proc/net/udp6", "udp6");
 #endif
         return conns;
     }
@@ -260,6 +264,30 @@ public:
 
         return changes;
     }
+
+#ifndef _WIN32
+    // One row of /proc/net/{tcp,tcp6,udp,udp6}; the caller sets the protocol.
+    // False for a row that is cut off or not in the kernel's format.
+    static bool parse_proc_net_row(const std::string& line, ConnectionEntry& c) {
+        std::istringstream iss(line);
+        std::string slot, local, remote, st;
+        uint32_t state_num = 0;
+        if (!(iss >> slot >> local >> remote >> st) ||
+            !parse_proc_net_addr(local, c.local_addr, c.local_port) ||
+            !parse_proc_net_addr(remote, c.remote_addr, c.remote_port) ||
+            !parse_hex(st, 0, st.size(), state_num))
+            return false;
+        switch (state_num) {
+            case 1:  c.state = "ESTABLISHED"; break;
+            case 2:  c.state = "SYN_SENT"; break;
+            case 6:  c.state = "TIME_WAIT"; break;
+            case 8:  c.state = "CLOSE_WAIT"; break;
+            case 10: c.state = "LISTEN"; break;
+            default: c.state = "OTHER"; break;
+        }
+        return true;
+    }
+#endif
 
     void update_baseline(const std::vector<ConnectionEntry>& conns) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -349,41 +377,43 @@ private:
         while (std::getline(f, line)) {
             ConnectionEntry c;
             c.protocol = proto;
-
-            // Parse hex addresses from /proc/net/tcp format
-            std::istringstream iss(line);
-            std::string slot, local, remote, st;
-            iss >> slot >> local >> remote >> st;
-
-            auto parse_addr = [](const std::string& hex_addr, std::string& ip, uint16_t& port) {
-                auto colon = hex_addr.find(':');
-                if (colon == std::string::npos) return;
-                std::string hex_ip = hex_addr.substr(0, colon);
-                std::string hex_port = hex_addr.substr(colon + 1);
-                port = static_cast<uint16_t>(std::stoul(hex_port, nullptr, 16));
-                if (hex_ip.size() == 8) {
-                    uint32_t addr = std::stoul(hex_ip, nullptr, 16);
-                    unsigned char* bytes = reinterpret_cast<unsigned char*>(&addr);
-                    ip = std::to_string(bytes[0]) + "." + std::to_string(bytes[1])
-                       + "." + std::to_string(bytes[2]) + "." + std::to_string(bytes[3]);
-                }
-            };
-
-            parse_addr(local, c.local_addr, c.local_port);
-            parse_addr(remote, c.remote_addr, c.remote_port);
-
-            int state_num = std::stoi(st, nullptr, 16);
-            switch (state_num) {
-                case 1:  c.state = "ESTABLISHED"; break;
-                case 2:  c.state = "SYN_SENT"; break;
-                case 6:  c.state = "TIME_WAIT"; break;
-                case 8:  c.state = "CLOSE_WAIT"; break;
-                case 10: c.state = "LISTEN"; break;
-                default: c.state = "OTHER"; break;
-            }
-
-            conns.push_back(std::move(c));
+            if (parse_proc_net_row(line, c)) conns.push_back(std::move(c));
         }
+    }
+
+    static bool parse_hex(const std::string& s, size_t from, size_t digits, uint32_t& out) {
+        if (digits == 0 || from + digits > s.size()) return false;
+        const char* const first = s.data() + from;
+        const auto res = std::from_chars(first, first + digits, out, 16);
+        return res.ec == std::errc() && res.ptr == first + digits;
+    }
+
+    // "<address>:<port>" as the kernel prints it: the port in hex, the address
+    // as one (IPv4) or four (IPv6) 32-bit words of its network-order bytes,
+    // each printed as a host-order number.
+    static bool parse_proc_net_addr(const std::string& s, std::string& ip, uint16_t& port) {
+        const size_t colon = s.find(':');
+        uint32_t port_num = 0;
+        if (colon == std::string::npos || !parse_hex(s, colon + 1, s.size() - colon - 1, port_num) ||
+            port_num > 0xFFFF)
+            return false;
+        port = static_cast<uint16_t>(port_num);
+
+        uint32_t words[4] = {};
+        const size_t count = colon / 8;
+        if (colon != 8 && colon != 32) return false;
+        for (size_t i = 0; i < count; ++i)
+            if (!parse_hex(s, i * 8, 8, words[i])) return false;
+
+        // An IPv4 peer of an IPv6 socket is ::ffff:a.b.c.d. It is shown as
+        // plain IPv4, as in every other report and in the threat feeds.
+        const bool mapped = count == 4 && words[0] == 0 && words[1] == 0 && words[2] == htonl(0xFFFF);
+        char text[INET6_ADDRSTRLEN] = {};
+        const bool v6 = count == 4 && !mapped;
+        const void* const addr = mapped ? &words[3] : &words[0];
+        if (!inet_ntop(v6 ? AF_INET6 : AF_INET, addr, text, sizeof(text))) return false;
+        ip = text;
+        return true;
     }
 #endif
 };

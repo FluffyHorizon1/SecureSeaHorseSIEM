@@ -13,6 +13,7 @@
 
 #include "ascii_tolower.h"
 
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
@@ -214,19 +215,28 @@ inline CliArgs parse_client_cli(int argc, char* argv[]) {
 // =============================================================================
 // PHASE 1: EXPONENTIAL BACKOFF WITH JITTER
 // =============================================================================
+// Limits for backoff_base_ms and backoff_max_ms. Below the lower ones an
+// outage turns into a busy loop; above the upper one an agent stays away for
+// hours after the server is back.
+constexpr int BACKOFF_BASE_FLOOR_MS = 100;
+constexpr int BACKOFF_MAX_FLOOR_MS  = 1000;
+constexpr int BACKOFF_CEILING_MS    = 3600000;
+
 class ExponentialBackoff {
     int base_ms_, max_ms_, attempt_;
     std::mt19937 rng_;
 public:
     ExponentialBackoff(int base_ms = 1000, int max_ms = 60000)
-        : base_ms_(base_ms), max_ms_(max_ms), attempt_(0),
+        : base_ms_(std::clamp(base_ms, BACKOFF_BASE_FLOOR_MS, BACKOFF_CEILING_MS)),
+          max_ms_(std::clamp(max_ms, BACKOFF_MAX_FLOOR_MS, BACKOFF_CEILING_MS)), attempt_(0),
           rng_(static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count())) {}
     int next_delay_ms() {
-        int exp_delay = base_ms_ * (1 << std::min(attempt_, 20));
-        int capped = std::min(exp_delay, max_ms_);
+        // 64 bits: base << 20 does not fit in an int from 2048 ms up.
+        const int64_t exp_delay = static_cast<int64_t>(base_ms_) * (int64_t{1} << std::min(attempt_, 20));
+        const int capped = static_cast<int>(std::min<int64_t>(exp_delay, max_ms_));
         std::uniform_int_distribution<int> dist(0, capped);
         int jittered = dist(rng_);
-        attempt_++;
+        if (attempt_ < INT_MAX) attempt_++;
         return jittered;
     }
     void reset() { attempt_ = 0; }

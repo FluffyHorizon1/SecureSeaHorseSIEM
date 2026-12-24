@@ -60,6 +60,13 @@ set(SEAHORSE_TESTS
     test_network_inspector
     test_db_layer
     test_rest_limits
+    test_agent_backoff
+    test_process_scan
+    test_connection_scan
+    test_agent_session
+    test_log_collect
+    test_delivery_ledger
+    test_fim_scan
 )
 
 # db_layer.h needs the PostgreSQL client headers, which only a server build
@@ -157,6 +164,36 @@ if(TARGET test_report_frame)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
     target_link_libraries(test_report_frame PRIVATE OpenSSL::Crypto)
+endif()
+
+# client_protocol.h also holds the agent's logger, which runs a thread.
+if(TARGET test_agent_backoff)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_agent_backoff PRIVATE Threads::Threads)
+endif()
+
+# test_agent_session runs real TLS sessions over a socketpair.
+if(TARGET test_agent_session)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_agent_session PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+endif()
+
+# delivery_ledger.h takes the PONG layout from crypto_utils.h (OpenSSL).
+if(TARGET test_delivery_ledger)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_delivery_ledger PRIVATE OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+endif()
+
+# test_fim_scan hashes files (fim_common.h, OpenSSL) on a worker thread.
+if(TARGET test_fim_scan)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_fim_scan PRIVATE OpenSSL::Crypto Threads::Threads)
 endif()
 
 # test_wire_auth reads server.cpp and the shipped server.conf.

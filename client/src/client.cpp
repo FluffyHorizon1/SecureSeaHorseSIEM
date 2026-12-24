@@ -33,12 +33,17 @@
 #include "crypto_utils.h"    // Phase 3: HMAC, CRL, OCSP, heartbeat types
 #include "fim_common.h"      // Phase 6: FIM data structures
 #include "fim_scanner.h"     // Phase 6: File integrity scanner
+#include "fim_worker.h"      // runs the scan beside the main loop
 #include "process_monitor.h"     // Phase 11: Process monitoring
 #include "connection_inventory.h" // Phase 12: Connection inventory
 #include "session_tracker.h"     // Phase 13: Session & auth tracking
 #include "software_inventory.h"  // Phase 14: Software inventory
 #include "log_batch.h"           // MSG_LOG_BATCH (0x0C)
+#include "delivery_ledger.h"     // which log positions the server has confirmed
+#include "log_collect.h"         // new log lines -> MSG_LOG_BATCH messages
 #include "report_frame.h"        // skip a report too big for one frame
+#include "agent_session.h"       // ends a session without freeing it under the receiver
+#include "scan_guard.h"          // a failing scanner costs its report, not the agent
 #ifdef _WIN32
 #include "win_event_log.h"
 #else
@@ -113,27 +118,26 @@ static std::unique_ptr<ProcessScanner>    proc_scanner;     // Phase 11
 static std::unique_ptr<ConnectionScanner> conn_scanner;     // Phase 12
 static std::unique_ptr<SessionScanner>    sess_scanner;     // Phase 13
 
-// Auth-log collection (MSG_LOG_BATCH). Offsets / Evt bookmarks are committed
-// only after a successful send.
+// Auth-log collection (MSG_LOG_BATCH). Offsets / Evt bookmarks are saved once
+// the server has confirmed the records (delivery_ledger.h).
 static bool   g_auth_log_enabled = true;
-static int    g_auth_log_max_events = 32;
-static size_t g_auth_log_max_bytes  = kLogBatchMaxBytes;
-static LogBatch              g_pending_batch;
+static int    g_auth_log_max_events = 32;                 // records per message
+static size_t g_auth_log_max_bytes  = kLogBatchMaxBytes;  // read per cycle and file
+static std::vector<LogRecord> g_pending_records;
 #ifdef _WIN32
+using LogPosition = std::string;                          // bookmark XML
 static std::string           g_ev_bookmark_path;
-static std::string           g_pending_bookmark_xml;
+static std::string           g_ev_read_to;                // collected up to here
 #else
+using LogPosition = FileCursor;
 static std::unique_ptr<LogTailTracker> g_log_tailer;
-static std::vector<FileCursor>         g_pending_tail_commits;
 #endif
+static std::map<std::string, LogPosition> g_pending_positions;  // after g_pending_records
+static DeliveryLedger<LogPosition>        g_log_ledger;
 
 static void auth_log_reset_pending() {
-    g_pending_batch = LogBatch{};
-#ifdef _WIN32
-    g_pending_bookmark_xml.clear();
-#else
-    g_pending_tail_commits.clear();
-#endif
+    g_pending_records.clear();
+    g_pending_positions.clear();
 }
 
 static void preview_into_chunk(RawTelemetry& r, const std::string& text) {
@@ -403,110 +407,112 @@ void scrape_logs(RawTelemetry& r) {
 
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
-    g_pending_batch.timestamp_ms = now_ms;
 
 #ifdef _WIN32
-    auto poll = win_event_log::poll_security_logons(g_ev_bookmark_path, g_auth_log_max_events);
-    g_pending_bookmark_xml = poll.bookmark_xml;
+    auto poll = win_event_log::poll_security_logons(g_ev_read_to, g_auth_log_max_events,
+                                                    g_auth_log_max_bytes);
     if (poll.baseline) {
         // First run / stale bookmark: persist the anchor immediately so the
         // next cycle starts from "now". No historical events are sent.
-        if (!g_pending_bookmark_xml.empty())
-            win_event_log::persist_bookmark(g_ev_bookmark_path, g_pending_bookmark_xml);
+        if (!poll.bookmark_xml.empty()) {
+            win_event_log::persist_bookmark(g_ev_bookmark_path, poll.bookmark_xml);
+            g_ev_read_to = poll.bookmark_xml;
+        }
         return;
     }
-    std::string preview;
-    size_t used = 0;
-    for (const auto& xml : poll.events_xml) {
-        if (static_cast<int>(g_pending_batch.records.size()) >= g_auth_log_max_events) break;
-        if (used + xml.size() > g_auth_log_max_bytes) break;
-        LogRecord rec;
-        rec.source = kAuthSourceWindowsSecurity;
-        rec.timestamp_ms = now_ms;
-        rec.text = xml;
-        used += xml.size();
-        preview = xml;  // last event is the preview
-        g_pending_batch.records.push_back(std::move(rec));
-    }
-    preview_into_chunk(r, preview);
+    if (!poll.bookmark_xml.empty() && poll.bookmark_xml != g_ev_read_to)
+        g_pending_positions["security"] = poll.bookmark_xml;
+    for (auto& xml : poll.events_xml)
+        g_pending_records.push_back({ kAuthSourceWindowsSecurity, now_ms, std::move(xml) });
 #else
     if (!g_log_tailer) return;
 
-    auto ingest_file = [&](const std::string& path, const char* source) -> bool {
-        auto rd = g_log_tailer->read_new(path, g_auth_log_max_bytes);
-        // Always queue the cursor: baseline and empty reads must still advance
-        // (or hold) state so we don't re-baseline every cycle.
-        g_pending_tail_commits.push_back(rd.cursor);
-        if (rd.baseline) {
-            // Commit baseline immediately (EOF anchor, no data).
-            g_log_tailer->commit(rd.cursor);
-            // Drop it from pending so we don't double-commit later.
-            g_pending_tail_commits.pop_back();
-            return false; // path existed but was baselined
-        }
-        if (rd.data.empty()) return false;
-        auto lines = split_log_lines(rd.data);
-        std::string last_line;
-        for (const auto& line : lines) {
-            if (static_cast<int>(g_pending_batch.records.size()) >= g_auth_log_max_events) break;
-            LogRecord rec;
-            rec.source = source;
-            rec.timestamp_ms = now_ms;
-            rec.text = line;
-            last_line = line;
-            g_pending_batch.records.push_back(std::move(rec));
-        }
-        preview_into_chunk(r, last_line);
-        return true;
+    // auth.log and secure when they exist, then syslog or messages, whichever
+    // exists first.
+    auto exists = [](const char* path) {
+        struct stat st {};
+        return stat(path, &st) == 0;
     };
-
-    // Auth first (auth.log or secure), then syslog/messages. Each family
-    // uses the first path that exists; if both auth paths exist both are read.
-    bool saw_auth = false;
-    for (const char* path : { "/var/log/auth.log", "/var/log/secure" }) {
-        struct stat st {};
-        if (stat(path, &st) != 0) continue;
-        ingest_file(path, kAuthSourceLinuxAuth);
-        saw_auth = true;
-    }
+    std::vector<LogSource> sources;
+    for (const char* path : { "/var/log/auth.log", "/var/log/secure" })
+        if (exists(path)) sources.push_back({ path, kAuthSourceLinuxAuth });
     for (const char* path : { "/var/log/syslog", "/var/log/messages" }) {
-        struct stat st {};
-        if (stat(path, &st) != 0) continue;
-        ingest_file(path, kAuthSourceLinuxSyslog);
-        break; // same "first existing" policy as the original scrape
+        if (!exists(path)) continue;
+        sources.push_back({ path, kAuthSourceLinuxSyslog });
+        break;
     }
-    (void)saw_auth;
+    CollectedLogs got = collect_new_log_lines(*g_log_tailer, sources, g_auth_log_max_bytes, now_ms);
+    g_pending_records = std::move(got.records);
+    for (auto& position : got.read_to) g_pending_positions[position.path] = position;
 #endif
+    if (!g_pending_records.empty()) preview_into_chunk(r, g_pending_records.back().text);
 }
 
-bool send_log_batch(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
-    if (g_pending_batch.records.empty()) return true;
-    g_pending_batch.device_id = device_id;
-    std::string data = serialize_log_batch(g_pending_batch);
-    if (data.size() > 1048576) return false;
-    PacketHeaderV2 hdr = build_v2_header(MSG_LOG_BATCH,
-        static_cast<uint32_t>(data.size()),
-        reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
-    if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
-    if (!send_exact_ssl(ssl, data.data(), static_cast<int>(data.size()))) return false;
-    if (logger) {
+bool send_heartbeat_ping(SSL* ssl, int32_t device_id, const uint8_t* hmac_key);
+
+// Sends every pending record. The caller moves the read position only when
+// all of them went out.
+bool send_log_batches(SSL* ssl, int32_t device_id, const uint8_t* hmac_key, bool heartbeats) {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    std::vector<LogBatch> batches = make_log_batches(g_pending_records,
+        static_cast<size_t>(g_auth_log_max_events), now_ms);
+    return send_with_pings(batches, [&](LogBatch& batch) {
+        batch.device_id = device_id;
+        const std::string data = serialize_log_batch(batch);
+        PacketHeaderV2 hdr = build_v2_header(MSG_LOG_BATCH,
+            static_cast<uint32_t>(data.size()),
+            reinterpret_cast<const uint8_t*>(data.data()), hmac_key);
+        if (!send_exact_ssl(ssl, &hdr, sizeof(hdr))) return false;
+        if (!send_exact_ssl(ssl, data.data(), data.size())) return false;
         logger->log(AsyncLogger::DEBUG, "LOG_BATCH sent records="
-            + std::to_string(g_pending_batch.records.size()));
-    }
-    return true;
+            + std::to_string(batch.records.size()));
+        return true;
+    }, [&] { return !heartbeats || send_heartbeat_ping(ssl, device_id, hmac_key); });
 }
 
-void commit_auth_log_state() {
+// Collecting continues after what has just been sent.
+static void advance_log_position(const LogPosition& position) {
 #ifdef _WIN32
-    if (!g_pending_bookmark_xml.empty())
-        win_event_log::persist_bookmark(g_ev_bookmark_path, g_pending_bookmark_xml);
+    g_ev_read_to = position;
 #else
-    if (g_log_tailer) {
-        for (const auto& c : g_pending_tail_commits)
-            g_log_tailer->commit(c);
-    }
+    if (g_log_tailer) g_log_tailer->advance(position);
 #endif
+}
+
+static void save_log_position(const LogPosition& position) {
+#ifdef _WIN32
+    win_event_log::persist_bookmark(g_ev_bookmark_path, position);
+#else
+    if (g_log_tailer) g_log_tailer->commit(position);
+#endif
+}
+
+// Everything pending has been written to the session. With heartbeats the
+// positions are saved when the server has confirmed them, without them now.
+void log_records_sent(bool confirmed_by_pong) {
+    for (const auto& p : g_pending_positions) {
+        advance_log_position(p.second);
+        if (confirmed_by_pong) g_log_ledger.sent(p.first, p.second);
+        else save_log_position(p.second);
+    }
     auth_log_reset_pending();
+}
+
+void save_confirmed_log_positions() {
+    for (const auto& p : g_log_ledger.take_confirmed()) save_log_position(p.second);
+}
+
+// After a session: keep what was confirmed, collect the rest again.
+void rewind_log_collection() {
+    save_confirmed_log_positions();
+    g_log_ledger.reset();
+    auth_log_reset_pending();
+#ifdef _WIN32
+    g_ev_read_to = win_event_log::load_text_file(g_ev_bookmark_path);
+#else
+    if (g_log_tailer) g_log_tailer->rewind();
+#endif
 }
 
 // =============================================================================
@@ -576,18 +582,24 @@ bool send_telemetry_v1(SSL* ssl, const RawTelemetry& r_net) {
 // =============================================================================
 // PHASE 6: SEND FIM REPORT
 // =============================================================================
-bool send_fim_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
-    if (!fim_scanner) return true;  // FIM disabled -- not an error
-
-    // Perform scan
-    auto snapshot = fim_scanner->scan();
+// `snapshot` is a finished scan (fim_worker.h). Called on the main thread, the
+// only one that writes to the session.
+bool send_fim_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key,
+                     const std::vector<FimEntry>& snapshot) {
     logger->log(AsyncLogger::INFO, "FIM: Scanned " + std::to_string(snapshot.size())
         + " files (" + std::to_string(fim_scanner->files_hashed()) + " hashed, "
         + std::to_string(fim_scanner->scan_errors()) + " errors)");
+    if (const size_t left_out = fim_scanner->files_left_out()) {
+        logger->log(AsyncLogger::WARN, "FIM: " + std::to_string(left_out)
+            + " file(s) are not watched. A scan holds at most fim_max_files = "
+            + std::to_string(fim_scanner->config().max_files) + " files and "
+            + std::to_string(fim_scanner->config().max_report_bytes)
+            + " bytes. Narrow fim_watch_paths or extend fim_exclude_ext in client.conf.");
+    }
 
     // Check for changes if baseline exists
     std::vector<FimEntry> baseline;
-    if (fim_scanner->has_baseline()) {
+    if (fim_scanner->get_baseline(baseline)) {
         auto changes = FimScanner::diff(baseline, snapshot);
         if (!changes.empty()) {
             logger->log(AsyncLogger::WARN, "FIM: " + std::to_string(changes.size())
@@ -653,10 +665,17 @@ bool send_process_report(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     report.processes = procs;
     report.changes = changes;
 
-    std::string data = serialize_process_report(report);
+    size_t with_cmdlines = 0;
+    std::string data = serialize_process_report_to_fit(report, with_cmdlines);
+    if (with_cmdlines > 0) {
+        logger->log(AsyncLogger::WARN, "Process report (" + std::to_string(procs.size())
+            + " processes): command lines left out, with them it has "
+            + std::to_string(with_cmdlines) + " bytes and the server accepts "
+            + std::to_string(seahorse::wire::kMaxPayloadBytes));
+    }
     const std::string too_big = report_frame_error(
         "Process report (" + std::to_string(procs.size()) + " processes)", data.size(),
-        "Set process_track_cmdline = false to leave command lines out.");
+        "Command lines are already left out; process_monitor_enabled = false stops the scan.");
     if (!too_big.empty()) {
         logger->log(AsyncLogger::ERROR_LOG, too_big);
         return true;  // skipped; the baseline stays as it was
@@ -787,8 +806,10 @@ bool send_heartbeat_ping(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     auto now = std::chrono::system_clock::now();
     ping.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         now.time_since_epoch()).count();
+    const uint32_t seq = heartbeat_seq.fetch_add(1);
     ping.device_id = htonl(device_id);
-    ping.seq       = htonl(heartbeat_seq.fetch_add(1));
+    ping.seq       = htonl(seq);
+    g_log_ledger.ping(seq);
 
     // Network-order the timestamp
     ping.timestamp_ms = static_cast<int64_t>(htonll_custom(static_cast<uint64_t>(ping.timestamp_ms)));
@@ -854,6 +875,7 @@ void heartbeat_receiver_thread(SSL* ssl) {
 int main(int argc, char* argv[]) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+    ignore_broken_pipe();
 
     // -------------------------------------------------------------------------
     // PHASE 1 [CLI]: Parse command-line arguments
@@ -1024,6 +1046,7 @@ int main(int argc, char* argv[]) {
     }
 #ifdef _WIN32
     g_ev_bookmark_path = state_dir + "/evt_security.bookmark";
+    g_ev_read_to = win_event_log::load_text_file(g_ev_bookmark_path);
 #else
     g_log_tailer = std::make_unique<LogTailTracker>(state_dir + "/log_tail.state");
 #endif
@@ -1065,11 +1088,22 @@ int main(int argc, char* argv[]) {
         conf.get_int("backoff_max_ms", 60000)
     );
 
+    ScanGuard scan_guard(
+        [](const std::string& line) { logger->log(AsyncLogger::ERROR_LOG, line); },
+        std::chrono::minutes(10));
+
+    // Lives across sessions: a scan that is running when the connection drops
+    // goes on, and its result is sent in the next session.
+    std::unique_ptr<FimScanWorker> fim_worker;
+    if (fim_scanner) fim_worker = std::make_unique<FimScanWorker>(*fim_scanner);
+
     // -------------------------------------------------------------------------
     // 3. Primary Connection Loop
     // -------------------------------------------------------------------------
     while (g_running) {
         SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+        set_socket_timeout(s, SO_RCVTIMEO, SOCKET_TIMEOUT_S);
+        set_socket_timeout(s, SO_SNDTIMEO, SOCKET_TIMEOUT_S);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_port = htons(static_cast<uint16_t>(port));
@@ -1148,14 +1182,7 @@ int main(int argc, char* argv[]) {
         // =====================================================================
         // PHASE 3 [HEARTBEAT]: Set socket read timeout for receiver thread
         // =====================================================================
-#ifdef _WIN32
-        DWORD ssl_timeout = heartbeat_timeout * 1000;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&ssl_timeout, sizeof(ssl_timeout));
-#else
-        struct timeval tv;
-        tv.tv_sec = heartbeat_timeout; tv.tv_usec = 0;
-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-#endif
+        set_socket_timeout(s, SO_RCVTIMEO, heartbeat_timeout);
 
         // Launch heartbeat receiver thread
         pong_received = true;
@@ -1167,9 +1194,13 @@ int main(int argc, char* argv[]) {
         std::atomic<bool> session_alive{true};
         std::thread hb_receiver;
 
-        if (hmac_active && heartbeat_interval > 0) {
+        const bool heartbeats = hmac_active && heartbeat_interval > 0;
+
+        if (heartbeats) {
+            // Runs until end_session(), also after a stop request: the last
+            // PONG confirms what was sent before it.
             hb_receiver = std::thread([ssl, &session_alive]() {
-                while (g_running && session_alive) {
+                while (session_alive) {
                     PacketHeaderV2 hdr;
                     if (!recv_exact_ssl(ssl, &hdr, sizeof(hdr))) {
                         session_alive = false;
@@ -1181,10 +1212,13 @@ int main(int argc, char* argv[]) {
                     uint32_t plen     = ntohl(hdr.payload_len);
 
                     if (version == 2 && msg_type == MSG_HEARTBEAT_PONG && plen <= 1024) {
-                        if (plen > 0) {
-                            std::vector<char> buf(plen);
-                            recv_exact_ssl(ssl, buf.data(), plen);
+                        std::vector<char> buf(plen);
+                        if (plen > 0 && !recv_exact_ssl(ssl, buf.data(), static_cast<int>(plen))) {
+                            session_alive = false;
+                            break;
                         }
+                        uint32_t seq = 0;
+                        if (read_pong_seq(buf.data(), buf.size(), seq)) g_log_ledger.pong(seq);
                         pong_received = true;
                         auto now = std::chrono::system_clock::now();
                         last_pong_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1202,8 +1236,11 @@ int main(int argc, char* argv[]) {
         // 4. Telemetry + Heartbeat + FIM + Agent Scans Loop
         // =====================================================================
         auto last_heartbeat = std::chrono::steady_clock::now();
+        // Every session starts with a new FIM snapshot: the server keeps its
+        // baseline in memory and may have been restarted.
         auto last_fim_scan  = std::chrono::steady_clock::now() -
                               std::chrono::seconds(fim_scan_interval);
+        if (fim_worker) fim_worker->discard_finished();
         auto last_proc_scan = std::chrono::steady_clock::now() -
                               std::chrono::seconds(proc_interval);
         auto last_conn_scan = std::chrono::steady_clock::now() -
@@ -1213,7 +1250,21 @@ int main(int argc, char* argv[]) {
         auto last_sw_scan   = std::chrono::steady_clock::now() -
                               std::chrono::seconds(sw_interval);  // Trigger immediately on first iteration
 
-        while (g_running && session_alive) {
+        // Scan and send one report. False only when the connection is gone: a
+        // scanner that throws is logged and tried again at its next interval.
+        auto guarded_send = [&](const char* scanner,
+                                bool (*send_report)(SSL*, int32_t, const uint8_t*)) {
+            bool connected = true;
+            scan_guard.run(scanner, [&] { connected = send_report(ssl, my_id, hmac_key); });
+            return connected;
+        };
+
+        bool between_messages = false;  // no message was cut off by a failed write
+        for (;;) {
+            if (!g_running || !session_alive) {
+                between_messages = true;
+                break;
+            }
             // --- Gather telemetry ---
             RawTelemetry r{};
             r.struct_version = 1;
@@ -1222,12 +1273,19 @@ int main(int argc, char* argv[]) {
             r.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 now.time_since_epoch()).count();
 
-            get_machine_info(r);
-            get_raw_cpu(r);
-            get_raw_memory(r);
-            get_raw_disk(r);
-            get_raw_network(r);
-            scrape_logs(r);
+            scan_guard.run("Telemetry collection", [&r] {
+                get_machine_info(r);
+                get_raw_cpu(r);
+                get_raw_memory(r);
+                get_raw_disk(r);
+                get_raw_network(r);
+            });
+            // One cycle of log text at a time: the next waits until the server
+            // has confirmed the last one, so a slow server is not buried and a
+            // lost connection repeats little.
+            const bool collect_logs = !heartbeats || !g_log_ledger.unconfirmed();
+            if (collect_logs && !scan_guard.run("Log collection", [&r] { scrape_logs(r); }))
+                auth_log_reset_pending();
 
             // --- Network Order Conversion ---
             RawTelemetry r_net = r;
@@ -1256,20 +1314,14 @@ int main(int argc, char* argv[]) {
             // Auth / syslog batch. HMAC/v2 only -- old v1 servers have no
             // message type for this, and the 512-byte raw_log_chunk already
             // carried a preview in the telemetry packet above.
-            if (ok && hmac_active && !g_pending_batch.records.empty()) {
-                if (!send_log_batch(ssl, my_id, hmac_key)) break;
-                commit_auth_log_state();
-            } else if (g_pending_batch.records.empty()) {
-                // Still commit Linux empty-read cursors / already-handled baseline.
-#ifndef _WIN32
-                commit_auth_log_state();
-#endif
-            }
+            if (hmac_active && !send_log_batches(ssl, my_id, hmac_key, heartbeats)) break;
+            log_records_sent(heartbeats);
+            save_confirmed_log_positions();
 
-            // --- Heartbeat ping (if interval elapsed) ---
-            if (hmac_active && heartbeat_interval > 0) {
+            // --- Heartbeat ping (if interval elapsed, or to have log records confirmed) ---
+            if (heartbeats) {
                 auto since_hb = std::chrono::steady_clock::now() - last_heartbeat;
-                if (since_hb >= std::chrono::seconds(heartbeat_interval)) {
+                if (since_hb >= std::chrono::seconds(heartbeat_interval) || g_log_ledger.unpinged()) {
                     if (!send_heartbeat_ping(ssl, my_id, hmac_key)) break;
                     last_heartbeat = std::chrono::steady_clock::now();
                     logger->log(AsyncLogger::DEBUG, "Heartbeat PING sent (seq="
@@ -1289,19 +1341,29 @@ int main(int argc, char* argv[]) {
             }
 
             // --- FIM scan (if interval elapsed) ---
-            if (fim_scanner && hmac_active && fim_scan_interval > 0) {
-                auto since_fim = std::chrono::steady_clock::now() - last_fim_scan;
-                if (since_fim >= std::chrono::seconds(fim_scan_interval)) {
-                    if (!send_fim_report(ssl, my_id, hmac_key)) break;
-                    last_fim_scan = std::chrono::steady_clock::now();
-                }
+            // The scan can take minutes, so it runs on its own thread while this
+            // loop goes on sending telemetry and PINGs. The interval counts from
+            // the end of one scan to the start of the next.
+            if (fim_worker && hmac_active && fim_scan_interval > 0) {
+                bool connected = true;
+                scan_guard.run("FIM scan", [&] {
+                    if (fim_worker->finished()) {
+                        last_fim_scan = std::chrono::steady_clock::now();
+                        connected = send_fim_report(ssl, my_id, hmac_key, fim_worker->take());
+                    } else if (!fim_worker->running() && std::chrono::steady_clock::now() - last_fim_scan
+                                   >= std::chrono::seconds(fim_scan_interval)) {
+                        last_fim_scan = std::chrono::steady_clock::now();
+                        fim_worker->start();
+                    }
+                });
+                if (!connected) break;
             }
 
             // --- Phase 11: Process scan ---
             if (proc_scanner && hmac_active) {
                 auto since = std::chrono::steady_clock::now() - last_proc_scan;
                 if (since >= std::chrono::seconds(proc_interval)) {
-                    if (!send_process_report(ssl, my_id, hmac_key)) break;
+                    if (!guarded_send("Process scan", send_process_report)) break;
                     last_proc_scan = std::chrono::steady_clock::now();
                 }
             }
@@ -1310,7 +1372,7 @@ int main(int argc, char* argv[]) {
             if (conn_scanner && hmac_active) {
                 auto since = std::chrono::steady_clock::now() - last_conn_scan;
                 if (since >= std::chrono::seconds(conn_interval)) {
-                    if (!send_connection_report(ssl, my_id, hmac_key)) break;
+                    if (!guarded_send("Connection scan", send_connection_report)) break;
                     last_conn_scan = std::chrono::steady_clock::now();
                 }
             }
@@ -1319,7 +1381,7 @@ int main(int argc, char* argv[]) {
             if (sess_scanner && hmac_active) {
                 auto since = std::chrono::steady_clock::now() - last_sess_scan;
                 if (since >= std::chrono::seconds(sess_interval)) {
-                    if (!send_session_report(ssl, my_id, hmac_key)) break;
+                    if (!guarded_send("Session scan", send_session_report)) break;
                     last_sess_scan = std::chrono::steady_clock::now();
                 }
             }
@@ -1328,7 +1390,7 @@ int main(int argc, char* argv[]) {
             if (sw_scanner && hmac_active) {
                 auto since = std::chrono::steady_clock::now() - last_sw_scan;
                 if (since >= std::chrono::seconds(sw_interval)) {
-                    if (!send_software_report(ssl, my_id, hmac_key)) break;
+                    if (!guarded_send("Software scan", send_software_report)) break;
                     last_sw_scan = std::chrono::steady_clock::now();
                 }
             }
@@ -1337,16 +1399,16 @@ int main(int argc, char* argv[]) {
         }
 
         // --- Session teardown ---
-        session_alive = false;
-        logger->log(AsyncLogger::INFO, "Closing connection. Will reconnect with backoff.");
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        closesocket(s);
-
-        // Wait for receiver thread to notice the closed socket
-        if (hb_receiver.joinable()) {
-            hb_receiver.join();
+        // A normal stop asks the server to confirm what it has not confirmed
+        // yet, or the next start would send those log records again.
+        if (between_messages && session_alive && heartbeats && g_log_ledger.unconfirmed()) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            set_socket_timeout(s, SO_SNDTIMEO, 2);
+            if (send_heartbeat_ping(ssl, my_id, hmac_key)) g_log_ledger.wait_until_confirmed(deadline);
         }
+        logger->log(AsyncLogger::INFO, "Closing connection. Will reconnect with backoff.");
+        end_session(ssl, s, session_alive, hb_receiver);
+        rewind_log_collection();
 
         // Clear HMAC key from memory
         OPENSSL_cleanse(hmac_key, HMAC_KEY_LEN);
@@ -1359,6 +1421,8 @@ int main(int argc, char* argv[]) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
+
+    fim_worker.reset();  // ends a scan that is still running
 
     logger->log(AsyncLogger::INFO, "=== Graceful exit ===");
     logger.reset();
