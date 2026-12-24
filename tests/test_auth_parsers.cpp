@@ -113,6 +113,33 @@ int main() {
     CHECK(ev[0].username == "alice");
     CHECK(ev[0].detail.find("/usr/bin/id") != std::string::npos);
 
+    // What Windows itself writes: one line, values in single quotes. The name
+    // and the address of every real logon were lost here.
+    const auto rendered = [](const std::string& id, const std::string& data) {
+        return "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+               "<Provider Name='Microsoft-Windows-Security-Auditing' "
+               "Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/><EventID>" + id + "</EventID>"
+               "<Computer>box</Computer></System><EventData>" + data + "</EventData></Event>";
+    };
+    sc.parse_windows_auth_text(rendered("4625",
+        "<Data Name='SubjectUserName'>BOX$</Data><Data Name='TargetUserName'>frank</Data>"
+        "<Data Name='IpAddress'>203.0.113.9</Data>"), 8500);
+    ev = sc.collect_auth_events();
+    CHECK(ev.size() == 1);
+    CHECK(ev[0].type == AuthEventType::AUTH_LOGIN_FAILED);
+    CHECK(ev[0].username == "frank");
+    CHECK(ev[0].source_ip == "203.0.113.9");
+    sc.parse_windows_auth_text(rendered("4672", "<Data Name='SubjectUserName'>admin</Data>"), 8600);
+    ev = sc.collect_auth_events();
+    CHECK(ev.size() == 1);
+    CHECK(ev[0].username == "admin");
+    // Without a target, a failed logon is not the machine's own account.
+    sc.parse_windows_auth_text(rendered("4625", "<Data Name='SubjectUserName'>BOX$</Data>"
+                                                "<Data Name='TargetUserName'></Data>"), 8700);
+    ev = sc.collect_auth_events();
+    CHECK(ev.size() == 1);
+    CHECK(ev[0].username.empty());
+
     // Source-tag dispatch (server path)
     SessionScanner tagged;
     tagged.parse_auth_record("windows-security", evtx("4625", "mallory", "203.0.113.5"), 9000);

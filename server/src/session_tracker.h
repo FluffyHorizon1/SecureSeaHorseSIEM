@@ -475,13 +475,16 @@ private:
     }
 
     // <Data Name="...">value</Data>; the value holds no '<'.
+    // Windows itself writes Name='...', exporters often Name="...".
     static std::string xml_data(const std::string& s, const char* name) {
-        const std::string open = std::string("<Data Name=\"") + name + "\">";
-        for (size_t at = s.find(open); at != std::string::npos; at = s.find(open, at + 1)) {
-            const size_t begin = at + open.size();
-            const size_t end = s.find('<', begin);
-            if (end != std::string::npos && s.compare(end, 7, "</Data>") == 0)
-                return cut(s, begin, end, kAuthFieldMaxBytes);
+        for (const char quote : {'\'', '"'}) {
+            const std::string open = std::string("<Data Name=") + quote + name + quote + ">";
+            for (size_t at = s.find(open); at != std::string::npos; at = s.find(open, at + 1)) {
+                const size_t begin = at + open.size();
+                const size_t end = s.find('<', begin);
+                if (end != std::string::npos && s.compare(end, 7, "</Data>") == 0)
+                    return cut(s, begin, end, kAuthFieldMaxBytes);
+            }
         }
         return {};
     }
@@ -551,6 +554,8 @@ private:
         if (id.empty()) return;
 
         std::string user = xml_data(log, "TargetUserName");
+        // Special privileges go to the account that logs on; there is no target.
+        if (user.empty() && id == "4672") user = xml_data(log, "SubjectUserName");
         std::string ip   = xml_data(log, "IpAddress");
         if (ip == "-" || ip == "::1" || ip == "127.0.0.1") {
             // keep loopback IPs (they are real), only drop the Windows placeholder
