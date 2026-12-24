@@ -184,6 +184,12 @@ not start.
   the router drop packets from outside that claim to come from inside.
 - **A lost packet that comes again after more than 1 MiB of others.** The sensor
   has gone on without it by then, and checks it only by itself.
+- **Packets that swapped places, if their answer is captured too early.** If two
+  packets arrive in the wrong order and the sensor sees the answer to both of
+  them before the second, it takes that one for lost and checks it only by
+  itself. An attack that is spread over the two can then go unseen.
+  `tcp.reassembly_gap` counts it. A single receive queue makes it rare, see
+  above.
 - **One half of a connection alone, as well as both.** If a mirror port shows
   only one direction, nobody confirms anything, and the sensor has to believe
   what it sees.
