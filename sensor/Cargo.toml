@@ -11,6 +11,11 @@ description = "Passive network sensor for SecureSeaHorse SIEM"
 # kept to the standard library and its own code.
 [dependencies]
 
+[profile.dev]
+# The tests go through a lot of random traffic. This makes them much faster, and
+# all checks stay on.
+opt-level = 1
+
 [profile.release]
 lto = true
 codegen-units = 1
