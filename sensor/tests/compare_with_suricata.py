@@ -2,17 +2,18 @@
 """Runs the same made-up traffic and rules through this sensor and Suricata.
 
 Each conversation has a client address of its own, so an alert is known by that
-address and the rule.
+address and the rule. In some of them, packets come twice or in the wrong order.
 
-  python3 compare_with_suricata.py make DIR
+  python3 compare_with_suricata.py make DIR [SEED]
   cd DIR
   seahorse-sensor --config sensor.conf --read traffic.pcap > ours.json
   suricata -r traffic.pcap -S test.rules -l . --runmode single \\
       --set packet-alert-max=255
   python3 compare_with_suricata.py compare ours.json eve.json
 
-It fails if Suricata alerts on something that the sensor misses. The sensor has
-some alerts that Suricata 7.0.10 does not have, all of them on purpose:
+It fails if Suricata alerts on something that the sensor misses, or not at all.
+The sensor has some alerts that Suricata 7.0.10 does not have, all of them on
+purpose:
 
 - Suricata refuses `nocase` with `http.host`, and a rule whose contents are
   longer than its `dsize` allows, even if one of them must not be there.
@@ -20,11 +21,19 @@ some alerts that Suricata 7.0.10 does not have, all of them on purpose:
   one has a position of its own, although a later one depends on that place.
 - Suricata looks at a stream every 2560 bytes and at its end. The sensor also
   looks whenever the other side answers, so `content:!` and `isdataat:!` are
-  decided earlier.
+  decided earlier, and `offset` and `depth` count from there as well.
 - Suricata wants an unusual flag as well for `flags:*RU`.
 - Suricata does not turn a host into lower case if it comes with a port, makes
   one name out of two `Host` headers, prefers the host in the request line to
   the header, and ends a path at a space.
+
+Two kinds of alerts only Suricata has, and they are counted apart:
+
+- It looks at a packet that comes again by itself, so what must not follow is
+  absent if that packet ends before it. The sensor goes by the bytes that did
+  follow.
+- Its `offset` and `depth` count from where it last stopped looking. If a client
+  sends two requests at once, that can be in the middle of the second.
 """
 
 import json
@@ -73,10 +82,10 @@ class Capture:
         self.records.append(struct.pack("<IIII", self.time // 1_000_000, self.time % 1_000_000,
                                         len(frame), len(frame)) + frame)
 
-    def tcp(self, src, dst, seq, ack, flags, data=b""):
+    def tcp(self, src, dst, seq, ack, flags, data=b"", options=b""):
         head = struct.pack("!HHIIBBHHH", src[1], dst[1], seq & 0xFFFFFFFF, ack & 0xFFFFFFFF,
-                           0x50, flags, 65535, 0, 0)
-        pseudo = address(src[0]) + address(dst[0]) + struct.pack("!BBH", 0, 6, 20 + len(data))
+                           0x50 + len(options) * 4, flags, 65535, 0, 0) + options
+        pseudo = address(src[0]) + address(dst[0]) + struct.pack("!BBH", 0, 6, len(head) + len(data))
         head = head[:16] + struct.pack("!H", checksum(pseudo + head + data)) + head[18:]
         self.ip(src[0], dst[0], 6, head + data)
 
@@ -90,26 +99,49 @@ class Capture:
 
     def conversation(self, label, port, turns, rng, server=SERVER):
         """`turns` is a list of ("c" or "s", list of pieces)."""
-        client = (self.client(label), 40000)
+        mixed, stamps = rng.random() < 0.4, rng.random() < 0.5
+        client = (self.client(label + (" mixed" if mixed else "")), 40000)
         server = (server, port)
         seq = {"c": rng.randrange(1 << 32), "s": rng.randrange(1 << 32)}
+        clock = {"c": rng.randrange(1 << 32), "s": rng.randrange(1 << 32)}
+        latest = {"c": 0, "s": 0}
         ends = {"c": (client, server), "s": (server, client)}
 
         def send(who, flags, data=b"", ahead=0):
             other = "s" if who == "c" else "c"
-            self.tcp(*ends[who], seq[who] + ahead, seq[other], flags, data)
+            latest[who] = clock[who] + self.time // 1000 & 0xFFFFFFFF
+            options = struct.pack("!BBBBII", 1, 1, 8, 10, latest[who], latest[other])
+            if flags & SYN:
+                options += b"\1\3\3\7"
+            self.tcp(*ends[who], seq[who] + ahead, seq[other] if flags & ACK else 0, flags, data,
+                     options if stamps else b"")
 
-        self.tcp(client, server, seq["c"], 0, SYN)
+        send("c", SYN)
         seq["c"] += 1
         send("s", SYN | ACK)
         seq["s"] += 1
         send("c", ACK)
         for who, pieces in turns:
             other = "s" if who == "c" else "c"
+            start, parts = seq[who], []
             for piece in pieces:
-                send(who, PSH | ACK, piece)
-                seq[who] += len(piece)
+                parts.append((sum(len(part) for _, part in parts), piece))
+            whole = b"".join(pieces)
+            if mixed:
+                # Some packets come again, not always cut the same way.
+                for _ in range(rng.randrange(3)):
+                    at = rng.randrange(len(whole))
+                    parts.append((at, whole[at:at + rng.randint(1, 30)]))
+                rng.shuffle(parts)
+            arrived = set()
+            for at, piece in parts:
+                seq[who] = start
+                send(who, PSH | ACK, piece, at)
+                arrived.update(range(at, at + len(piece)))
+                while seq[who] - start in arrived:
+                    seq[who] += 1
                 send(other, ACK)
+            assert seq[who] == start + len(whole)
         for who in "cs":
             send(who, FIN | ACK)
             seq[who] += 1
@@ -330,8 +362,8 @@ def traffic(rng):
     return cap
 
 
-def make(folder):
-    rng = random.Random(4)
+def make(folder, seed):
+    rng = random.Random(seed)
     folder.mkdir(parents=True, exist_ok=True)
     cap = traffic(rng)
     (folder / "traffic.pcap").write_bytes(b"".join(cap.records))
@@ -352,14 +384,26 @@ def alerts(path):
     return found
 
 
+def explained(label, rule):
+    again = label.endswith(" mixed") and "content:!" in rule
+    middle = " pipelined " in label and ("offset:" in rule or "depth:" in rule)
+    return again or middle
+
+
 def compare(ours_path, theirs_path):
     folder = ours_path.parent
     clients = json.loads((folder / "clients.json").read_text(encoding="utf-8"))
     lines = (folder / "test.rules").read_text(encoding="utf-8").splitlines()
     ours, theirs = alerts(ours_path), alerts(theirs_path)
+    missed = {(client, sid) for client, sid in theirs - ours
+              if not explained(clients[client], lines[sid - 1])}
     print(f"{len(ours & theirs)} alerts in both, {len(ours - theirs)} only ours, "
-          f"{len(theirs - ours)} only Suricata")
-    for title, rest in (("only ours", ours - theirs), ("only Suricata", theirs - ours)):
+          f"{len(missed)} only Suricata, and {len(theirs - ours - missed)} "
+          "more for a known reason")
+    if not theirs:
+        print("Suricata has not alerted at all, so this says nothing")
+        return False
+    for title, rest in (("only ours", ours - theirs), ("only Suricata", missed)):
         by_rule = {}
         for client, sid in sorted(rest):
             by_rule.setdefault(sid, []).append(clients[client])
@@ -369,12 +413,12 @@ def compare(ours_path, theirs_path):
                 print(f"    {label}")
             if len(labels) > 4:
                 print(f"    ... and {len(labels) - 4} more")
-    return theirs <= ours
+    return not missed
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "make":
-        make(Path(sys.argv[2]))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "make":
+        make(Path(sys.argv[2]), int((sys.argv[3:] or ["4"])[0]))
     elif len(sys.argv) == 4 and sys.argv[1] == "compare":
         sys.exit(0 if compare(Path(sys.argv[2]), Path(sys.argv[3])) else 1)
     else:
