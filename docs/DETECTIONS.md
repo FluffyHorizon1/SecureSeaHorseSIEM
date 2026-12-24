@@ -39,8 +39,9 @@ With `hmac_enabled = false` (or an HMAC/v2 handshake that fails) the agent
 sends no batch. The server drops that CRC-only session unless
 `allow_protocol_v1` is true, so the preview does not reach `process_report`
 on a default install. With `auth_log_enabled = false` the agent also leaves
-`raw_log_chunk` empty. There is no separate JSON log parser and no live
-syslog listener in this tree.
+`raw_log_chunk` empty. There is no separate JSON log parser. The TLS syslog
+listener on TCP 6514 is in this tree and shipped off (§3.2). UDP 514 is not
+opened.
 
 ---
 
@@ -297,10 +298,11 @@ ship), FIM diffs, process/connection name-and-port heuristics, a small
 correlation pack, and unsupervised ML anomaly scores. Agent-to-server mTLS is
 required on port 65432.”
 
-Not safe: “We ingest syslog as a SIEM collector” (there are no syslog
-listeners), “we collect every Windows event channel,” “we import historical
+Not safe: “We ingest syslog as a SIEM collector” (the TLS listener on TCP
+6514 ships off, and UDP 514 is not opened), “we collect every Windows event channel,” “we import historical
 logs” (collection starts when the agent starts), “Sigma is on” (off by
 default, preview-only, small subset), “we ship community Sigma coverage,”
 “USB device control is on,” “JSON IoC feeds come pre-loaded,” “PDF reporting
-is on,” “client certificates are bound to a device id,” or any claim that
-macOS agents are supported.
+is on,” “the client certificate carries a tenant id” (it carries a device
+id; `mtls_device_bind` defaults to `enforce`), or any claim that macOS
+agents are supported.
