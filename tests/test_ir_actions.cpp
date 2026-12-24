@@ -1,12 +1,10 @@
 // Which address or device an incident-response action acts on, and what happens
 // without one (address parsing and the guardrails: test_ir_guardrails.cpp).
 //   * block_ip acts on the remote address of the detection only.
-//   * rate_limit acts on that, or on the reporting device when there is none, and
-//     needs one usable address as well.
 //   * quarantine needs a device id.
 //   * A refused action is logged, recorded with success = false, and leaves
 //     the blocklist and the quarantine set unchanged.
-//   * webhook and script are not implemented and never count as done.
+//   * webhook, script and rate_limit are not implemented and never count as done.
 #include "test_util.h"
 #include "incident_response.h"
 
@@ -91,6 +89,12 @@ static bool refused(const IrRun& r, int32_t dev, ActionType t, const std::string
         && a->detail == "Refused " + action_type_str(t) + ": " + why;
 }
 
+static bool not_implemented(const IrRun& r, int32_t dev, ActionType t) {
+    const ActionResult* a = action(r, dev, t);
+    return a && !a->success && a->outcome == "failed"
+        && a->detail.find("not implemented") != std::string::npos;
+}
+
 static bool blocked(const IrRun& r, const std::string& ip) {
     for (const auto& b : r.blocks)
         if (b.ip == ip) return true;
@@ -122,28 +126,21 @@ int main() {
     });
 
     CHECK(done(r, 1, block, "198.51.100.66"));
-    CHECK(done(r, 1, limit, "198.51.100.66"));
     CHECK(done(r, 1, quarantine, "1"));
-    CHECK(logged(r, "rate_limit | rule=unit_contain | dev=1 | Rate limit applied: 198.51.100.66"));
+    // Nothing limits a rate, so the audit does not say that something did.
+    for (int32_t dev = 0; dev <= 8; ++dev) CHECK(not_implemented(r, dev, limit));
+    CHECK(logged(r, "rate_limit | rule=unit_contain | dev=1 | Rate limit not applied: not implemented"));
 
-    // The reporting device is not blocked, but it can be slowed down.
     CHECK(refused(r, 2, block, "no remote address in the incident"));
-    CHECK(done(r, 2, limit, "2001:db8::7"));
     CHECK(done(r, 2, quarantine, "2"));
-
     CHECK(refused(r, 3, block, "no remote address in the incident"));
-    CHECK(refused(r, 3, limit, "no remote address in the incident"));
     CHECK(done(r, 3, quarantine, "3"));
-    CHECK(logged(r, "rate_limit | rule=unit_contain | dev=3 | Refused rate_limit: "
+    CHECK(logged(r, "block_ip | rule=unit_contain | dev=3 | Refused block_ip: "
                     "no remote address in the incident"));
-    CHECK(refused(r, 4, limit, "target is not a single IP address"));
-    CHECK(refused(r, 5, limit, "target is in a protected system range"));
     CHECK(refused(r, 6, block, "target is not a single IP address"));
-    CHECK(refused(r, 6, limit, "target is not a single IP address"));
-    CHECK(refused(r, 7, limit, "target is on ir_allowlist"));
-    CHECK(refused(r, 8, limit, "target is not a single IP address"));
+    CHECK(refused(r, 7, block, "no remote address in the incident"));
+    CHECK(refused(r, 8, block, "target is not a single IP address"));
 
-    CHECK(done(r, 0, limit, "203.0.113.10"));
     CHECK(refused(r, 0, quarantine, "no device in the incident"));
     CHECK(r.quarantined.count(0) == 0);
 

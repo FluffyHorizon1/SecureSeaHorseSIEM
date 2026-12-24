@@ -373,7 +373,7 @@ int main() {
         CHECK(has_line(lines, "block_ip | rule=brute_force_block | dev=301 | " + no_address));
         CHECK(has_line(lines, "block_ip | rule=c2_containment | dev=302 | " + no_address));
         CHECK(has_line(lines, "quarantine | rule=c2_containment | dev=302 | Device quarantined: 302"));
-        CHECK(has_line(lines, "rate_limit | rule=exfil_throttle | dev=303 | Rate limit applied: 10.0.0.5"));
+        CHECK(has_line(lines, "rate_limit | rule=exfil_throttle | dev=303 | Rate limit not applied: not implemented"));
     }
 
     // ---- The rules that never fired now fire from real producer output -------

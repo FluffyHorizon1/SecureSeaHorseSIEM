@@ -471,9 +471,9 @@ private:
     }
 
     // --- Gate ------------------------------------------------------------------
-    // Everything except log and webhook is meant to change something, so it goes
-    // through the kill switch and dry run even where the action is still only
-    // recorded. Returns true when the caller should apply the action.
+    // Everything except log, webhook and rate limit is meant to change something,
+    // so it goes through the kill switch and dry run even where the action is
+    // still only recorded. Returns true when the caller should apply the action.
     bool gate_locked(const QueuedAction& qa, int64_t now_ms, ActionResult& r) {
         auto refuse = [&](const std::string& why) {
             r.outcome = "refused";
@@ -487,12 +487,6 @@ private:
         const bool block = qa.action.type == ActionType::ACT_BLOCK_IP;
         const bool quarantine = qa.action.type == ActionType::ACT_QUARANTINE;
 
-        if (qa.action.type == ActionType::ACT_RATE_LIMIT) {
-            // Same rules as for a block, except that it may be the reporting device.
-            const seahorse::IrDecision d = guard_.check_block(qa.action.target, "");
-            if (!d.target.empty()) r.target = d.target;
-            if (!d.allowed) return refuse(d.reason);
-        }
         if (block || quarantine) {
             seahorse::IrDecision d = block
                 ? guard_.check_block(qa.action.target, qa.incident.machine_ip)
@@ -550,7 +544,8 @@ private:
             r.target = qa.action.target;
 
             const bool notify_only = qa.action.type == ActionType::ACT_LOG
-                                  || qa.action.type == ActionType::ACT_WEBHOOK;
+                                  || qa.action.type == ActionType::ACT_WEBHOOK
+                                  || qa.action.type == ActionType::ACT_RATE_LIMIT;
             if (notify_only || gate_locked(qa, now_ms, r)) {
                 apply_locked(qa, now_ms, r);
                 r.outcome = r.success ? "done" : "failed";
@@ -593,9 +588,9 @@ private:
                 r.success = true;
                 r.detail = "Device quarantined: " + std::to_string(qa.incident.device_id);
                 break;
-            // Nothing in the server sends a request or runs a script. The
-            // audit must not claim it did, nor repeat the webhook URL: with
-            // Slack and others the URL is the credential.
+            // Nothing in the server sends a request, runs a script or limits a
+            // rate. The audit must not claim it did, nor repeat the webhook URL:
+            // with Slack and others the URL is the credential.
             case ActionType::ACT_WEBHOOK:
                 r.target.clear();
                 r.success = false;
@@ -606,8 +601,8 @@ private:
                 r.detail = "Script not run: not implemented";
                 break;
             case ActionType::ACT_RATE_LIMIT:
-                r.success = true;
-                r.detail = "Rate limit applied: " + r.target;
+                r.success = false;
+                r.detail = "Rate limit not applied: not implemented";
                 break;
             case ActionType::ACT_DISABLE_USER:
                 r.success = true;
