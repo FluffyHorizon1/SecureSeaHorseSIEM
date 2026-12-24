@@ -288,8 +288,11 @@ private:
         // bare "type65" inside DNS HTTPS/SVCB records and "prototype655", and
         // "check-in interval" / "callback interval" in config status lines.
         pat_.c2_cobalt_strike = rx(R"(cobalt\s*strike|beacon\.dll|cobaltstrike)");
+        // msfvenom calls its payloads meterpreter/reverse_http, shell_reverse_tcp ...
         pat_.c2_meterpreter   = rx(
-            R"(\bmeterpreter\b|\breverseshell\b|\breverse[ _-]shell\b|\breverse_tcp\b|\breverse_https\b)");
+            R"(meterpreter|reverse_(?:tcp|https?)(?![a-z0-9]))"
+            R"(|\breverse[ _-]?(?:(?:tcp|udp|https?|dns|icmp|bash|python|perl|php|ruby|nc|netcat)[ _-])?)"
+            R"((?:power)?shells?(?![a-z]))");
         // Plain interval wording is not a beacon. Require beacon-sleep /
         // heartbeat-c2, or an interval phrase next to an explicit C2 token.
         pat_.c2_beacon_pattern = rx(
@@ -297,9 +300,10 @@ private:
             R"(|\bheartbeat[ _-]*c2\b)"
             R"(|(?:\bc2\b|\bbeacon\b|\bcobalt(?:\s*strike)?\b|\bmeterpreter\b).{0,60}(?:callback|check[-_ ]?in)[ _-]*interval)"
             R"(|(?:callback|check[-_ ]?in)[ _-]*interval.{0,60}(?:\bc2\b|\bbeacon\b|\bcobalt(?:\s*strike)?\b|\bmeterpreter\b))");
-        // No bare type65. Tool names are whole words (dnscat and dnscat2).
+        // No bare type65. Tool names are whole words: dnscat and dnscat2, iodine and
+        // its server iodined, dns2tcp and its programs dns2tcpc and dns2tcpd.
         pat_.dns_txt_query    = rx(
-            R"(\bdns\s+txt\s+quer(?:y|ies)\b|\biodine\b|\bdnscat2?\b|\bdns2tcp\b)");
+            R"(\bdns\s+txt\s+quer(?:y|ies)\b|\biodined?\b|\bdnscat2?\b|\bdns2tcp[cd]?\b)");
 
         // --- Lateral Movement ---
         pat_.internal_scan  = rx(R"(scanning\s+(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)|internal\s+scan|subnet\s+scan)");

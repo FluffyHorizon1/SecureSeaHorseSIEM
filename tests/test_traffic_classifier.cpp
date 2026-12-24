@@ -143,6 +143,23 @@ static void real_c2_signatures_still_alert() {
     CHECK(has_sub(contextual, "c2_http_beacon"));
 }
 
+// The names under which the tools show up in a process list or an alert.
+static void tool_names_alert() {
+    for (const char* line : {"payload windows/x64/meterpreter/reverse_http\n", "linux/x86/shell_reverse_tcp\n",
+                             "rule reverse_tcp_dns stage\n", "HackTool.MeterpreterLoader\n",
+                             "reverse tcp shell spawned\n", "a reverse PowerShell was started\n",
+                             "alert: ReverseShell detected\n", "python reverse_shell.py 203.0.113.9\n"})
+        CHECK(has_sub(classify_fresh(line), "c2_known_framework"));
+    for (const char* line : {"iodined -c 10.0.0.1 t.example.org\n", "dns2tcpc started\n",
+                             "dns2tcpd -f /etc/dns2tcpd.conf\n", "dnscat2 client started\n"})
+        CHECK(has_sub(classify_fresh(line), "c2_dns_beacon"));
+    for (const char* line : {"nginx: reverse proxy ready\nsshd: shell opened for alice\n",
+                             "named: reverse dns zone loaded, shell access disabled\n",
+                             "hostapd: beacon interval 100, sleep mode off\n",
+                             "zookeeper: heartbeat ok, ec2 instance i-0abc\n"})
+        CHECK(classify_fresh(line).empty());
+}
+
 static void repeated_lines_collapse_to_one_alert() {
     ClassifierConfig cc;
     BaselineTracker::Config bc;
@@ -263,6 +280,7 @@ int main() {
     agent_report_cadence_is_not_a_beacon();
     benign_lines_do_not_alert();
     real_c2_signatures_still_alert();
+    tool_names_alert();
     repeated_lines_collapse_to_one_alert();
     cooldown_is_clamped();
     agent_cadence_does_not_score_as_c2();
