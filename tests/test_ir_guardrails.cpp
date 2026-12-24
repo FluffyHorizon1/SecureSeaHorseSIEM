@@ -259,13 +259,50 @@ int main() {
         }
         std::filesystem::remove(path, ec);
 
-        // The file cannot be written: still engaged, and says it will not persist.
-        c.kill_switch_file = "no_such_dir_for_test/ir_kill_switch";
+        // A missing parent directory is created, and no probe is left behind.
+        const std::string dir = "test_ir_kill_dir.tmp";
+        std::filesystem::remove_all(dir, ec);
+        c.kill_switch_file = dir + "/ir_kill_switch";
+        {
+            Lab lab(c);
+            CHECK(!lab.e.guardrail_status().dry_run);
+            CHECK(std::filesystem::is_empty(dir));
+            CHECK(lab.e.engage_kill_switch("alice"));
+        }
+        std::filesystem::remove_all(dir, ec);
+
+        // In-memory only: engaged, but does not claim to survive a restart.
+        c.kill_switch_file.clear();
+        {
+            Lab lab(c);
+            CHECK(!lab.e.engage_kill_switch("alice"));
+            CHECK(lab.e.kill_switch_engaged());
+        }
+
+        // The file cannot be written (its parent is a file): forced to dry run
+        // at startup. Engaging still holds, and says it will not persist.
+        { std::ofstream f(dir); f << "x"; }
+        c.kill_switch_file = dir + "/ir_kill_switch";
         Lab lab(c);
+        CHECK(lab.e.guardrail_status().dry_run);
+        CHECK(lab.e.guardrail_status().problems.size() == 1);
         CHECK(!lab.e.engage_kill_switch("alice"));
         lab.run({ioc("203.0.113.5")});
         CHECK(lab.e.kill_switch_engaged());
         CHECK(lab.e.blocked_count() == 0);
+        std::filesystem::remove(dir, ec);
+    }
+
+    // ---- release in dry run ---------------------------------------------------------------
+    {
+        IrGuardrailConfig c = live_cfg();
+        c.dry_run = true;
+        Lab lab(c);
+        lab.run({ioc("203.0.113.5")});
+        CHECK(lab.e.release_ip("203.0.113.5", "alice"));
+        CHECK(!lab.e.release_ip("203.0.113.5", "alice"));
+        CHECK(lab.e.release_device(7001, "alice"));
+        CHECK(!lab.e.release_device(7001, "alice"));
     }
 
     TEST_MAIN_RETURN();

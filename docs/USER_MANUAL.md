@@ -393,7 +393,12 @@ contain a `#`.
 | `ir_max_actions` | `20` | New blocks + quarantines allowed per window (0 = never act) |
 | `ir_window_s` | `600` | Length of that window in seconds |
 | `ir_max_block_s` | `86400` | Longest lifetime of any block |
-| `ir_kill_switch_file` | `ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused |
+| `ir_kill_switch_file` | `data/ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused. Must be writable by the server, or the engine stays in dry run |
+| `blocklist_signing_key` | _(empty)_ | Phase 37: Ed25519 private key (PEM, no passphrase) that signs the blocklist for agents. Empty: agents get no list |
+| `feed_block_sources` | _(empty)_ | Phase 38: feeds whose IPs and CIDRs become block rules, by file name without `.csv` |
+| `feed_block_min_severity` | `high` | Lowest severity that becomes a rule |
+| `feed_block_max_entries` | `5000` | A feed with more entries gives no rules |
+| `feed_block_max_age_h` | `72` | A feed file older than this gives no rules |
 
 #### Phase 9: Fleet Management
 
@@ -459,6 +464,15 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 |---|---|---|
 | `log_source` | `/var/log/syslog` | Log file to monitor (Linux) |
 | `log_read_lines` | `100` | Lines to read per cycle |
+
+#### Phase 37: Blocklist Enforcer (Client-side, dry run only)
+
+| Key | Default | Description |
+|---|---|---|
+| `enforcer_enabled` | `false` | Fetch the signed blocklist and log what would be blocked. Never changes the firewall |
+| `enforcer_pubkey` | `certs/blocklist.pub` | Public half (PEM) of the server's `blocklist_signing_key` |
+| `enforcer_allowlist` | _(empty)_ | Comma-separated IPs and CIDRs this agent must never block |
+| `enforcer_poll_s` | `30` | Seconds between requests (5 to 3600) |
 
 #### Phase 6: FIM (Client-side)
 
@@ -649,14 +663,17 @@ Each detection includes a severity rating (low/medium/high/critical) and confide
 
 Place CSV files in the `config/feeds/` directory. Supported formats:
 
-```csv
-type,value,severity,description,mitre_id,tags
-ip,203.0.113.50,high,Known C2 server,T1071.001,apt
-domain,evil-domain.xyz,critical,Malware distribution,T1566,phishing
-hash_sha256,abc123...,medium,Trojan dropper,T1059,malware
-url,http://bad.com/payload,high,Exploit kit,T1190,exploit
-email,attacker@evil.com,low,Phishing sender,T1566.001,phishing
 ```
+# type|value|severity|description|mitre_id|tags
+ip|203.0.113.50|high|Known C2 server|T1071.001|apt
+cidr|198.51.100.0/24|high|Hijacked netblock||drop
+domain|evil-domain.xyz|critical|Malware distribution|T1566|phishing
+sha256|abc123...|medium|Trojan dropper|T1059|malware
+url|http://bad.com/payload|high|Exploit kit|T1190|exploit
+email|attacker@evil.com|low|Phishing sender|T1566.001|phishing
+```
+
+`scripts/fetch_feeds.py` can download Spamhaus DROP and ThreatFox in this format. Feeds can also be turned into block rules for agents; see `docs/BLOCKLIST_PROTOCOL.md`.
 
 Feeds are automatically reloaded at the configured interval (default: hourly).
 
@@ -684,7 +701,7 @@ Seven built-in playbooks map detection events to automated response actions:
 
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 
-**Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet.
+**Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet. An agent with `enforcer_enabled` fetches the blocklist and logs what it would block (dry run only, see `docs/BLOCKLIST_PROTOCOL.md`).
 
 **Guardrails (Phase 36).** Every action except log and webhook passes these checks first. The audit trail records the result as `done`, `dry_run`, `refused` or `failed`.
 
@@ -693,6 +710,7 @@ All actions include a cooldown period to prevent action storms. The complete aud
 - *Blast-radius cap.* After `ir_max_actions` new blocks and quarantines in `ir_window_s`, further ones are refused and one error is logged. Extending a live block does not count.
 - *Expiry.* No block lasts longer than `ir_max_block_s`. Quarantines last until an analyst releases them.
 - *Kill switch.* Create the file named by `ir_kill_switch_file`, or call `POST /api/ir/kill-switch`. All blocks and quarantines are dropped within about a second and new ones are refused, across restarts, until the file is removed or the switch is released.
+- *Who may do what.* With RBAC on, release of a block and engaging the switch need an analyst, and releasing the switch needs an admin. With RBAC off, which is the default, the shared API token has no roles: any holder can release a block or engage the switch, and the switch can only be released by deleting the file on the server.
 
 ### 7.7 Agent Fleet Management (Phase 9)
 
@@ -796,7 +814,7 @@ Authorization: Bearer your-secret-token-here
 | `GET` | `/api/ir/quarantined` | Quarantined device IDs |
 | `GET` | `/api/ir/guardrails` | Dry-run, kill switch and cap state, and any config problems |
 | `POST` | `/api/ir/release` | Release `{"ip":"..."}` or `{"device_id":N}` (analyst) |
-| `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin) |
+| `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin; refused when RBAC is off) |
 | `GET` | `/api/correlations?limit=50` | Correlated incidents |
 
 **Example usage with curl:**

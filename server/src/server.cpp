@@ -74,6 +74,8 @@ using SOCKET = int;
 #include "mtls_peer.h"            // Read the verified peer certificate
 #include "rate_limiter.h"          // Login brute-force throttle
 #include "dashboard_html.h"       // Phase 7: Embedded web dashboard
+#include "blocklist_wire.h"
+#include "feed_rules.h"
 #include "incident_response.h"    // Phase 8: Incident response automation
 #include "fleet_manager.h"        // Phase 9: Agent fleet management
 #include "network_inspector.h"    // Phase 10: Network deep inspection
@@ -113,6 +115,8 @@ static std::unique_ptr<ThreatIntelEngine>  threat_intel;     // Phase 5
 static std::unique_ptr<FimMonitor>         fim_monitor;      // Phase 6
 static std::unique_ptr<RestServer>         rest_server;      // Phase 7
 static std::unique_ptr<IncidentResponseEngine> ir_engine;  // Phase 8
+static seahorse::PkeyPtr                   blocklist_key;  // Phase 37, null = off
+static std::unique_ptr<seahorse::FeedRules> feed_rules;    // Phase 38, null = off
 static std::unique_ptr<FleetManager>       fleet_mgr;       // Phase 9
 static std::unique_ptr<NetworkInspector>   net_inspector;   // Phase 10
 static std::unique_ptr<CorrelationEngine>  correlator;     // Phase 15
@@ -1184,6 +1188,64 @@ bool send_heartbeat_pong(SSL* ssl, const HeartbeatPayload& ping, const uint8_t* 
     return true;
 }
 
+// Phase 38: one line per feed, plus the entries that were held back.
+static void log_feed_rules() {
+    const auto sets = feed_rules->sets();
+    for (const auto& s : *sets) {
+        if (!s.error.empty()) {
+            logger->log(AsyncLogger::ERROR_LOG, "Feed rules: " + s.name + " gives no rules: " + s.error);
+            continue;
+        }
+        logger->log(AsyncLogger::INFO, "Feed rules: " + s.name + " | " + std::to_string(s.rules.size())
+            + " rules, " + std::to_string(s.held.size()) + " held back, "
+            + std::to_string(s.skipped) + " below the severity limit");
+        if (feed_rules->stale(s))
+            logger->log(AsyncLogger::WARN, "Feed rules: " + s.name + " is out of date and gives no rules");
+        for (size_t i = 0; i < s.held.size() && i < 10; ++i)
+            logger->log(AsyncLogger::WARN, "Feed rules: " + s.name + " held back "
+                + s.held[i].value + ": " + s.held[i].reason);
+    }
+}
+
+// Phase 37: answer an agent's request with the live blocks, signed. False only
+// when the connection is gone.
+static bool send_blocklist(SSL* ssl, int32_t device_id, const std::string& nonce,
+                           const uint8_t* hmac_key) {
+    std::vector<seahorse::BlocklistItem> items;
+    bool complete = true;
+    if (ir_engine) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto& b : ir_engine->get_blocklist())
+            complete = seahorse::add_blocklist_item(items, b.ip, b.expires_at_ms, now_ms) && complete;
+
+        // Phase 38: after the incident blocks, so those win if the list is full.
+        // Dry run and the kill switch hold feed rules back like any other block.
+        const auto g = ir_engine->guardrail_status();
+        if (feed_rules && !g.dry_run && !g.kill_switch) {
+            auto rules = feed_rules->active();
+            for (const auto& i : items) rules.erase(i.ip);
+            for (const auto& r : rules)
+                complete = seahorse::add_blocklist_item(items, r.first,
+                    now_ms + seahorse::kFeedRuleLeaseMs, now_ms) && complete;
+        }
+    }
+    if (!complete)
+        logger->log(AsyncLogger::ERROR_LOG, "Blocklist: more than "
+            + std::to_string(seahorse::kBlocklistMaxEntries) + " blocks, agents get a partial list");
+
+    const std::string body = seahorse::sign_blocklist(blocklist_key.get(),
+        seahorse::blocklist_text(device_id, nonce, items));
+    if (body.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, "Blocklist: signing failed, nothing sent");
+        return true;
+    }
+    PacketHeaderV2 hdr = build_v2_header(MSG_BLOCKLIST, static_cast<uint32_t>(body.size()),
+        reinterpret_cast<const uint8_t*>(body.data()), hmac_key);
+    return send_exact_ssl(ssl, &hdr, sizeof(hdr))
+        && send_exact_ssl(ssl, body.data(), body.size());
+}
+
 // =============================================================================
 // CLIENT HANDLER -- v2 HMAC required; v1 only when allow_protocol_v1 is set
 // =============================================================================
@@ -1403,6 +1465,25 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
                             + " peer_ip=" + session.peer_ip);
                         if (!send_heartbeat_pong(ssl, *ping, hmac_key)) goto session_end;
                     }
+                    break;
+                }
+                case MSG_BLOCKLIST_REQ: {
+                    int32_t claimed = 0;
+                    std::string nonce;
+                    if (!seahorse::parse_blocklist_request(
+                            std::string(payload.begin(), payload.end()), claimed, nonce)) {
+                        logger->log(AsyncLogger::WARN, "Malformed blocklist request from " + session.peer_ip);
+                        break;
+                    }
+                    if (!gate_claimed_device(session, claimed, "BLOCKLIST")) break;
+                    if (!blocklist_key) {
+                        static std::atomic<bool> told{false};
+                        if (!told.exchange(true))
+                            logger->log(AsyncLogger::WARN, "An agent asked for the blocklist, but "
+                                "blocklist_signing_key is not set. Not answering.");
+                        break;
+                    }
+                    if (!send_blocklist(ssl, claimed, nonce, hmac_key)) goto session_end;
                     break;
                 }
                 case MSG_FIM_REPORT: {
@@ -1906,7 +1987,7 @@ int main(int argc, char* argv[]) {
             guard.max_actions       = conf.get_int_clamped("ir_max_actions", 20, 0, 1000);
             guard.window_s          = conf.get_int_clamped("ir_window_s", 600, 10, 86400);
             guard.max_block_s       = conf.get_int_clamped("ir_max_block_s", 86400, 60, 604800);
-            guard.kill_switch_file  = conf.get("ir_kill_switch_file", "ir_kill_switch");
+            guard.kill_switch_file  = conf.get("ir_kill_switch_file", "data/ir_kill_switch");
             ir_engine->set_guardrails(guard);
 
             ir_engine->start();
@@ -1921,6 +2002,37 @@ int main(int argc, char* argv[]) {
                 logger->log(AsyncLogger::ERROR_LOG, "Incident Response: forced to dry run: " + p);
         } else {
             logger->log(AsyncLogger::INFO, "Incident Response: disabled.");
+        }
+
+        // Phase 38: feeds listed here become block rules for agents.
+        seahorse::FeedRuleConfig fr;
+        fr.dir          = conf.get("feeds_dir", "feeds");
+        fr.sources      = conf.get("feed_block_sources", "");
+        fr.min_severity = conf.get("feed_block_min_severity", "high");
+        fr.max_entries  = static_cast<size_t>(conf.get_int_clamped("feed_block_max_entries", 5000, 1, 9000));
+        fr.max_age_h    = conf.get_int_clamped("feed_block_max_age_h", 72, 1, 8760);
+        fr.allowlist    = conf.get("ir_allowlist", "");
+        if (!fr.sources.empty()) {
+            if (ir_engine && threat_intel) {
+                feed_rules = std::make_unique<seahorse::FeedRules>(fr);
+                log_feed_rules();
+                if (ir_engine->guardrail_status().dry_run)
+                    logger->log(AsyncLogger::INFO, "Feed rules: DRY RUN, not handed to agents");
+            } else {
+                logger->log(AsyncLogger::ERROR_LOG,
+                    "Feed rules: OFF, they need ir_enabled and threat_intel_enabled");
+            }
+        }
+
+        // Phase 37: without a key the list is not handed out at all.
+        const std::string key_path = conf.get("blocklist_signing_key", "");
+        if (!key_path.empty()) {
+            blocklist_key = seahorse::load_ed25519_pem(key_path, true);
+            if (blocklist_key)
+                logger->log(AsyncLogger::INFO, "Agent blocklist: ENABLED | signed with " + key_path);
+            else
+                logger->log(AsyncLogger::ERROR_LOG, "Agent blocklist: OFF, blocklist_signing_key is "
+                    "not a readable, unencrypted Ed25519 private key: " + key_path);
         }
     }
 
@@ -2305,6 +2417,29 @@ int main(int argc, char* argv[]) {
                 return HttpResponse::json(json + "]}");
             });
 
+            // --- Phase 38: block rules compiled from feeds ---
+            rest_server->get("/api/ir/feed-rules", [](const HttpRequest&) {
+                std::string json = "[";
+                if (feed_rules) {
+                    const auto sets = feed_rules->sets();
+                    for (const auto& s : *sets) {
+                        json += std::string(json.size() > 1 ? "," : "")
+                            + "{\"feed\":\"" + HttpResponse::json_escape(s.name) + "\""
+                            + ",\"error\":\"" + HttpResponse::json_escape(s.error) + "\""
+                            + ",\"stale\":" + (feed_rules->stale(s) ? "true" : "false")
+                            + ",\"rules\":" + std::to_string(s.rules.size())
+                            + ",\"below_severity\":" + std::to_string(s.skipped)
+                            + ",\"held_total\":" + std::to_string(s.held.size()) + ",\"held\":[";
+                        for (size_t i = 0; i < s.held.size() && i < 100; ++i)
+                            json += std::string(i ? "," : "") + "{\"value\":\""
+                                + HttpResponse::json_escape(s.held[i].value) + "\",\"reason\":\""
+                                + HttpResponse::json_escape(s.held[i].reason) + "\"}";
+                        json += "]}";
+                    }
+                }
+                return HttpResponse::json(json + "]");
+            });
+
             auto ir_actor = [](const HttpRequest& req) -> std::string {
                 if (!rbac) return "api-token";
                 return rbac->verify_jwt(req.bearer_token()).username;
@@ -2332,6 +2467,9 @@ int main(int argc, char* argv[]) {
 
             // Body: {"action":"engage"} or {"action":"release"}. Stopping the
             // automation takes an analyst; letting it act again takes an admin.
+            // rbac_require passes everyone when RBAC is off, and the shared API
+            // token does not say who is calling, so release then needs access to
+            // the server itself: delete the file.
             rest_server->post("/api/ir/kill-switch", [ir_actor](const HttpRequest& req) {
                 if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
                 const std::string action = json_field(req.body, "action");
@@ -2343,6 +2481,9 @@ int main(int argc, char* argv[]) {
                         + (saved ? "true" : "false") + "}");
                 }
                 if (action == "release") {
+                    if (!rbac)
+                        return HttpResponse::error(403,
+                            "release needs an admin login; with RBAC off, delete ir_kill_switch_file on the server");
                     if (!rbac_require(req, Role::ADMIN))
                         return HttpResponse::error(403, "admin role required");
                     if (!ir_engine->release_kill_switch(ir_actor(req)))
@@ -2565,6 +2706,7 @@ int main(int argc, char* argv[]) {
                     if (threat_intel->check_and_reload()) {
                         logger->log(AsyncLogger::INFO,
                             "Threat Intel: feeds reloaded -- " + std::to_string(threat_intel->total_iocs()) + " IoCs");
+                        if (feed_rules) { feed_rules->compile(); log_feed_rules(); }
                     }
                 }
 
