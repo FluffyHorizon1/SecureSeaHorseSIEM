@@ -16,7 +16,7 @@ Phase 4 adds an adaptive traffic classification engine that categorizes network 
 | **Port Scanning** | Sequential, stealth, service enumeration | Discovery / Recon | Connection refused/reset counts + tool signatures |
 | **Brute Force** | Standard, credential stuffing, password spray | Credential Access | Auth failure rate z-score + username diversity analysis |
 | **Data Exfiltration** | Volume anomaly, DNS tunneling, ratio shift | Exfiltration | Outbound volume z-score + in/out ratio + DNS tunnel signatures |
-| **C2 Beaconing** | Periodic beacon, DNS beacon, known frameworks | Command and Control | Report interval regularity (CoV) + framework signatures |
+| **C2 Beaconing** | DNS beacon, HTTP beacon, known frameworks | Command and Control | Log signatures only. The agent report interval is not a beacon. |
 | **Lateral Movement** | Internal scan, pass-the-hash, PtT, SMB, RDP, WMI | Lateral Movement | Internal IP scan patterns + credential abuse signatures |
 
 ---
@@ -27,7 +27,7 @@ Phase 4 adds an adaptive traffic classification engine that categorizes network 
 
 1. **`mitre_map.h`** — Static registry of 28 MITRE ATT&CK technique mappings. Each detection sub-type (e.g. `ddos_syn_flood`) maps to a technique ID (`T1498.001`), name, tactic, and URL. The registry is a read-only `std::map` initialized at startup.
 
-2. **`baseline_tracker.h`** — Per-device adaptive baselines using Exponentially Weighted Moving Average (EWMA). Tracks 8 metrics per device: inbound/outbound network rates, in/out ratio, CPU usage, RAM usage, auth failure rate, total event rate, and report interval timing. Computes z-scores for anomaly detection and translates them to confidence scores.
+2. **`baseline_tracker.h`** — Per-device adaptive baselines using Exponentially Weighted Moving Average (EWMA). Tracks 8 metrics per device: inbound/outbound network rates, in/out ratio, CPU usage, RAM usage, auth failure rate, total event rate, and report interval timing. The report interval is the agent's own cadence and is not scored as a beacon. Computes z-scores for anomaly detection and translates them to confidence scores.
 
 3. **`traffic_classifier.h`** — The main detection engine. Contains 6 detection modules (one per attack category), each combining statistical baseline anomalies with regex pattern matching. Outputs `ThreatDetection` structs tagged with MITRE ATT&CK metadata.
 
@@ -117,7 +117,7 @@ cls_portscan_refused_min   = 10
 cls_brute_min_failures     = 5
 cls_exfil_outbound_z       = 3.0
 cls_exfil_outbound_abs_bytes = 50000000
-cls_c2_jitter_max          = 0.15
+cls_c2_alert_cooldown_min  = 30     # minutes, clamped to 15..60
 ```
 
 ---
@@ -143,7 +143,7 @@ cls_c2_jitter_max          = 0.15
 6. **Tuning guide:**
    - Start with defaults — they're calibrated for a typical enterprise environment.
    - If you get too many DDoS false positives, increase `cls_ddos_inbound_z` or `cls_ddos_inbound_abs_bytes`.
-   - If you get too many C2 beaconing alerts on legitimate monitoring agents, increase `cls_c2_jitter_max` (e.g. to 0.25).
+   - C2 detection matches log signatures only. Do not tune it with a jitter threshold. `cls_c2_jitter_max` used to compare the coefficient of variation of the agent's own report interval with 0.15. The agent sleeps a fixed ~2 s (`CLIENT_SLEEP_MS`), so healthy agents matched, and raising the threshold (for example to 0.25) matched more of them, not fewer. The key is no longer read. Repeated signature hits for the same device and sub-type collapse to one stored alert for `cls_c2_alert_cooldown_min` minutes (15–60, default 30) and increment a repeat count instead of flooding `threat_detections`, `alert_history`, or incident response.
    - The warmup period prevents cold-start false positives. Reduce `cls_baseline_warmup` for faster (but noisier) detection.
 
 ---

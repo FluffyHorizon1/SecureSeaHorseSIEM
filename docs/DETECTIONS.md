@@ -141,8 +141,18 @@ Uses per-device baselines plus the raw log and regex events:
 - `detect_portscan` — refused connections / log patterns
 - `detect_bruteforce` — auth-failure counts from regex events + log
 - `detect_exfiltration` — outbound volume vs baseline / absolute cap
-- `detect_c2_beaconing` — log patterns. It also reports a regular report
-  interval, at low severity, because that is the agent's own interval
+- `detect_c2_beaconing` — log signatures only: Cobalt Strike / `beacon.dll`,
+  Meterpreter / `reverse_tcp` / `reverse_https` / `reverse shell`, explicit
+  beacon timing (`beacon sleep`, `heartbeat c2`, or an interval phrase next
+  to a C2 token), and DNS tunneling tools (`iodine`, `dnscat`, `dns2tcp`,
+  a DNS TXT query). Bare `type65` (HTTPS/SVCB, including substrings such as
+  `prototype655`) and plain "check-in interval" / "callback interval" status
+  lines do not match. An earlier check on the gap between agent reports was
+  removed: that gap is the agent's fixed ~2 s sleep, and it flagged healthy
+  hosts as high `c2_periodic_beacon`. One alert is kept per device and
+  sub-type for `cls_c2_alert_cooldown_min` minutes (default 30, clamped to
+  15–60). Further matches increment `repeat_count` and are not written again
+  or sent to incident response.
 - `detect_lateral_movement` — log-pattern heuristics
 
 Threshold keys are `cls_*` in `server.conf`. Findings can carry a MITRE
@@ -217,11 +227,15 @@ the stage events.
 ### 2.10 ML anomaly
 
 `server/src/ml_anomaly.h`, landed in v5.1.0, called from `process_report`.
-Isolation forest on per-device telemetry features, plus a beaconing scorer
-on inter-report intervals. Output is anomaly scores / findings (exposed via
-`GET /api/anomalies` in v5.1.0), not the regex alert log. Features are raw
-(not per-feature normalised); the v5.1.0 notes already call that a
-precision limitation. Baselines are not partitioned per tenant.
+Isolation forest on per-device telemetry features. `interval_ms` is the
+agent's report gap and is only an isolation-forest feature. It is not passed
+to `BeaconingScorer`, so a regular telemetry timer is never scored as C2
+(`T1071`). `BeaconingScorer` remains for a future caller that has
+per-connection or DNS intervals (`note_flow_interval`). Output is anomaly
+scores / findings (exposed via `GET /api/anomalies` in v5.1.0), not the
+regex alert log. Features are raw (not per-feature normalised); the v5.1.0
+notes already call that a precision limitation. Baselines are not partitioned
+per tenant.
 
 ---
 

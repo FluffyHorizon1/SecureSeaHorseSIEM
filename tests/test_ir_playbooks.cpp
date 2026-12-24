@@ -57,7 +57,7 @@ static LogBatch batch(std::vector<LogRecord> r, int32_t dev = 7001) {
 static void test_classifier_reaches_playbooks() {
     struct { const char* log; int fails; const char* rule; const char* action; } cases[] = {
         {"", 6, "brute_force_block", "block_ip"},
-        {"heartbeat to c2 host", 0, "c2_containment", "quarantine"},
+        {"beacon sleep 60s", 0, "c2_containment", "quarantine"},
     };
     for (const auto& k : cases) {
         TrafficClassifier c{ClassifierConfig{}, BaselineTracker::Config{}};
@@ -82,18 +82,13 @@ static void test_classifier_reaches_playbooks() {
 static void test_regular_agent_is_left_alone() {
     TrafficClassifier c{ClassifierConfig{}, BaselineTracker::Config{}};
     Lab lab;
-    size_t beacons = 0;
     int64_t ts = 1000000;
     for (int i = 0; i < 200; ++i) {
         ts += 5000 + (i % 3) * 100;
-        for (const auto& t : classify(c, "", 0, ts)) {
-            if (t.sub_type != "c2_periodic_beacon") continue;
-            ++beacons;
-            lab.e.report_incident(incident(t));
-        }
+        for (const auto& t : classify(c, "", 0, ts))
+            if (t.category == "c2_beaconing") lab.e.report_incident(incident(t));
     }
     lab.finish();
-    CHECK(beacons > 0);
     CHECK(lab.e.get_quarantined().empty() && lab.logs.empty());
 }
 
