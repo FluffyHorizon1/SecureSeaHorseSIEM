@@ -99,7 +99,8 @@ struct DeviceBaseline {
     EwmaMetric total_event_rate;     // Total security events per interval
 
     // --- Timing ---
-    EwmaMetric report_interval_ms;   // Time between consecutive reports (beaconing)
+    EwmaMetric report_interval_ms;   // Gap between agent telemetry reports.
+                                     // Health cadence only, not a C2 signal.
 
     // --- Previous raw values for delta computation ---
     uint64_t prev_net_bytes_in  = 0;

@@ -546,7 +546,8 @@ void process_report(RawTelemetry& current, AgentSession& session) {
 
         // =================================================================
         // PHASE 34 [ML ANOMALY]: score this sample before last_report is
-        // overwritten (we need the inter-report interval for beaconing).
+        // overwritten. interval_ms is the agent report gap and is only an
+        // isolation-forest feature. It is not a C2 beacon interval.
         // =================================================================
         if (ml) {
             AnomalyFeatures feat;
@@ -625,7 +626,9 @@ void process_report(RawTelemetry& current, AgentSession& session) {
                 raw_log,
                 sec_events);
 
-            // Persist + log each threat
+            // Persist + log each threat. C2 repeats inside the cooldown window
+            // are omitted here, so they are not inserted, correlated, or sent
+            // to incident response. The classifier keeps the repeat count.
             for (const auto& t : threats) {
                 g_total_threats++;
 
@@ -1822,7 +1825,10 @@ int main(int argc, char* argv[]) {
         cls_cfg.brute_standard_min     = conf.get_int("cls_brute_min_failures", 5);
         cls_cfg.exfil_outbound_z       = std::stod(conf.get("cls_exfil_outbound_z", "3.0"));
         cls_cfg.exfil_outbound_abs_bytes = std::stod(conf.get("cls_exfil_outbound_abs_bytes", "50000000"));
-        cls_cfg.c2_interval_jitter_max = std::stod(conf.get("cls_c2_jitter_max", "0.15"));
+        // cls_c2_jitter_max is intentionally not read. It thresholded the
+        // agent's own report timer; a higher value flagged more healthy hosts.
+        cls_cfg.c2_alert_cooldown_min = conf.get_int_clamped(
+            "cls_c2_alert_cooldown_min", 30, 15, 60);
 
         BaselineTracker::Config bl_cfg;
         bl_cfg.alpha  = std::stod(conf.get("cls_baseline_alpha", "0.05"));
@@ -1836,7 +1842,9 @@ int main(int argc, char* argv[]) {
         if (cls_cfg.enabled) {
             logger->log(AsyncLogger::INFO,
                 "Traffic classifier: ENABLED | 6 attack categories | MITRE ATT&CK tagging"
-                " | baseline alpha=" + conf.get("cls_baseline_alpha", "0.05")
+                " | C2 log signatures, cooldown "
+                + std::to_string(cls_cfg.c2_alert_cooldown_min) + " min"
+                + " | baseline alpha=" + conf.get("cls_baseline_alpha", "0.05")
                 + " warmup=" + std::to_string(bl_cfg.warmup) + " samples");
         } else {
             logger->log(AsyncLogger::INFO, "Traffic classifier: disabled.");
