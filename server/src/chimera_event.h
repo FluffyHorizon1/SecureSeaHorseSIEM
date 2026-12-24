@@ -28,6 +28,7 @@ namespace seahorse::chimera {
 inline constexpr int64_t kClockSkewMs = 300000; // mapping names an allowance, not a number
 inline constexpr size_t kDetailMax = 1024;
 inline constexpr size_t kUserMax = 128;
+inline constexpr size_t kMethodMax = 128;
 inline constexpr size_t kTargetPathMax = 256;
 inline constexpr uint64_t kU32Max = 4294967295ULL;
 
@@ -182,6 +183,49 @@ inline bool ipv6_ok(const std::string& s) {
     }
     if (compress < 0) return n == 8;
     return n < 8;
+}
+
+// "::ffff:203.0.113.7" and "::ffff:cb00:7107" are IPv4 addresses that a listener
+// on an IPv6 socket reports in IPv6 form. Returns the plain IPv4 address, or "" for
+// any other text. `s` has passed ipv6_ok().
+inline std::string mapped_ipv4(const std::string& s) {
+    unsigned groups[8] = {};
+    int count = 0, gap = -1;
+    for (size_t i = 0; i < s.size() && count < 8;) {
+        if (s[i] == ':') {
+            if (i + 1 < s.size() && s[i + 1] == ':') { gap = count; i += 2; }
+            else ++i;
+            continue;
+        }
+        size_t end = s.find(':', i);
+        if (end == std::string::npos) end = s.size();
+        const std::string part = s.substr(i, end - i);
+        if (part.find('.') != std::string::npos) {   // a dotted tail fills the last two groups
+            unsigned octet[4] = {};
+            int k = 0;
+            for (char c : part) {
+                if (c == '.') ++k;
+                else if (k < 4) octet[k] = octet[k] * 10 + static_cast<unsigned>(c - '0');
+            }
+            if (count > 6) return "";
+            groups[count++] = (octet[0] << 8) | octet[1];
+            groups[count++] = (octet[2] << 8) | octet[3];
+        } else {
+            unsigned value = 0;
+            for (char c : part) value = (value << 4) | static_cast<unsigned>(hex_nib(c) & 0xF);
+            groups[count++] = value;
+        }
+        i = end;
+    }
+    unsigned full[8] = {};
+    const int head = gap < 0 ? count : gap;
+    for (int k = 0; k < head; ++k) full[k] = groups[k];
+    for (int k = head; k < count; ++k) full[8 - count + k] = groups[k];
+    for (int k = 0; k < 5; ++k)
+        if (full[k] != 0) return "";
+    if (full[5] != 0xFFFF) return "";
+    return std::to_string(full[6] >> 8) + "." + std::to_string(full[6] & 0xFF) + "." +
+           std::to_string(full[7] >> 8) + "." + std::to_string(full[7] & 0xFF);
 }
 
 inline bool ip_ok(const std::string& s) {
@@ -395,14 +439,14 @@ inline std::string redact_params(const std::string& in) {
         size_t auth_end = auth_start;
         while (auth_end < s.size() && s[auth_end] != '/' && s[auth_end] != '?' && s[auth_end] != '#')
             ++auth_end;
-        const auto at = s.find('@', auth_start);
-        if (at != std::string::npos && at < auth_end && at > auth_start) {
-            s.replace(auth_start, at - auth_start, "REDACTED");
-        }
+        size_t host = auth_end;   // starts behind the last @
+        while (host > auth_start && s[host - 1] != '@') --host;
+        if (host > auth_start + 1) s.replace(auth_start, host - 1 - auth_start, "REDACTED");
     };
-    const auto scheme = s.find("://");
-    if (scheme != std::string::npos) replace_userinfo(scheme + 3);
-    else if (s.size() >= 2 && s[0] == '/' && s[1] == '/') replace_userinfo(2);
+    // Every URL in it: a target can hold another one ("http://a/x;http://b/y").
+    if (s.size() >= 2 && s[0] == '/' && s[1] == '/') replace_userinfo(2);
+    for (size_t p = s.find("://"); p != std::string::npos; p = s.find("://", p + 3))
+        replace_userinfo(p + 3);
 
     size_t start = std::string::npos;
     for (size_t i = 0; i < s.size(); ++i) {
@@ -508,11 +552,20 @@ inline bool flag_true_only(const JVal* v) {
     return v && v->type == JType::Bool && v->b;
 }
 
-inline size_t scheme_len_at(const std::string& s, size_t i) {
+// Decoy records spell schemes in lower case; a command line a client typed can
+// spell them any way it likes, hence any_case.
+inline size_t scheme_len_at(const std::string& s, size_t i, bool any_case = false) {
     static const char* prefs[] = {"https://", "http://", "tftp://", "ftp://"};
     for (const char* p : prefs) {
         const size_t n = std::char_traits<char>::length(p);
-        if (i + n <= s.size() && s.compare(i, n, p) == 0) return n;
+        if (i + n > s.size()) continue;
+        size_t k = 0;
+        for (; k < n; ++k) {
+            char c = s[i + k];
+            if (any_case && c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != p[k]) break;
+        }
+        if (k == n) return n;
     }
     return 0;
 }
@@ -528,8 +581,9 @@ inline std::string restrip_one_url(const std::string& url) {
     std::string head = url.substr(0, cut);
     const auto slash = head.find('/', auth);
     const size_t host_end = slash == std::string::npos ? head.size() : slash;
-    const auto at = head.find('@', auth);
-    if (at != std::string::npos && at < host_end) head.erase(auth, at + 1 - auth);
+    // Up to the last one: "user@example.com:password@host" has two.
+    const auto at = head.substr(0, host_end).rfind('@');
+    if (at != std::string::npos && at >= auth) head.erase(auth, at + 1 - auth);
     return head;
 }
 
@@ -538,17 +592,22 @@ inline std::string restrip_urls_in_text(const std::string& line) {
     for (size_t i = 0; i < line.size();) {
         size_t hit = std::string::npos;
         for (size_t j = i; j < line.size(); ++j) {
-            if (scheme_len_at(line, j) != 0) { hit = j; break; }
+            if (scheme_len_at(line, j, true) != 0) { hit = j; break; }
         }
         if (hit == std::string::npos) {
             out.append(line, i, std::string::npos);
             break;
         }
         out.append(line, i, hit - i);
-        size_t end = hit;
+        size_t end = hit + scheme_len_at(line, hit, true);
+        bool in_query = false;
         while (end < line.size()) {
             const unsigned char c = static_cast<unsigned char>(line[end]);
             if (c <= 0x20u || c == '"' || c == '\'' || c == '<' || c == '>') break;
+            // Another URL follows directly ("http://a/x;http://b/y"). One inside a
+            // query is removed with it.
+            if (c == '?' || c == '#') in_query = true;
+            if (!in_query && scheme_len_at(line, end, true) != 0) break;
             ++end;
         }
         out += restrip_one_url(line.substr(hit, end - hit));
@@ -951,13 +1010,12 @@ inline ValidateResult validate_event(const JVal& root) {
                 r.error = "fields_outside_supported_revs";
                 return r;
             }
-            uint64_t kex = 0;
-            if (!need_u(*ssh, "kexinit_bytes", kU32Max, kex, true) || kex < 1) {
-                r.error = "kexinit_bytes";
-                return r;
+            if (const JVal* bytes = j_get(*ssh, "kexinit_bytes")) {
+                uint64_t kex = 0;
+                if (!j_u64(*bytes, kU32Max, kex) || kex < 1) { r.error = "kexinit_bytes"; return r; }
+                r.view.has_kexinit = true;
+                r.view.kexinit_bytes = kex;
             }
-            r.view.has_kexinit = true;
-            r.view.kexinit_bytes = kex;
             if (const JVal* offers = j_get(*ssh, "publickey_offers")) {
                 uint64_t n = 0;
                 if (!j_u64(*offers, kU32Max, n) || n < 1) { r.error = "publickey_offers"; return r; }
@@ -1054,7 +1112,9 @@ inline ValidateResult validate_event(const JVal& root) {
             r.error = "http";
             return r;
         }
-        r.view.method = j_get(*method, "text")->str;
+        // Shortened, not refused: what a client sent as its method is evidence.
+        // The signed record keeps all of it.
+        r.view.method = utf8_prefix(j_get(*method, "text")->str, kMethodMax);
         r.view.target = j_get(*target, "text")->str;
         if (headers->arr.size() > 256) { r.error = "headers"; return r; }
         for (const JVal& h : headers->arr) {

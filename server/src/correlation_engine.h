@@ -46,7 +46,8 @@ struct CorrelatedIncident {
     std::string mitre_technique;
     std::vector<int32_t> device_ids; // All devices involved
     std::string machine_ip;          // That device's address when only one is involved
-    std::vector<std::string> events; // Summary of contributing events
+    std::vector<std::string> events; // Summary of contributing events, the newest 100
+    size_t      event_count   = 0;   // All of them
     double      confidence    = 0.0;
     bool        is_active     = true;
 };
@@ -118,16 +119,20 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             total_events_++;
 
-            // Add to sliding window
-            event_window_.push_back(event);
+            // Add to sliding window. An event that fits no stage of any enabled
+            // rule can never be part of an incident; kept, it would push out
+            // events that can.
+            if (note_for_rules(event)) event_window_.push_back(event);
 
             // Prune old events (outside max window)
             prune_window();
+            if (total_events_ % kSweepEvery == 0) forget_quiet_devices();
 
-            // Evaluate all rules -- each may append to pending_alerts
-            for (const auto& rule : rules_) {
-                if (!rule.enabled) continue;
-                evaluate_rule(rule, event, pending_alerts);
+            // Evaluate all rules -- each may append to pending_alerts. Also for
+            // an event that was not kept: it can be the first one after a
+            // cooldown, with another host's events waiting in the window.
+            for (size_t i = 0; i < rules_.size(); ++i) {
+                if (rules_[i].enabled) evaluate_rule(i, event.device_id, pending_alerts);
             }
         }
         // Fire callbacks without holding the lock
@@ -142,6 +147,9 @@ public:
     void add_rule(const CorrelationRule& rule) {
         std::lock_guard<std::mutex> lock(mutex_);
         rules_.push_back(rule);
+        const size_t index = rules_.size() - 1;
+        for (const auto& ev : event_window_)
+            if (fits_rule(rule, ev)) note(rule, ev, outlooks_[scope_of(index, ev.device_id)]);
     }
 
     // =========================================================================
@@ -186,7 +194,7 @@ public:
                 + ",\"confidence\":" + std::to_string(inc.confidence)
                 + ",\"is_active\":" + (inc.is_active ? "true" : "false")
                 + ",\"device_count\":" + std::to_string(inc.device_ids.size())
-                + ",\"event_count\":" + std::to_string(inc.events.size())
+                + ",\"event_count\":" + std::to_string(inc.event_count)
                 + ",\"devices\":[";
             for (size_t d = 0; d < inc.device_ids.size(); d++) {
                 if (d > 0) json += ",";
@@ -204,6 +212,7 @@ public:
     size_t active_incidents() const    { std::lock_guard<std::mutex> lock(mutex_); size_t n=0; for(const auto& i:incidents_) if(i.is_active) n++; return n; }
     size_t window_size() const         { std::lock_guard<std::mutex> lock(mutex_); return event_window_.size(); }
     size_t rule_count() const          { std::lock_guard<std::mutex> lock(mutex_); return rules_.size(); }
+    size_t window_walks() const        { std::lock_guard<std::mutex> lock(mutex_); return window_walks_; }
     std::vector<CorrelationRule> rules() const { std::lock_guard<std::mutex> lock(mutex_); return rules_; }
     std::vector<CorrEvent> window_events() const {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -228,6 +237,25 @@ private:
     std::map<std::string, int64_t> cooldown_map_;
     static const int COOLDOWN_S = 300;
 
+    // What is known about the events that match a rule in one scope, a device or all
+    // of them: enough to see that the rule cannot fire without walking the window,
+    // which can hold 50,000 events. An event that has left the window since is still
+    // in here; the walk then finds that the rule does not fire, and corrects this.
+    struct Outlook {
+        std::vector<int64_t> stage_last;          // newest event of each stage
+        std::vector<int64_t> newest;              // the min_events newest ones, in order
+        std::map<int32_t, int64_t> device_last;   // newest event of each device
+    };
+    using Scope = std::pair<size_t, int32_t>;     // index into rules_; device, or 0 for all
+    std::map<Scope, Outlook> outlooks_;
+    size_t window_walks_ = 0;
+    static constexpr size_t kSweepEvery   = 10000;   // events
+    static constexpr size_t kEventsListed = 100;     // in an incident
+
+    Scope scope_of(size_t rule, int32_t device_id) const {
+        return {rule, rules_[rule].cross_device ? 0 : device_id};
+    }
+
     void prune_window() {
         auto cutoff_ms = current_ms() - (max_window_s_ * 1000LL);
         while (!event_window_.empty() && event_window_.front().timestamp_ms < cutoff_ms) {
@@ -239,51 +267,97 @@ private:
         }
     }
 
-    void evaluate_rule(const CorrelationRule& rule, const CorrEvent& trigger,
-                       std::vector<CorrelatedIncident>& pending_alerts) {
-        auto now_ms = current_ms();
-        auto window_start = now_ms - (rule.window_seconds * 1000LL);
+    static bool fits_rule(const CorrelationRule& rule, const CorrEvent& ev) {
+        return std::any_of(rule.stages.begin(), rule.stages.end(),
+                           [&ev](const auto& stage) { return matches_stage(stage, ev); });
+    }
+
+    // Takes an event that fits the rule into the outlook.
+    static void note(const CorrelationRule& rule, const CorrEvent& ev, Outlook& o) {
+        o.stage_last.resize(rule.stages.size(), INT64_MIN);
+        for (size_t s = 0; s < rule.stages.size(); ++s)
+            if (matches_stage(rule.stages[s], ev))
+                o.stage_last[s] = (std::max)(o.stage_last[s], ev.timestamp_ms);
+        o.newest.insert(std::upper_bound(o.newest.begin(), o.newest.end(), ev.timestamp_ms),
+                        ev.timestamp_ms);
+        if (static_cast<int64_t>(o.newest.size()) > rule.min_events) o.newest.erase(o.newest.begin());
+        int64_t& last = o.device_last.emplace(ev.device_id, ev.timestamp_ms).first->second;
+        last = (std::max)(last, ev.timestamp_ms);
+    }
+
+    // False when no enabled rule can use the event.
+    bool note_for_rules(const CorrEvent& ev) {
+        bool used = false;
+        for (size_t i = 0; i < rules_.size(); ++i) {
+            if (!rules_[i].enabled || !fits_rule(rules_[i], ev)) continue;
+            note(rules_[i], ev, outlooks_[scope_of(i, ev.device_id)]);
+            used = true;
+        }
+        return used;
+    }
+
+    // Every stage has an event, and there are enough events and devices.
+    static bool can_fire(const CorrelationRule& rule, const Outlook& o, int64_t window_start) {
+        const auto recent = [window_start](int64_t t) { return t >= window_start; };
+        if (o.stage_last.empty() || !std::all_of(o.stage_last.begin(), o.stage_last.end(), recent))
+            return false;
+        if (static_cast<int64_t>(o.newest.size()) < rule.min_events
+            || !std::all_of(o.newest.begin(), o.newest.end(), recent)) return false;
+        int devices = 0;
+        for (auto it = o.device_last.begin(); it != o.device_last.end() && devices < rule.min_devices; ++it)
+            if (recent(it->second)) ++devices;
+        return devices >= rule.min_devices;
+    }
+
+    // Drops what is known about devices that have sent nothing for twice the longest
+    // window, and cooldowns that have been over for one. The margin is for a clock
+    // that is set back.
+    void forget_quiet_devices() {
+        const int64_t window_ms = max_window_s_ * 1000LL;
+        const int64_t now_ms = current_ms();
+        const int64_t cutoff = now_ms - 2 * window_ms;
+        for (auto it = outlooks_.begin(); it != outlooks_.end();) {
+            auto& devices = it->second.device_last;
+            for (auto d = devices.begin(); d != devices.end();)
+                d = d->second < cutoff ? devices.erase(d) : std::next(d);
+            it = devices.empty() ? outlooks_.erase(it) : std::next(it);
+        }
+        for (auto it = cooldown_map_.begin(); it != cooldown_map_.end();)
+            it = now_ms - it->second >= COOLDOWN_S * 1000LL + window_ms ? cooldown_map_.erase(it)
+                                                                        : std::next(it);
+    }
+
+    // Looks at a rule for the device that has just sent an event.
+    void evaluate_rule(size_t index, int32_t device_id, std::vector<CorrelatedIncident>& pending_alerts) {
+        const CorrelationRule& rule = rules_[index];
+        const auto known = outlooks_.find(scope_of(index, device_id));
+        if (known == outlooks_.end()) return;
+        const int64_t now_ms = current_ms();
+        const int64_t window_start = now_ms - rule.window_seconds * 1000LL;
+        if (!can_fire(rule, known->second, window_start)) return;
+
+        const std::string cooldown_key = rule.name + ":"
+            + (rule.cross_device ? "global" : std::to_string(device_id));
+        const auto cooldown = cooldown_map_.find(cooldown_key);
+        if (cooldown != cooldown_map_.end() && now_ms - cooldown->second < COOLDOWN_S * 1000LL) return;
 
         // Events in the window that match at least one stage. An event that
         // matches several stages is still one event.
+        ++window_walks_;
         std::vector<const CorrEvent*> matched;
-        std::vector<bool> stage_seen(rule.stages.size(), false);
-
+        Outlook in_window;
         for (const auto& ev : event_window_) {
-            if (ev.timestamp_ms < window_start) continue;
-            if (!rule.cross_device && ev.device_id != trigger.device_id) continue;
-
-            bool any = false;
-            for (size_t s = 0; s < rule.stages.size(); s++) {
-                if (matches_stage(rule.stages[s], ev)) {
-                    stage_seen[s] = true;
-                    any = true;
-                }
-            }
-            if (any) matched.push_back(&ev);
+            if (!rule.cross_device && ev.device_id != device_id) continue;
+            if (!fits_rule(rule, ev)) continue;
+            note(rule, ev, in_window);
+            if (ev.timestamp_ms >= window_start) matched.push_back(&ev);
         }
-
-        // Every stage needs at least one event
-        for (bool seen : stage_seen) {
-            if (!seen) return;
-        }
-
-        int total_matches = static_cast<int>(matched.size());
-        if (total_matches < rule.min_events) return;
-
-        // Devices involved. Checked before the cooldown is stamped, so a
-        // rule that does not fire does not suppress the next evaluation.
-        std::set<int32_t> devices;
-        for (const auto* ev : matched) devices.insert(ev->device_id);
-        if (static_cast<int>(devices.size()) < rule.min_devices) return;
-
-        // Cooldown check
-        std::string scope_key = rule.cross_device ? "global" : std::to_string(trigger.device_id);
-        std::string cooldown_key = rule.name + ":" + scope_key;
-        auto cd_it = cooldown_map_.find(cooldown_key);
-        if (cd_it != cooldown_map_.end() && (now_ms - cd_it->second) < COOLDOWN_S * 1000LL)
-            return;
+        known->second = in_window;
+        // Checked before the cooldown is stamped, so a rule that does not fire
+        // does not suppress the next evaluation.
+        if (!can_fire(rule, in_window, window_start)) return;
         cooldown_map_[cooldown_key] = now_ms;
+        const size_t total_matches = matched.size();
 
         // Build correlated incident
         CorrelatedIncident inc;
@@ -292,22 +366,24 @@ private:
         inc.severity = rule.severity;
         inc.mitre_tactic = rule.mitre_tactic;
         inc.mitre_technique = rule.mitre_technique;
-        inc.confidence = std::min(1.0, 0.5 + (total_matches * 0.1));
+        inc.confidence = std::min(1.0, 0.5 + static_cast<double>(total_matches) * 0.1);
         inc.first_seen_ms = now_ms;
         inc.last_seen_ms = now_ms;
         inc.is_active = true;
 
         // Involved devices and event summaries
-        for (const auto* ev : matched) {
-            inc.events.push_back(ev->source + "/" + ev->category
-                + " from device " + std::to_string(ev->device_id));
+        inc.event_count = total_matches;
+        for (size_t i = total_matches - (std::min)(total_matches, kEventsListed); i < total_matches; ++i) {
+            inc.events.push_back(matched[i]->source + "/" + matched[i]->category
+                + " from device " + std::to_string(matched[i]->device_id));
         }
-        inc.device_ids.assign(devices.begin(), devices.end());
+        for (const auto& device : in_window.device_last)
+            if (device.second >= window_start) inc.device_ids.push_back(device.first);
 
         // One device: carry its address, from the newest contributing event
         // that has one, so incident response has a target. Several devices
         // have no single address and leave it empty.
-        if (devices.size() == 1) {
+        if (inc.device_ids.size() == 1) {
             for (auto it = matched.rbegin(); it != matched.rend(); ++it) {
                 if (!(*it)->machine_ip.empty()) {
                     inc.machine_ip = (*it)->machine_ip;
