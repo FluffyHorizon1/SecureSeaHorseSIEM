@@ -39,9 +39,8 @@ With `hmac_enabled = false` (or an HMAC/v2 handshake that fails) the agent
 sends no batch. The server drops that CRC-only session unless
 `allow_protocol_v1` is true, so the preview does not reach `process_report`
 on a default install. With `auth_log_enabled = false` the agent also leaves
-`raw_log_chunk` empty. There is no separate JSON log parser. The TLS syslog
-listener on TCP 6514 is in this tree and shipped off (§3.2). UDP 514 is not
-opened.
+`raw_log_chunk` empty. There is no separate JSON log parser. The syslog
+listener (TLS, TCP 6514) is off by default (§3.2). UDP 514 is not opened.
 
 ---
 
@@ -287,12 +286,17 @@ has turned them on and checked them.
   full `MSG_LOG_BATCH` records.
 - Keyword-style rules can match the raw log line. Field-map rules
   (`Image|endswith`, …) need structured fields that `process_report` does not
-  populate today.
+  populate today. The server logs a warning at start-up for each rule that
+  uses such a field, also when only an exclusion (`and not filter`) does and
+  the rule therefore over-fires, and reports how many rules can match.
 - Unsupported: most community-rule features (`|cidr`, aggregations,
   auto-reload, logsource filtering, …). `sigma_auto_reload` and
-  `sigma_reload_s` are not read; rules load once at startup. The older
-  `server/config/sigma/README.md` claims (“~90% of community rules”, periodic
-  reload) are not true of this subset.
+  `sigma_reload_s` are not read; rules load once at startup.
+- Wildcards (an unescaped `*` or `?` in a value) and inline lists
+  (`['a', 'b']`) are not supported. A rule that uses one is skipped at load
+  with a warning that names the rule; it used to load and never match.
+  `\*` and `\?` are the plain characters, as in Sigma.
+  `server/config/sigma/README.md` describes the subset.
 - Sample rules under `rules/sigma/`; the existing `server/config/sigma/*.yml`
   load as keyword lists.
 
@@ -302,8 +306,20 @@ has turned them on and checked them.
 implemented and unit-tested. The TLS listener on TCP 6514 is wired and
 shipped off (`syslog_listener_enabled = false`). It requires mTLS, binds
 loopback unless `syslog_allow_remote` is true, and feeds parsed messages
-through the same regex path as an agent `raw_log`. UDP 514 is not opened.
-The CEF/LEEF forwarder `send()` is still a no-op.
+through the same regex rules as an agent `raw_log`. A rule hit is stored in
+`security_events`, goes to the correlator, counts towards the alert
+thresholds (`alerts.log`), and is written to the server log when it is high
+or critical (`server/src/syslog_hits.h`). The other detectors (IoC matching,
+network inspection, traffic classification, Sigma) do not see syslog.
+
+A syslog hit does not raise an incident by itself. The only device id and
+address in it are the collector's, so the `critical_response` playbook would
+record a block and a quarantine of the collector, not of the host in the
+message. A correlation rule that syslog hits contribute to can still raise
+one. Alert thresholds are counted per collector device id, so all
+appliances behind one collector share a count.
+
+UDP 514 is not opened. The CEF/LEEF forwarder `send()` is still a no-op.
 
 The 26 Nov security and CI changes (REST fail-closed, login throttle,
 gitleaks, threat model) do not add detectors.
@@ -345,8 +361,9 @@ ship), FIM diffs, process/connection name-and-port heuristics, a small
 correlation pack, and unsupervised ML anomaly scores. Agent-to-server mTLS is
 required on port 65432.”
 
-Not safe: “We ingest syslog as a SIEM collector” (the TLS listener on TCP
-6514 ships off, and UDP 514 is not opened), “we collect every Windows event channel,” “we import historical
+Not safe: “We ingest syslog as a SIEM collector” (the listener on TCP 6514
+is TLS only and off by default, UDP 514 is not opened, and syslog hits do not
+start incident response), “we collect every Windows event channel,” “we import historical
 logs” (collection starts when the agent starts), “Sigma is on” (off by
 default, preview-only, small subset), “we ship community Sigma coverage,”
 “USB device control is on,” “JSON IoC feeds come pre-loaded,” “PDF reporting

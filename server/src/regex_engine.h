@@ -20,6 +20,7 @@
 #include <vector>
 #include <regex>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 #include <algorithm>
 #include <functional>
@@ -274,15 +275,23 @@ private:
     // rule of the same name in place.
     // =========================================================================
     size_t load_rules_file(const std::string& path, const LogFn& log) {
-        std::ifstream file(path);
-        if (!file.is_open()) {
-            // Not an error -- rules file is optional
-            return 0;
-        }
         auto report = [&log](const std::string& msg) {
             if (log) log(msg);
             else std::cerr << msg << "\n";
         };
+        std::ifstream file(path);
+        if (!file.is_open()) {
+            // The file is optional, but a configured path that leads nowhere
+            // looks exactly like "no custom rules", so say it. The usual cause
+            // is a relative path and an unexpected working directory.
+            std::error_code ec;
+            const auto full = std::filesystem::absolute(path, ec);
+            report("[RegexEngine] rules_file not found or not readable: "
+                   + (ec ? path : full.string())
+                   + ". Only the built-in rules are active. Set rules_file to the right path,"
+                     " or leave it empty if there are no custom rules.");
+            return 0;
+        }
 
         size_t loaded = 0;
         std::string line;

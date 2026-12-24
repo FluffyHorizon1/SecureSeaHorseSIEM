@@ -276,7 +276,10 @@ public:
     // Lines starting with # are comments ('#' anywhere else is data). Empty
     // lines are skipped. Pipe-delimited (same as rules.conf) for consistency.
     // A line that cannot be loaded (see ioc_unusable_reason) is reported
-    // through `log` (empty = stderr) and skipped.
+    // through `log` (empty = stderr) and skipped. The severity is stored in
+    // lower case, which is what the playbooks and the dashboard compare with;
+    // one that is not low, medium, high or critical is reported and loaded as
+    // high, the default.
     // -------------------------------------------------------------------------
     size_t load_feed(const std::string& path, const std::string& feed_name,
                      const LogFn& log = {}) {
@@ -285,6 +288,7 @@ public:
 
         size_t loaded = 0;
         size_t skipped = 0;
+        size_t bad_severity = 0;
         size_t line_num = 0;
         std::string line;
         const std::string file_name = fs::path(path).filename().string();
@@ -294,8 +298,9 @@ public:
         const size_t MAX_ENTRIES_PER_FEED = 5'000'000;
         const size_t MAX_LINE_LEN = 8192;
         const size_t MAX_FIELD_LEN = 2048;
-        // Skipped lines are listed up to this many per file, then counted,
-        // so a broken feed cannot flood the log on every reload.
+        // Skipped lines (and, separately, bad severities) are listed up to
+        // this many per file, then counted, so a broken feed cannot flood the
+        // log on every reload.
         const size_t MAX_LISTED_SKIPS = 10;
 
         auto report = [&log](const std::string& msg) {
@@ -375,9 +380,24 @@ public:
                 skip(feed_log_text(fields[0]) + " '" + feed_log_text(entry.value) + "': " + why);
                 continue;
             }
+            std::transform(entry.severity.begin(), entry.severity.end(),
+                           entry.severity.begin(), seahorse_ascii_tolower);
+            if (entry.severity != "low" && entry.severity != "medium"
+                && entry.severity != "high" && entry.severity != "critical") {
+                if (++bad_severity <= MAX_LISTED_SKIPS)
+                    report("[ThreatIntel] " + file_name + ":" + std::to_string(line_num)
+                           + " -- unknown severity '" + feed_log_text(fields[2])
+                           + "'. Use: low|medium|high|critical. Loaded as high.");
+                entry.severity = "high";
+            }
             add(entry);
             loaded++;
         }
+
+        if (bad_severity > MAX_LISTED_SKIPS)
+            report("[ThreatIntel] " + file_name + ": " + std::to_string(bad_severity)
+                   + " line(s) with an unknown severity loaded as high (first "
+                   + std::to_string(MAX_LISTED_SKIPS) + " listed).");
 
         if (skipped > 0) {
             report("[ThreatIntel] " + file_name + ": " + std::to_string(skipped) + " line(s) skipped"
@@ -826,12 +846,21 @@ private:
         std::vector<FeedFile> new_files;
 
         try {
-            if (!fs::exists(config_.feeds_dir) || !fs::is_directory(config_.feeds_dir)) {
-                // Create feeds directory if it doesn't exist
-                fs::create_directories(config_.feeds_dir);
+            // The directory is not created here: an empty one in the wrong
+            // place would hide a wrong path from the next start.
+            std::error_code ec;
+            const bool found = fs::is_directory(config_.feeds_dir, ec);
+            if (!found) {
+                const std::string msg = "[ThreatIntel] feeds_dir not found: "
+                    + fs::absolute(config_.feeds_dir).string()
+                    + ". No indicators are loaded. Set feeds_dir to the right path, or create"
+                      " the directory; it is looked for again at every reload check.";
+                if (log_) log_(msg);
+                else std::cerr << msg << "\n";
             }
 
-            for (const auto& entry : fs::directory_iterator(config_.feeds_dir)) {
+            for (const auto& entry : found ? fs::directory_iterator(config_.feeds_dir)
+                                           : fs::directory_iterator()) {
                 if (!entry.is_regular_file()) continue;
                 std::string ext = entry.path().extension().string();
                 std::transform(ext.begin(), ext.end(), ext.begin(), seahorse_ascii_tolower);

@@ -6,6 +6,7 @@
 //   * quarantine needs a device id.
 //   * A refused action is logged, recorded with success = false, and leaves
 //     the blocklist and the quarantine set unchanged.
+//   * webhook and script are not implemented and never count as done.
 #include "test_util.h"
 #include "incident_response.h"
 
@@ -22,6 +23,15 @@ struct IrRun {
     std::set<int32_t> quarantined;
 };
 
+// The default is a dry run, in which nothing is applied.
+static seahorse::IrGuardrailConfig live_guardrails() {
+    seahorse::IrGuardrailConfig live;
+    live.dry_run = false;
+    live.allowlist = "192.0.2.1";
+    live.max_actions = 1000;
+    return live;
+}
+
 // Runs the incidents through an engine with one extra playbook that matches
 // source "unit" at any severity. The incidents are "low", below every default
 // playbook, so only that playbook acts.
@@ -32,11 +42,7 @@ static IrRun run(const std::vector<Incident>& incs) {
         std::lock_guard<std::mutex> lock(mu);
         out.log.push_back(m);
     });
-    seahorse::IrGuardrailConfig live;
-    live.dry_run = false;
-    live.allowlist = "192.0.2.1";
-    live.max_actions = 1000;
-    ir.set_guardrails(live);
+    ir.set_guardrails(live_guardrails());
     PlaybookRule pb;
     pb.name = "unit_contain";
     pb.match_source = "unit";
@@ -143,6 +149,42 @@ int main() {
 
     CHECK(r.blocks.size() == 1);
     CHECK(blocked(r, "198.51.100.66"));
+
+    // ---- Webhook and script do nothing, and say so ---------------------------
+    {
+        const std::string secret = "https://hooks.example/T000/SECRET";
+        std::mutex mu;
+        std::vector<std::string> log;
+        IncidentResponseEngine ir([&](int, const std::string& m) {
+            std::lock_guard<std::mutex> lock(mu);
+            log.push_back(m);
+        });
+        ir.set_guardrails(live_guardrails());
+        ir.set_webhook_url(secret);
+        ir.set_script_dir("scripts");
+        PlaybookRule pb;
+        pb.name = "unit_notify";
+        pb.match_source = "unit";
+        pb.actions.push_back({ActionType::ACT_WEBHOOK, "", "", 0});
+        pb.actions.push_back({ActionType::ACT_SCRIPT, "contain.sh", "", 0});
+        ir.add_rule(pb);
+        ir.start();
+        ir.report_incident(unit_incident(1, "203.0.113.7"));
+        ir.stop();
+        const auto recorded = ir.get_recent_actions(10);
+        CHECK(recorded.size() == 2);
+        for (const auto& a : recorded) {
+            CHECK(!a.success);
+            CHECK(a.detail.find("not implemented") != std::string::npos);
+            CHECK(a.target.find("SECRET") == std::string::npos);
+            CHECK(a.detail.find("SECRET") == std::string::npos);
+        }
+        CHECK(log.size() == 2);
+        for (const auto& l : log) {
+            CHECK(l.find("not implemented") != std::string::npos);
+            CHECK(l.find("SECRET") == std::string::npos);
+        }
+    }
 
     TEST_MAIN_RETURN();
 }

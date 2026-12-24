@@ -91,6 +91,7 @@ using SOCKET = int;
 #include "sigma_ingest.h"         // v5.2 groundwork: Sigma YAML subset on ingest
 #include "chimera_ingest.h"       // v5.2: Chimera deception events (off by default)
 #include "syslog_ingestor.h"      // TLS syslog listener (TCP 6514, off by default)
+#include "syslog_hits.h"          // Rule hits from syslog: alerts and server log
 
 // =============================================================================
 // GLOBAL CONTROL
@@ -1701,6 +1702,7 @@ int main(int argc, char* argv[]) {
         auto slog = [](const std::string& m) {
             if (!logger) return;
             const bool warn = m.find("skipped") != std::string::npos
+                           || m.find("warning") != std::string::npos
                            || m.find("failed") != std::string::npos
                            || m.find("empty") != std::string::npos;
             logger->log(warn ? AsyncLogger::WARN : AsyncLogger::INFO, m);
@@ -1886,6 +1888,10 @@ int main(int argc, char* argv[]) {
                 [](int level, const std::string& msg) {
                     if (logger) logger->log(static_cast<AsyncLogger::Level>(level), msg);
                 });
+            if (!conf.get("ir_webhook_url", "").empty())
+                logger->log(AsyncLogger::WARN,
+                    "Incident Response: ir_webhook_url is set, but webhooks are not implemented; "
+                    "nothing is sent to it.");
             ir_engine->set_webhook_url(conf.get("ir_webhook_url", ""));
             ir_engine->set_script_dir(conf.get("ir_script_dir", "scripts"));
 
@@ -2598,10 +2604,12 @@ int main(int argc, char* argv[]) {
                         "syslog: enabled but syslog_tls_cert or syslog_tls_key is empty; listener not started");
                 } else {
                     g_syslog_ctx = seahorse::syslog::create_syslog_tls_context(
-                        syslog_cert, syslog_key, conf.get("ca_path", "ca.crt"));
+                        syslog_cert, syslog_key, conf.get("ca_path", "ca.crt"),
+                        conf.get("crl_path", ""));
                     if (!g_syslog_ctx) {
                         logger->log(AsyncLogger::ERROR_LOG,
-                            "syslog: failed to load the listener certificate; listener not started");
+                            "syslog: failed to load the listener certificate, its key, ca_path or crl_path; "
+                            "listener not started");
                     } else {
                         g_syslog = std::make_unique<seahorse::syslog::SyslogIngestor>(
                             [](const seahorse::syslog::SyslogEvent& ev) {
@@ -2611,6 +2619,11 @@ int main(int argc, char* argv[]) {
                                 const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch()).count();
                                 const char* ip = ev.peer_ip.c_str();
+                                seahorse::syslog::report_syslog_hits(ev, sec_events, alert_engine.get(),
+                                    [](const std::string& severity, const std::string& line) {
+                                        if (logger) logger->log(severity == "critical"
+                                            ? AsyncLogger::ERROR_LOG : AsyncLogger::WARN, line);
+                                    });
                                 for (const auto& sec : sec_events) {
                                     if (pg_store) {
                                         pg_store->insert_security_event(

@@ -453,7 +453,7 @@ contain a `#`.
 | `server_crt` | `certs/server.crt` | Server TLS certificate |
 | `server_key` | `certs/server.key` | Server TLS private key |
 | `ca_path` | `certs/ca.crt` | CA certificate for client verification |
-| `crl_path` | *(empty)* | PEM CRL under `server/certs/`, readable by the service user. Empty skips checking. If set, startup fails when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days) by writing a temporary file in the same directory and renaming it onto `crl.pem`. |
+| `crl_path` | *(empty)* | PEM CRL under `server/certs/`, readable by the service user. Empty skips checking. If set, startup fails when the file cannot be loaded. The file is re-read on each handshake. Replace it before `nextUpdate` (30 days) by writing a temporary file in the same directory and renaming it onto `crl.pem`. It covers the agent port and the syslog listener (7.15). |
 | `mtls_device_bind` | `enforce` (shipped value). The same value is used when the key is absent or unrecognised. Only `enforce`, `warn`, and `off` are accepted. | Bind payload `device_id` to the client cert. `enforce` drops mismatches and certs with no device id. `warn` and `off` are explicit opt-outs for a fleet that is still reissuing certificates: both log a startup WARN that binding is not enforced. A certificate that is not bound is logged at WARN when the connection opens (CN and peer address). `warn` still ingests and logs every unbound claim. `off` trusts the payload. Set the key back to `enforce` after reissue. |
 
 #### Phase 3: Wire authentication
@@ -493,7 +493,7 @@ contain a `#`.
 | Key | Default | Description |
 |---|---|---|
 | `threat_intel_enabled` | `true` | Enable IoC feed matching |
-| `feeds_dir` | `feeds` | Directory containing CSV feed files |
+| `feeds_dir` | `feeds` | Directory containing CSV feed files. A relative path is relative to the server's working directory. A directory that does not exist is reported at WARN with its full path and is not created |
 | `feeds_reload_interval_s` | `300` | Reload interval in seconds |
 
 #### Phase 6: FIM (Server-side)
@@ -519,8 +519,8 @@ contain a `#`.
 | Key | Default | Description |
 |---|---|---|
 | `ir_enabled` | `true` | Enable automated incident response |
-| `ir_webhook_url` | _(empty)_ | Webhook URL for notifications |
-| `ir_script_dir` | `scripts` | Directory for response scripts |
+| `ir_webhook_url` | _(empty)_ | **Not wired.** Nothing is ever sent to it; the server warns at start-up when it is set |
+| `ir_script_dir` | `scripts` | **Not wired.** No script is ever run |
 | `ir_dry_run` | `true` | Evaluate and audit actions without blocking or quarantining anything |
 | `ir_allowlist` | _(empty)_ | Comma-separated IPs and CIDRs that are never blocked. Required before dry run can be turned off |
 | `ir_protected_devices` | _(empty)_ | Comma-separated device ids that are never quarantined |
@@ -869,8 +869,8 @@ Every connecting agent is automatically registered in the device inventory. The 
 
 Four specialized analyzers examine log content for advanced network threats:
 
-- **DNS Analysis:** DGA domain detection (entropy + consonant ratio), DNS tunneling (subdomain depth), suspicious TLDs.
-- **Protocol Anomaly:** Unusual HTTP methods, suspicious user agents, base64 payloads in URLs.
+- **DNS Analysis:** DGA domain detection (entropy + consonant ratio), DNS tunneling (subdomain depth), suspicious TLDs. Names are taken from the query logs of BIND (`query: name`), dnsmasq (`query[A] name`) and unbound with `log-queries` (`info: address name. A IN`), and from text such as `DNS query for name` or `lookup name`. Reverse lookups (`in-addr.arpa`, `ip6.arpa`) are ignored, and so is the reversed address in front of a blocklist name.
+- **Protocol Anomaly:** Unusual HTTP methods, suspicious user agents, base64 payloads in URLs (a query parameter, `?name=` or `&name=`, with at least 40 base64 characters).
 - **Connection Tracking:** SYN flood detection, RST storm identification.
 - **Entropy Analysis:** Shannon entropy calculation to detect encrypted C2 channels.
 
@@ -921,7 +921,13 @@ Correlated incidents are assigned IDs, tracked as active/resolved, and available
 
 `syslog_listener_enabled` defaults to false. While it is false the server does not open TCP 6514. When it is true, the server accepts RFC 5424 on that port with mutual TLS (TLS 1.2 or newer, a client certificate from `ca_path`). The bind address defaults to `127.0.0.1`. A different address is refused unless `syslog_allow_remote` is true. Frames are RFC 6587 octet counting, with a newline-terminated frame accepted as a fallback. A frame over 64 KiB closes the connection. Each connection is limited to `syslog_max_events_per_sec` (default 500) and to `syslog_max_connections` (default 16).
 
-The device id is taken from the collector certificate (`device-<id>.agent.seahorse`, `urn:seahorse:device:<id>`, or CN `device-<id>`). `syslog_device_id` (default 9000) is used only when that certificate has no device id. A certificate with an ambiguous or invalid device id is rejected. The hostname and app-name in the syslog header are stored as message fields and are not the device identity. Collector connections run on their own threads, capped by `syslog_max_connections`, and a handshake that does not finish is closed after 10 seconds. They do not use the agent thread pool.
+The device id is taken from the collector certificate (`device-<id>.agent.seahorse`, `urn:seahorse:device:<id>`, or CN `device-<id>`). `syslog_device_id` (default 9000) is used only when that certificate has no device id. A certificate with an ambiguous or invalid device id is rejected. The hostname and app-name in the syslog header are stored as message fields and are not the device identity. Collector connections run on their own threads and do not use the agent thread pool. A connection counts towards `syslog_max_connections` once its certificate was accepted. Before that it has 10 seconds in total to finish the handshake, however slowly it sends, and at most 32 connections can be in that state at a time; both limits are fixed. A connection over either limit is closed, logged, and counted in `syslog_refused_connections`.
+
+The built-in rules and rules.conf are applied to each message. A hit is stored as a security event, feeds the correlation engine, and counts towards the alert thresholds under the collector's device id, so appliances behind one collector share a count. High and critical hits are also written to the server log. A hit does not start incident response by itself: the only address and device id the server has are the collector's, and `critical_response` would block and quarantine the collector.
+
+When `crl_path` is set it applies to this listener too: a collector with a revoked certificate is refused, and as on the agent port every collector is refused once the CRL is past its `nextUpdate`. The CRL is checked when a collector connects, not while it stays connected. The listener does not start without a usable CRL.
+
+A connection that delivers no complete message for 120 seconds is closed, and the server log says so. A collector that keeps sending stays connected; one that is quiet for longer has to reconnect before it sends again.
 
 UDP 514 and the CEF/LEEF forwarder are not started.
 
@@ -933,7 +939,7 @@ UDP 514 and the CEF/LEEF forwarder are not started.
 | `syslog_allow_remote` | `false` | Allow a non-loopback bind |
 | `syslog_tls_cert` | `certs/syslog.crt` | Listener certificate |
 | `syslog_tls_key` | `certs/syslog.key` | Listener private key |
-| `syslog_max_connections` | `16` | Simultaneous collectors |
+| `syslog_max_connections` | `16` | Simultaneous collectors (connections with an accepted certificate) |
 | `syslog_max_events_per_sec` | `500` | Per connection; extra messages are counted and dropped |
 | `syslog_device_id` | `9000` | Fallback only when the certificate has no device id |
 

@@ -22,13 +22,20 @@
 //   - Case-insensitive equals / contains / startswith / endswith
 //   - `|re` is ECMAScript, case-sensitive, compiled at load (bad patterns skip
 //     the rule)
+//   - Sigma escapes outside `|re`: `\*` and `\?` are the plain characters, `\\`
+//     is one backslash, and any other backslash stands for itself
 //
 // Not supported (honest subset -- see the PR draft):
 //   - Anchors, aliases, merge keys, folded (`>`) / literal (`|`) scalars
 //   - Tabs for indent, modifier chains (`|contains|all`), `|cidr`,
 //     `|base64offset`, `|wide`, `|all`, `|re|i`, fieldref
-//   - Aggregations (count, near, timeframe), correlation, wildcards other
-//     than a trailing `*` on `1 of` / `all of` names
+//   - Aggregations (count, near, timeframe), correlation
+//   - Wildcards: an unescaped `*` or `?` in a value skips the rule. Only the
+//     names after `1 of` / `all of` may end in `*`
+//   - Inline lists and maps (`[a, b]`, `{a: b}`) in a selection skip the rule;
+//     a quoted value may start with a bracket
+//   - Several rules in one file: `---` does not separate them. Only one is
+//     loaded, with a warning
 //   - Logsource filtering at evaluate time (logsource is stored, not applied)
 //   - Auto-reload threads (start_auto_reload is a documented no-op)
 // Live wiring: server.cpp loads this via SigmaPipeline when sigma_enabled
@@ -151,6 +158,7 @@ inline bool ci_ends(const std::string& hay, const std::string& needle) {
 struct YamlVal {
     enum Type { kNull, kScalar, kList, kMap } type = kNull;
     std::string scalar;
+    bool flow = false;          // unquoted scalar starting with '[' or '{'
     std::vector<YamlVal> list;
     std::vector<std::pair<std::string, YamlVal>> map;
 
@@ -266,7 +274,9 @@ inline YamlVal parse_node(const std::vector<Line>& ls, size_t& i, int base);
 inline YamlVal parse_scalar(const std::string& s, int lineno) {
     YamlVal v;
     v.type = YamlVal::kScalar;
-    v.scalar = unquote(trim(s), lineno);
+    const std::string text = trim(s);
+    v.flow = !text.empty() && (text[0] == '[' || text[0] == '{');
+    v.scalar = unquote(text, lineno);
     return v;
 }
 
@@ -409,6 +419,22 @@ inline YamlVal parse_node(const std::vector<Line>& ls, size_t& i, int base) {
     return parse_map(ls, i, base);
 }
 
+// lex_lines() drops the `---` lines, so several documents run together into one
+// mapping, in which the first value of a key wins.
+inline bool has_several_docs(const std::string& src) {
+    std::istringstream in(src);
+    std::string line;
+    bool content = false, separator = false;
+    while (std::getline(in, line)) {
+        line = strip_comment(line);
+        if (line.empty()) continue;
+        if (line == "---") separator = content;
+        else if (separator) return true;
+        else if (line != "...") content = true;
+    }
+    return false;
+}
+
 inline std::vector<YamlVal> parse_yaml_docs(const std::string& src) {
     auto ls = lex_lines(src);
     std::vector<YamlVal> docs;
@@ -467,13 +493,52 @@ inline bool parse_modifier(const std::string& raw_key, std::string& field, Match
     return true;
 }
 
+inline bool usable_scalar(const YamlVal& v, std::string& err) {
+    if (v.scalar.size() > kMaxPatternBytes) {
+        err = "pattern exceeds 4 KiB cap";
+        return false;
+    }
+    if (v.flow) {
+        err = "inline lists and maps are not supported: " + v.scalar.substr(0, 80)
+            + " (write one item per line, or quote the value if the bracket belongs to it)";
+        return false;
+    }
+    return true;
+}
+
+// Resolves the Sigma escapes of a plain (not |re) value. False when the value
+// has a wildcard: matching it as text would load a rule that never fires.
+inline bool plain_value(std::string& value, std::string& err) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '\\' && i + 1 < value.size()
+            && (value[i + 1] == '*' || value[i + 1] == '?' || value[i + 1] == '\\')) {
+            out.push_back(value[++i]);
+        } else if (c == '*' || c == '?') {
+            err = "wildcards are not supported: " + value.substr(0, 80)
+                + " (use |contains, |startswith or |endswith, or write \\" + std::string(1, c)
+                + " for a plain " + std::string(1, c) + ")";
+            return false;
+        } else {
+            out.push_back(c);
+        }
+    }
+    value = std::move(out);
+    return true;
+}
+
+inline bool plain_values(std::vector<std::string>& values, std::string& err) {
+    for (auto& value : values)
+        if (!plain_value(value, err)) return false;
+    return true;
+}
+
 inline std::vector<std::string> collect_scalars(const YamlVal& v, int lineno, std::string& err) {
     std::vector<std::string> out;
     if (v.type == YamlVal::kScalar) {
-        if (v.scalar.size() > kMaxPatternBytes) {
-            err = "pattern exceeds 4 KiB cap";
-            return {};
-        }
+        if (!usable_scalar(v, err)) return {};
         out.push_back(v.scalar);
         return out;
     }
@@ -483,10 +548,7 @@ inline std::vector<std::string> collect_scalars(const YamlVal& v, int lineno, st
                 err = "selection lists must be scalars";
                 return {};
             }
-            if (item.scalar.size() > kMaxPatternBytes) {
-                err = "pattern exceeds 4 KiB cap";
-                return {};
-            }
+            if (!usable_scalar(item, err)) return {};
             out.push_back(item.scalar);
         }
         return out;
@@ -507,7 +569,7 @@ inline bool compile_selection(const std::string& name, const YamlVal& v,
         if (all_scalar) {
             out.keyword_mode = true;
             out.keywords = collect_scalars(v, lineno, err);
-            return err.empty();
+            return err.empty() && plain_values(out.keywords, err);
         }
         err = "keyword selections must be a list of strings";
         return false;
@@ -532,6 +594,7 @@ inline bool compile_selection(const std::string& name, const YamlVal& v,
                     }
                 }
             } else {
+                if (!plain_values(vals, err)) return false;
                 fm.values = std::move(vals);
             }
             out.fields.push_back(std::move(fm));
@@ -540,12 +603,8 @@ inline bool compile_selection(const std::string& name, const YamlVal& v,
     }
     if (v.type == YamlVal::kScalar) {
         out.keyword_mode = true;
-        if (v.scalar.size() > kMaxPatternBytes) {
-            err = "pattern exceeds 4 KiB cap";
-            return false;
-        }
-        out.keywords.push_back(v.scalar);
-        return true;
+        out.keywords = collect_scalars(v, lineno, err);
+        return err.empty() && plain_values(out.keywords, err);
     }
     err = "selection must be a map or a list";
     return false;
@@ -815,7 +874,127 @@ inline bool cond_eval(const CondNode& n, const std::vector<char>& hit,
     return false;
 }
 
-inline bool compile_rule_doc(const YamlVal& doc, CompiledRule& out, std::string& err) {
+// ---- what the live path can evaluate ----------------------------------------
+// The server hands the engine the raw log line and no fields, so a selection
+// on any other field is always false there. Under a `not` that means the
+// exclusion is never applied and the rule fires on what it should leave out.
+
+inline bool raw_only_field(const std::string& field_lc) {
+    return field_lc.empty() || field_lc == "_raw" || field_lc == "message";
+}
+
+struct RawSupport {
+    bool can_match = false;
+    std::vector<std::string> dead_exclusions;  // names under a `not`
+    std::vector<std::string> missing;          // why: fields, undefined names
+};
+
+inline void add_once(std::vector<std::string>& v, const std::string& s) {
+    if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
+}
+
+class RawSupportCheck {
+public:
+    explicit RawSupportCheck(const std::vector<Selection>& sels) : sels_(sels) {}
+
+    RawSupport run(const CondNode& cond) {
+        out_.can_match = can(cond, true);
+        note_dead(cond, false);
+        return out_;
+    }
+
+private:
+    const std::vector<Selection>& sels_;
+    RawSupport out_;
+
+    static bool alive(const Selection& sel) {
+        if (sel.keyword_mode) return !sel.keywords.empty();
+        if (sel.fields.empty()) return false;
+        for (const auto& fm : sel.fields)
+            if (!raw_only_field(fm.field)) return false;
+        return true;
+    }
+
+    std::vector<const Selection*> named(const CondNode& n) const {
+        std::vector<const Selection*> hit;
+        for (const auto& sel : sels_)
+            if (n.them || (n.prefix ? ci_starts(sel.name, n.name) : sel.name == n.name))
+                hit.push_back(&sel);
+        return hit;
+    }
+
+    // Whether some raw line can make this node evaluate to `want`.
+    bool can(const CondNode& n, bool want) const {
+        switch (n.kind) {
+        case CondNode::LitTrue:  return want;
+        case CondNode::LitFalse: return !want;
+        case CondNode::Not:
+            return n.kids.empty() ? !want : can(n.kids[0], !want);
+        case CondNode::And:
+        case CondNode::Or: {
+            const bool every = (n.kind == CondNode::And) == want;
+            for (const auto& kid : n.kids)
+                if (can(kid, want) != every) return !every;
+            return every;
+        }
+        case CondNode::Sel:
+        case CondNode::OneOf:
+        case CondNode::AllOf: {
+            if (!want) return true;
+            const auto hit = named(n);
+            size_t live = 0;
+            for (const auto* sel : hit) if (alive(*sel)) ++live;
+            return n.kind == CondNode::AllOf ? (live > 0 && live == hit.size()) : live > 0;
+        }
+        }
+        return false;
+    }
+
+    void note_dead(const CondNode& n, bool negated) {
+        if (n.kind == CondNode::Not) negated = !negated;
+        for (const auto& kid : n.kids) note_dead(kid, negated);
+        if (n.kind != CondNode::Sel && n.kind != CondNode::OneOf && n.kind != CondNode::AllOf)
+            return;
+        const auto hit = named(n);
+        if (hit.empty()) {
+            const std::string name = n.them ? "them" : n.name + (n.prefix ? "*" : "");
+            add_once(out_.missing, "no selection is named '" + name + "'");
+            if (negated) add_once(out_.dead_exclusions, name);
+        }
+        for (const auto* sel : hit) {
+            if (alive(*sel)) continue;
+            for (const auto& fm : sel->fields)
+                if (!raw_only_field(fm.field))
+                    add_once(out_.missing, "the server does not supply the field '" + fm.field + "'");
+            if (sel->fields.empty()) add_once(out_.missing, "selection '" + sel->name + "' is empty");
+            if (negated) add_once(out_.dead_exclusions, sel->name);
+        }
+    }
+};
+
+inline std::string join(const std::vector<std::string>& v, const char* sep) {
+    std::string out;
+    for (const auto& s : v) {
+        if (!out.empty()) out += sep;
+        out += s;
+    }
+    return out;
+}
+
+// Empty when every part of the rule can be evaluated from the raw line.
+inline std::string raw_support_warning(const RawSupport& s) {
+    if (s.missing.empty()) return {};
+    const std::string why = join(s.missing, "; ");
+    if (!s.can_match) return "can never match: " + why;
+    if (!s.dead_exclusions.empty())
+        return "fires more often than it should, because the exclusion '"
+            + join(s.dead_exclusions, "', '") + "' is never applied: " + why;
+    return "can match only in part: " + why;
+}
+
+// `note` is set when the rule loads but one of its keys was not usable.
+inline bool compile_rule_doc(const YamlVal& doc, CompiledRule& out, std::string& err,
+                             std::string& note) {
     if (doc.type != YamlVal::kMap) {
         err = "rule document must be a mapping";
         return false;
@@ -826,8 +1005,16 @@ inline bool compile_rule_doc(const YamlVal& doc, CompiledRule& out, std::string&
     }
     out.meta.title = doc.map_str("title");
     out.meta.id    = doc.map_str("id");
-    out.meta.level = doc.map_str("level");
-    if (out.meta.level.empty()) out.meta.level = "medium";
+    out.meta.level = to_lower(doc.map_str("level"));
+    if (out.meta.level.empty()) {
+        out.meta.level = "medium";
+    } else if (out.meta.level != "informational" && out.meta.level != "low"
+               && out.meta.level != "medium" && out.meta.level != "high"
+               && out.meta.level != "critical") {
+        note = "unknown level '" + doc.map_str("level").substr(0, 40)
+            + "' (use informational, low, medium, high or critical); medium is used";
+        out.meta.level = "medium";
+    }
     if (const YamlVal* ls = doc.map_get("logsource")) {
         if (ls->type == YamlVal::kScalar) out.meta.logsource = ls->scalar;
         else if (ls->type == YamlVal::kMap) {
@@ -874,6 +1061,12 @@ inline bool compile_rule_doc(const YamlVal& doc, CompiledRule& out, std::string&
     out.meta.condition = cond_text;
     if (!compile_condition(cond_text, out.cond, err)) return false;
     return true;
+}
+
+// Names a rule in a log line.
+inline std::string rule_label(const SigmaRule& meta) {
+    const std::string& name = meta.title.empty() ? meta.id : meta.title;
+    return name.empty() ? std::string() : "rule '" + name + "': ";
 }
 
 } // namespace detail
@@ -966,10 +1159,26 @@ public:
         return errors_;
     }
 
+    // Rules that did load, but with a level that is not one, or that do not do
+    // all they say when the event is a raw line without fields, which is what
+    // the server supplies.
+    std::vector<LoadError> warnings() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return warnings_;
+    }
+
+    // Rules that can match such an event.
+    size_t raw_matchable_count() const {
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        return raw_matchable_;
+    }
+
     void clear() {
         std::unique_lock<std::shared_mutex> lock(mu_);
         rules_.clear();
         errors_.clear();
+        warnings_.clear();
+        raw_matchable_ = 0;
     }
 
     static std::vector<SigmaRule> parse_file(const std::filesystem::path& p) {
@@ -1005,6 +1214,9 @@ private:
         size_t added = 0;
         try {
             auto docs = detail::parse_yaml_docs(yaml);
+            if (detail::has_several_docs(yaml))
+                warnings_.push_back({origin, "holds several rules separated by '---', but only one"
+                                     " can be loaded; put each rule in its own file", 0});
             for (const auto& doc : docs) {
                 if (rules_.size() >= detail::kMaxRules) {
                     errors_.push_back({origin, "rule cap (10000) reached", 0});
@@ -1012,12 +1224,20 @@ private:
                 }
                 detail::CompiledRule cr;
                 std::string err;
-                if (!detail::compile_rule_doc(doc, cr, err)) {
-                    errors_.push_back({origin, err, 0});
+                std::string note;
+                if (!detail::compile_rule_doc(doc, cr, err, note)) {
+                    errors_.push_back({origin, detail::rule_label(cr.meta) + err, 0});
                     continue;
                 }
                 if (cr.meta.id.empty())
                     cr.meta.id = origin + "#" + std::to_string(rules_.size());
+                if (!note.empty())
+                    warnings_.push_back({origin, detail::rule_label(cr.meta) + note, 0});
+                const auto support = detail::RawSupportCheck(cr.selections).run(cr.cond);
+                const std::string warning = detail::raw_support_warning(support);
+                if (!warning.empty())
+                    warnings_.push_back({origin, detail::rule_label(cr.meta) + warning, 0});
+                if (support.can_match) ++raw_matchable_;
                 rules_.push_back(std::move(cr));
                 ++added;
             }
@@ -1032,6 +1252,8 @@ private:
     mutable std::shared_mutex mu_;
     std::vector<detail::CompiledRule> rules_;
     std::vector<LoadError> errors_;
+    std::vector<LoadError> warnings_;
+    size_t raw_matchable_ = 0;
 };
 
 } // namespace seahorse::sigma

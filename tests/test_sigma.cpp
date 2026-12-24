@@ -287,6 +287,59 @@ int main() {
         CHECK(eng.evaluate(ev, 0).empty());
     }
 
+    // Values the matcher would only ever compare as text. They used to load
+    // and never match; now the rule is skipped and the message names it.
+    {
+        struct Case { const char* what; const char* detection; const char* reason; };
+        const Case cases[] = {
+            {"keyword *",       "  s:\n    - '*evil*-enc*'\n",             "wildcards are not supported"},
+            {"keyword ?",       "  s:\n    - 'evil.ex?'\n",                "wildcards are not supported"},
+            {"single keyword",  "  s: 'evil*'\n",                          "wildcards are not supported"},
+            {"field value",     "  s:\n    Image: 'C:\\\\*\\evil.exe'\n", "wildcards are not supported"},
+            {"modifier value",  "  s:\n    _raw|contains: 'evil*-enc'\n",  "wildcards are not supported"},
+            {"escaped slash",   "  s:\n    - 'C:\\\\*'\n",                "wildcards are not supported"},
+            {"one of a list",   "  s:\n    - 'evil.exe'\n    - 'x?y'\n",   "wildcards are not supported"},
+            {"inline list",     "  s: ['evil.exe', 'other']\n",            "inline lists and maps"},
+            {"inline list item", "  s:\n    - [evil.exe, other]\n",         "inline lists and maps"},
+            {"inline field list", "  s:\n    _raw|contains: ['evil', 'x']\n", "inline lists and maps"},
+            {"inline re list",  "  s:\n    _raw|re: ['ev.l']\n",           "inline lists and maps"},
+            {"inline map",      "  s: {_raw: evil.exe}\n",                 "inline lists and maps"},
+        };
+        for (const auto& c : cases) {
+            SigmaEngine eng;
+            const size_t n = eng.load_yaml(std::string("title: Case rule\nid: t-case\ndetection:\n")
+                                           + c.detection + "  condition: s\n");
+            const auto errs = eng.errors();
+            const bool ok = n == 0 && errs.size() == 1
+                && errs[0].message.find("rule 'Case rule': ") == 0
+                && errs[0].message.find(c.reason) != std::string::npos;
+            if (!ok) std::printf("    case: %s\n", c.what);
+            CHECK(ok);
+        }
+    }
+
+    // What stays allowed: escaped wildcards, quoted brackets, anything in |re.
+    {
+        struct Case { const char* what; const char* detection; const char* hit; const char* miss; };
+        const Case cases[] = {
+            {"escaped star",    "  s:\n    - 'rm \\*.log'\n",      "sh: rm *.log",    "sh: rm a.log"},
+            {"escaped mark",    "  s:\n    - 'what\\?'\n",         "say what?",       "say whatever"},
+            {"double quotes",   "  s:\n    - \"rm \\\\*.log\"\n",  "sh: rm *.log",    "sh: rm \\*.log"},
+            {"backslashes",     "  s:\n    - 'C:\\Temp\\\\x'\n",  "at C:\\Temp\\x",  "at C:/Temp/x"},
+            {"quoted bracket",  "  s:\n    - '[sudo] password'\n", "pam: [sudo] password for bob", "pam: sudo password"},
+            {"regex",           "  s:\n    _raw|re: '[ab]+c?.*z$'\n", "xx abz",       "xx abq"},
+        };
+        for (const auto& c : cases) {
+            SigmaEngine eng;
+            const size_t n = eng.load_yaml(std::string("title: t\nid: t-ok\ndetection:\n")
+                                           + c.detection + "  condition: s\n");
+            const bool ok = n == 1 && eng.evaluate(c.hit, 0).size() == 1
+                && eng.evaluate(c.miss, 0).empty();
+            if (!ok) std::printf("    case: %s\n", c.what);
+            CHECK(ok);
+        }
+    }
+
     // load_directory: sample pack + existing keyword samples.
     {
 #ifndef SEAHORSE_SOURCE_DIR
@@ -337,6 +390,9 @@ int main() {
             CHECK(eng.errors().empty());
             CHECK(!eng.evaluate(
                 "powershell.exe -EncodedCommand SQBFAFgA", 0).empty());
+            // The cron rule lists five literal asterisks.
+            CHECK(eng.evaluate("sh -c echo '* * * * * root /opt/x' > /opt/c", 0).size() == 1);
+            CHECK(eng.evaluate("sh -c echo 'a b c d e root /opt/x' > /opt/c", 0).empty());
         }
     }
 

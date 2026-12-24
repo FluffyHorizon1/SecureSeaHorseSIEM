@@ -242,5 +242,23 @@ int main() {
         CHECK(mentions(log, ":3", "bananas"));
     }
 
+    // 6. A configured path that does not exist is reported, with the full
+    //    path; an empty rules_file means there are no custom rules.
+    {
+        std::vector<std::string> log;
+        const auto collect = [&log](const std::string& m) { log.push_back(m); };
+        RegexEngine missing("no-such-dir/rules.conf", collect);
+        for (const auto& m : log) std::printf("    log: %s\n", m.c_str());
+        CHECK(log.size() == 1);
+        CHECK(mentions(log, "rules_file not found",
+                       (std::filesystem::current_path() / "no-such-dir" / "rules.conf").string()));
+        CHECK(missing.user_rules_loaded() == 0);
+        CHECK(missing.rule_count() == missing.builtin_count());
+
+        log.clear();
+        RegexEngine none("", collect);
+        CHECK(log.empty());
+    }
+
     TEST_MAIN_RETURN();
 }

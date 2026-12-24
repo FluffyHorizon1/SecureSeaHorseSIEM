@@ -16,6 +16,9 @@ domain | evil-update.example | critical | C2 domain          | T1071.001 | c2
 ```
 
 - `type` and `value` are required; `severity` defaults to `high`.
+- `severity` is `low`, `medium`, `high` or `critical`, in upper or lower case.
+  Anything else is loaded as `high`, with a warning in the server log that
+  names the line (the first 10 per file, then a count).
 - A line whose first non-blank character is `#` is a comment. A `#`
   anywhere else is part of the field (a URL fragment, a description), so a
   line cannot end with a trailing comment.

@@ -135,9 +135,23 @@ public:
                                                     const std::string& ip) const
     {
         std::vector<NetworkFinding> all;
-        // Pattern: DNS query for <domain>, query[A]: <domain>, lookup <domain>
+        // What may stand before the name, in this order:
+        //   query[A] <domain> from ...     dnsmasq; a record type in brackets
+        //   DNS query for <domain>         only with "DNS": "query for" and a
+        //                                  dotted name also occur in sentences
+        //   info: <ip> <domain>. A IN      unbound with log-queries
+        //   query: <domain>, lookup <domain>, DNS <domain>
+        // The unbound form has no keyword, so all of it has to be there: the
+        // trailing dot, a record type and the class.
+        static const std::string type =
+            "(?:a|aaaa|any|axfr|caa|cert|cname|dname|dnskey|ds|hinfo|https|ixfr|key|loc|mx|naptr|"
+            "ns|nsec3?|nsec3param|null|opt|ptr|rrsig|sig|soa|spf|srv|sshfp|svcb|tlsa|txt|type=?\\d+)";
         static const std::regex dns_rx(
-            R"((?:query|lookup|resolve[ds]?|DNS)[^a-z]*([a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+))",
+            R"((?:query\[)" + type + R"(\][\s:]+|)"
+            R"(\bdns\s+(?:query|lookup|request)\s+for\s+|)"
+            R"(\binfo:\s+[0-9a-f.:]+\s+(?=\S+\.\s+)" + type + R"(\s+IN\b)|)"
+            R"((?:query|lookup|resolve[ds]?|DNS)[^a-z]*)"
+            R"()([a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)+))",
             std::regex_constants::optimize | std::regex_constants::icase);
 
         std::sregex_iterator it(log.begin(), log.end(), dns_rx);
@@ -148,7 +162,11 @@ public:
             std::string domain = (*it)[1].str();
             if (seen.count(domain)) continue;
             seen.insert(domain);
-            auto findings = analyze_query(domain, device_id, ip);
+            // Reverse lookups have one label per octet or nibble and would all
+            // look like tunnelling.
+            if (is_reverse_name(domain)) continue;
+            auto findings = analyze_query(without_reversed_address(domain), device_id, ip);
+            for (auto& f : findings) f.indicator = domain;
             all.insert(all.end(), findings.begin(), findings.end());
         }
         return all;
@@ -186,6 +204,26 @@ private:
             }
         }
         return alpha > 0 ? static_cast<double>(consonants) / alpha : 0.0;
+    }
+
+    static bool is_reverse_name(const std::string& domain) {
+        std::string lower = domain;
+        std::transform(lower.begin(), lower.end(), lower.begin(), seahorse_ascii_tolower);
+        for (const std::string zone : {"in-addr.arpa", "ip6.arpa"})
+            if (lower.size() >= zone.size()
+                && lower.compare(lower.size() - zone.size(), zone.size(), zone) == 0) return true;
+        return false;
+    }
+
+    // A mail server asks a blocklist for the client's reversed address in front
+    // of the list's own name: 9.2.0.192.bl.example.org, or 32 single hex digits
+    // for IPv6. Those labels are not tunnelling; the rest is still checked.
+    static std::string without_reversed_address(const std::string& domain) {
+        static const std::regex address_rx(
+            R"(^(?:(?:[0-9a-f]\.){32}|(?:[0-9]{1,3}\.){4})(?=[^.]+\.))",
+            std::regex_constants::optimize | std::regex_constants::icase);
+        return std::regex_replace(domain, address_rx, "",
+                                  std::regex_constants::format_first_only);
     }
 
     static size_t count_labels(const std::string& domain) {
@@ -264,8 +302,11 @@ public:
         }
 
         // --- Base64-encoded payloads in URLs ---
+        // Only the value of a query parameter counts. A long run of these
+        // characters after any '=' is also a container id, a file path in
+        // COMMAND= or a kernel command line.
         static const std::regex b64_rx(
-            R"([?&=][A-Za-z0-9+/]{40,}={0,2})",
+            R"([?&][A-Za-z0-9_.%-]{1,64}=[A-Za-z0-9+/]{40,}={0,2})",
             std::regex_constants::optimize);
         {
             std::sregex_iterator it(log.begin(), log.end(), b64_rx);
