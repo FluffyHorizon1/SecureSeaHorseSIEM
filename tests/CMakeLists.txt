@@ -248,8 +248,12 @@ if(TARGET test_ir_guardrails)
     endif()
 endif()
 
-if(TARGET test_socket_io AND WIN32)
-    target_link_libraries(test_socket_io PRIVATE ws2_32)
+if(TARGET test_socket_io)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_socket_io PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_socket_io PRIVATE ws2_32)
+    endif()
 endif()
 
 # Runs each ingest case on a std::thread, as a server pool worker does.

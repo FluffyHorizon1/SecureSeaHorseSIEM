@@ -71,6 +71,7 @@ using SOCKET = int;
 #include "rest_server.h"          // Phase 7: REST API server
 #include "db_rest.h"              // Database result -> REST answer
 #include "socket_io.h"            // SIGPIPE / MSG_NOSIGNAL
+#include "agent_sockets.h"        // ends the agents' sessions when the server stops
 #include "mtls_identity.h"        // Cert CN/SAN -> device_id
 #include "mtls_peer.h"            // Read the verified peer certificate
 #include "rate_limiter.h"          // Login brute-force throttle
@@ -108,6 +109,7 @@ void handle_signal(int sig) {
 // GLOBAL SERVICES
 // =============================================================================
 static std::unique_ptr<AsyncLogger>        logger;
+static AgentSockets                        g_agent_sockets;
 static std::unique_ptr<PgStore>            pg_store;        // Phase 2
 static std::unique_ptr<RegexEngine>        regex_engine;    // Phase 2
 static std::unique_ptr<AlertEngine>        alert_engine;    // Phase 2
@@ -1167,7 +1169,7 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
             "TLS handshake failed (Mutual Auth required).",
             wire_auth_log_pre_handshake(peer_endpoint, peer_address));
         SSL_free(ssl);
-        closesocket(sock);
+        g_agent_sockets.close(sock);
         return;
     }
 
@@ -1446,7 +1448,7 @@ session_end:
     OPENSSL_cleanse(hmac_key, HMAC_KEY_LEN);
     SSL_shutdown(ssl);
     SSL_free(ssl);
-    closesocket(sock);
+    g_agent_sockets.close(sock);
 }
 
 // =============================================================================
@@ -2681,6 +2683,7 @@ int main(int argc, char* argv[]) {
             SOCKET c = accept(s, 0, 0);
             if (c != INVALID_SOCKET) {
                 pool.enqueue([c, ctx] {
+                    if (!g_agent_sockets.add(c)) { closesocket(c); return; }
                     SSL* ssl = SSL_new(ctx);
                     SSL_set_fd(ssl, (int)c);
                     handle_client_ssl(ssl, c);
@@ -2691,6 +2694,7 @@ int main(int argc, char* argv[]) {
         logger->log(AsyncLogger::INFO, "Shutdown signal received.");
         { std::lock_guard<std::mutex> lock(wake_mutex); g_running = false; }
         wake.notify_all();
+        g_agent_sockets.end_all();
         if (pg_store) pg_store->hurry();
         if (pg_store) {
             const size_t waiting = pg_store->backlog().rows;
