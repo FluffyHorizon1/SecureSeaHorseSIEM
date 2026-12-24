@@ -71,10 +71,16 @@ jobs:
       - name: Package server and agent
         run: |
           set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             ver="${GITHUB_REF_NAME#v}"
+            # The programs report VERSION. Only a pre-release suffix may differ.
+            if [ "${ver%%-*}" != "${version}" ]; then
+              echo "tag ${GITHUB_REF_NAME} does not match VERSION (${version})" >&2
+              exit 1
+            fi
           else
-            ver="$(tr -d '[:space:]' < VERSION)-dryrun"
+            ver="${version}-dryrun"
           fi
           echo "packaging Linux artifacts for ${ver}"
           test -x build/server/SeaHorseServer
@@ -134,10 +140,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $version = (Get-Content -Raw VERSION).Trim()
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME -replace '^v',''
+            # The program reports VERSION. Only a pre-release suffix may differ.
+            if (($ver -split '-', 2)[0] -ne $version) {
+              throw "tag $env:GITHUB_REF_NAME does not match VERSION ($version)"
+            }
           } else {
-            $ver = ((Get-Content -Raw VERSION).Trim()) + "-dryrun"
+            $ver = "$version-dryrun"
           }
           Write-Host "packaging Windows agent for $ver"
           $built = "build/client/Release"
@@ -309,6 +320,8 @@ jobs:
       - name: Create the release and upload assets
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no checkout, so gh cannot find the repository itself.
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -318,6 +331,10 @@ jobs:
 
           The Linux server, the Linux agent, and the Windows agent are attached, with SHA256SUMS, an SPDX SBOM, and cosign signature bundles. SLSA build provenance for this run is recorded with the workflow.
           EOF
-          gh release create "${tag}" dist/* \
+          flags=()
+          case "${tag}" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "${tag}" dist/* "${flags[@]}" \
             --title "SecureSeaHorse ${tag}" \
             --notes-file release-notes.md

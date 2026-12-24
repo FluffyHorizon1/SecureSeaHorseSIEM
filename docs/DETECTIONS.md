@@ -191,9 +191,11 @@ IPv4 only), and `useragent` entries. User agents are not matched: the text
 checked against feeds is an auth-log or syslog line or a Windows logon
 event, and no agent source collects the web or proxy logs where user
 agents appear.
-The shipped `feeds/` directory has that README only — **no
-indicator files ship**, so a default install matches nothing until an
-operator adds CSVs. Types: `IoCType` in the header. Machine name and OS
+Three sample files ship in `server/feeds/` (37 indicators). The Linux
+installer copies them to the directory `feeds_dir` leads to, and a build
+copies them next to the shipped `server.conf`, so a default install matches
+those samples. They show the format and are not a threat feed: an operator
+has to add real ones. User Manual §3.2 says how to switch the samples off. Types: `IoCType` in the header. Machine name and OS
 user are accepted by the API but reserved and unused.
 
 ### 2.7 File integrity monitoring
@@ -312,7 +314,7 @@ gitleaks, threat model) do not add detectors.
 | Auth-log batch without HMAC/v2 | `MSG_LOG_BATCH` is sent only when `hmac_active` | With HMAC off only the 512-byte preview reaches the server |
 | Historical logons | Windows bookmark and Linux offsets baseline on first run | No back-fill of events from before the agent started |
 | Windows channels other than Security | `win_event_log.h` polls Security Event IDs 4624/4625/4634/4648/4672/4740 only | Not a full channel forwarder |
-| Shipped IoC feed files / JSON feeds | `server/config/feeds/` is empty except a README; the loader is pipe-CSV only | Engine is live, but default install has zero indicators |
+| Curated IoC feeds / JSON feeds | `server/feeds/` holds three small sample files; the loader is pipe-CSV only | Engine is live, but a default install has only the samples (37 indicators) |
 | Cert-to-device binding | Enforced by default (`mtls_device_bind=enforce`): the device id comes from the peer certificate (DNS SAN, URI SAN, or CN), and a payload that claims a different id is dropped. `warn`/`off` exist for migration. The cert still does not carry a tenant id. | See `docs/THREAT_MODEL.md` |
 | Per-tenant ML, complete per-route RBAC | `docs/THREAT_MODEL.md` | Isolation gaps, not missing rules |
 | Community Sigma coverage, `|cidr`, correlation-style Sigma, auto-reload | §3.1 | Not supported |

@@ -318,6 +318,19 @@ int main() {
         CHECK(ti.feed_count() == 3);
         CHECK(expected > 0 && ti.total_iocs() == expected);
         CHECK(log.empty());
+
+        // They are live on a default install, so they must not name things that
+        // turn up in ordinary logs.
+        for (const char* harmless : {
+                 "da39a3ee5e6b4b0d3255bfef95601890afd80709",   // SHA-1 of an empty file
+                 "d41d8cd98f00b204e9800998ecf8427e",           // MD5 of an empty file
+                 "5baa61e4c9b93f3f0682250b6cf8331b7ee68fd8",   // SHA-1 of "password"
+                 "098f6bcd4621d373cade4e832627b4f6",           // MD5 of "test"
+                 "209.85.220.69",                              // Google's mail servers
+                 "104.47.58.100"}) {                           // Microsoft's mail servers
+            const auto hits = ti.match("", "", "", std::string("mail: connect from ") + harmless + " ok");
+            CHECK(hits.empty());
+        }
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }

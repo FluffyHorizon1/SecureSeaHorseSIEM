@@ -192,11 +192,13 @@ EOF
 
 # stdbuf preloads libstdbuf ahead of libasan, and ASan aborts with
 # "runtime does not come first". Keep line buffering; disable that check.
+# Only for use with "&": the program takes the place of the background shell, so
+# that $! is the program and cleanup() stops it and not just its shell.
 run_logged() {
     if [ -n "${ASAN_OPTIONS:-}" ]; then
-        ASAN_OPTIONS="${ASAN_OPTIONS}:verify_asan_link_order=0" stdbuf -oL -eL "$@"
+        exec env "ASAN_OPTIONS=${ASAN_OPTIONS}:verify_asan_link_order=0" stdbuf -oL -eL "$@"
     else
-        stdbuf -oL -eL "$@"
+        exec stdbuf -oL -eL "$@"
     fi
 }
 

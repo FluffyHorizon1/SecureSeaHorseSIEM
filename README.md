@@ -7,7 +7,7 @@ no shared build, no shared CMake, no cross-folder includes.
 SecureSeaHorse/
 ├── server/          # Central analysis server  → binary: SeaHorseServer
 ├── client/          # Endpoint telemetry agent → binary: SeaHorseClient
-├── installer/       # Linux + Windows installers (build both programs)
+├── installer/       # Linux installer; Windows NSIS script (not supported yet)
 ├── docs/            # User manual + phase changelogs
 ├── CHANGELOG.md     # v1.0.1 → v5.1.2 history with rationale
 ├── ROADMAP.md       # v5.x → v10 plan
@@ -109,11 +109,20 @@ so the workflow and the build cannot drift apart.
 ## Certificates
 
 Both programs need mTLS certs (see `server/certs/README.md` and
-`client/certs/README.md`). Generate a test set with:
+`client/certs/README.md`). The shipped configuration files look for them in
+`certs/` under the directory a program is started from. For a first run from
+the build directory of "Build everything", from the root of the clone:
 
 ```bash
-sudo ./installer/install_linux.sh certs
+SEAHORSE_PREFIX="$PWD/build" ./installer/install_linux.sh certs
+cd build
+./server/SeaHorseServer --config server.conf     # in one terminal
+./client/SeaHorseClient --config client.conf     # in another
 ```
+
+For an installed host, `sudo ./installer/install_linux.sh certs` creates them in
+`/opt/seahorse/certs` and copies them to the installed server and agent. See
+sections 3 and 5 of the user manual.
 
 ## Docs
 

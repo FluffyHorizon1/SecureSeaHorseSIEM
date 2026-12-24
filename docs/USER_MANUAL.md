@@ -48,7 +48,7 @@
 
 ## 1. Introduction
 
-SecureSeaHorse is a lightweight, open-source Security Information and Event Management (SIEM) system written in C++17 with zero external runtime dependencies beyond OpenSSL. It consists of two components:
+SecureSeaHorse is a lightweight, open-source Security Information and Event Management (SIEM) system written in C++17. Its only external runtime dependencies are OpenSSL and, for the server, the PostgreSQL client library. It consists of two components:
 
 **Server** -- Receives telemetry from agents, analyzes data for threats, manages a web dashboard, and orchestrates automated incident response.
 
@@ -71,7 +71,8 @@ Key capabilities include real-time traffic classification, threat intelligence f
 | Compiler | GCC 9+ or MSVC 2019+ | GCC 13+ or MSVC 2022 |
 | CMake | 3.15+ | 3.25+ |
 | OpenSSL | 3.0+ | 3.0+ |
-| PostgreSQL | 14+ (optional) | 16+ |
+| PostgreSQL client library (libpq) | 14+ | 16+ |
+| PostgreSQL server | 14+ (optional) | 16+ |
 
 ### Client Agent
 
@@ -89,66 +90,59 @@ Key capabilities include real-time traffic classification, threat intelligence f
 
 ### 3.1 Building from Source (All Platforms)
 
-The project uses CMake. The folder structure is:
+The project uses CMake. A clone looks like this:
 
 ```
 SecureSeaHorseSIEM/
-  CMakeLists.txt
-  src/
-    server.cpp           # Server main
-    client.cpp           # Client main
-    server_protocol.h    # Wire protocol (server)
-    client_protocol.h    # Wire protocol (client)
-    crypto_utils.h       # HMAC-SHA256, heartbeat, CRL/OCSP
-    regex_engine.h       # Log analysis regex patterns
-    alert_engine.h       # Threshold alerting
-    db_layer.h           # PostgreSQL persistence
-    traffic_classifier.h # ML-style traffic classification
-    mitre_map.h          # MITRE ATT&CK technique mapping
-    threat_intel.h       # IoC feed loading and matching
-    fim_common.h         # FIM data structures
-    fim_scanner.h        # Client-side file hashing
-    fim_monitor.h        # Server-side FIM processor
-    baseline_tracker.h   # Per-device file baselines
-    rest_server.h        # Embedded HTTP server
-    dashboard_html.h     # Web dashboard HTML/JS
-    incident_response.h  # Playbook engine
-    fleet_manager.h      # Device inventory
-    network_inspector.h  # DNS/protocol/entropy analysis
-    process_monitor.h    # Process enumeration
-    connection_inventory.h # TCP/UDP connection scanner
-    session_tracker.h    # User session and auth events
-    software_inventory.h # Installed software enumeration
-    correlation_engine.h # Cross-device event correlation
-  config/
-    server.conf
-    client.conf
-    rules.conf
-    feeds/               # Threat intel CSV files
-  certs/                 # TLS certificates
-  scripts/               # Incident response scripts
+  CMakeLists.txt         # Builds the server, the agent and the tests
+  server/
+    src/                 # Server source
+    config/              # server.conf, rules.conf, sigma/
+    feeds/               # Sample threat-intelligence feeds
+  client/
+    src/                 # Agent source
+    config/              # client.conf
+  installer/             # install_linux.sh
+  tests/
+  docs/
 ```
 
-**Build steps:**
+**You need:** a C++17 compiler, CMake, the OpenSSL 3 development files and, for
+the server, the PostgreSQL client development files (libpq 14 or newer). On
+Ubuntu 24.04: `sudo apt-get install build-essential cmake libssl-dev libpq-dev`.
+
+**Build steps, Linux** (from the root of the clone):
 
 ```bash
-cd SecureSeaHorseSIEM
-mkdir build && cd build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-# or: cmake --build . --config Release   # Windows
+cmake --build build -j"$(nproc)"
 ```
 
-This produces two executables:
-- `SeaHorseServer` (or `SeaHorseServer.exe`)
-- `SeaHorseClient` (or `SeaHorseClient.exe`)
+This produces `build/server/SeaHorseServer` and `build/client/SeaHorseClient`.
+CMake also copies `server.conf`, `client.conf`, `rules.conf`, `sigma/` and
+`feeds/` into `build/`, for a first run from there (§5).
 
-**Build options:**
+**Windows** (Visual Studio 2022, with OpenSSL and libpq from vcpkg):
 
-```bash
-cmake .. -DWITH_POSTGRESQL=OFF   # Disable PostgreSQL (CSV-only mode)
-cmake .. -DCMAKE_INSTALL_PREFIX=/opt/seahorse
+```cmd
+vcpkg install openssl:x64-windows libpq:x64-windows
+cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=C:\vcpkg\scripts\buildsystems\vcpkg.cmake
+cmake --build build --config Release
 ```
+
+The programs are then in `build\server\Release\` and `build\client\Release\`.
+
+**Build options** (all are `ON` by default):
+
+| Option | `OFF` leaves out |
+|---|---|
+| `BUILD_SERVER` | The server. A build of the agent alone does not need PostgreSQL |
+| `BUILD_CLIENT` | The agent |
+| `BUILD_TESTS` | The test suite |
+
+There is no build of the server without the PostgreSQL client library. Whether
+the server uses a database is decided at run time by `db_enabled` (§10). There
+is no `install` target either; on Linux use the installer.
 
 ### 3.2 Linux Installation
 
@@ -164,6 +158,20 @@ sudo ./installer/install_linux.sh client
 
 # Generate self-signed TLS certificates for testing
 sudo ./installer/install_linux.sh certs
+```
+
+`build` installs the OpenSSL and PostgreSQL client development packages when
+they are missing (`libssl-dev` and `libpq-dev`, or `openssl-devel` and
+`libpq-devel`). The server cannot be built without the PostgreSQL client
+library, even when no database is used. If either program does not build, the
+script stops with an error and installs nothing.
+
+On a host that only runs the agent, PostgreSQL is not needed:
+
+```bash
+cmake -S client -B client/build -DCMAKE_BUILD_TYPE=Release
+cmake --build client/build -j"$(nproc)"
+sudo ./installer/install_linux.sh client
 ```
 
 The installer creates:
@@ -190,43 +198,124 @@ rbac_audit_log  = /opt/seahorse/server/logs/audit.log
 
 The unit's working directory is `/opt/seahorse/server`. A relative path such
 as `server.log` is created there, and that directory is outside the two
-writable paths. Certificate and rules files are read-only and may stay
-relative (`certs/ca.crt`, `rules.conf`).
+writable paths.
+
+Paths the server only reads may stay relative to that directory. The shipped
+values resolve like this:
+
+| Key | Shipped value | File or directory on an installed host |
+|---|---|---|
+| `ca_path`, `server_crt`, `server_key` | `certs/...` | `/opt/seahorse/server/certs/` |
+| `rules_file` | `rules.conf` | `/opt/seahorse/server/config/rules.conf` |
+| `feeds_dir` | `feeds` | `/opt/seahorse/server/config/feeds/` |
+| `sigma_rules_dir` | `sigma` | `/opt/seahorse/server/config/sigma/` |
+
+For the last three the installer creates the links `rules.conf`, `feeds` and
+`sigma` in `/opt/seahorse/server`, each pointing into `config/`. It leaves
+anything that already exists under those names alone. Up to and including
+5.1.2 the links were missing and an installed server loaded none of the
+three. After the upgrade the sample feeds, and any rules or indicators you added
+under `config/`, take effect at the next restart, so expect alerts that were not
+raised before. The server log line `Threat Intel: ENABLED` shows how many
+feeds and indicators were loaded.
+
+The sample feeds show the format; they are not a threat feed. To switch a sample
+off, empty the file instead of deleting it, because the next install puts a
+deleted file back:
+
+```bash
+sudo truncate -s 0 /opt/seahorse/server/config/feeds/malicious_*.csv
+```
+
+The agent unit's working directory is `/opt/seahorse/client`. The shipped
+`client.conf` uses paths relative to it, so the agent reads
+`/opt/seahorse/client/certs/`, logs to `/opt/seahorse/client/client.log` and
+keeps its log positions in `/opt/seahorse/client/.seahorse/`.
+
+**Upgrading an installed host:** run the same command again (`build`, or
+`server`, `client` or `both` with programs that are already built). An
+existing `server.conf` and `client.conf` are kept, and the new versions are
+saved next to them as `server.conf.new` and `client.conf.new`. The services
+may keep running. They use the old programs until they are restarted:
+
+```bash
+sudo systemctl restart seahorse-server      # on the server
+sudo systemctl restart seahorse-client      # on each agent
+```
+
+Up to and including 5.1.2 the agent unit had no working directory, and the
+agent ran in `/`. It started only where someone had set absolute certificate
+paths. On such a host the log is `/client.log` and the positions are in
+`/.seahorse/`. After the upgrade the agent uses the paths above. Without its
+old position file it starts reading at the end of each log, so lines written
+while it was stopped are not sent. To keep the position, move the directory
+before restarting the agent:
+
+```bash
+sudo systemctl stop seahorse-client
+sudo mv /.seahorse /opt/seahorse/client/.seahorse
+sudo systemctl start seahorse-client
+```
+
+A `WorkingDirectory` line added by hand to the unit file is replaced on every
+install, with the same value. A systemd drop-in is kept and still wins.
 
 **Start the services:**
 
 ```bash
-sudo systemctl enable --now seahorse-server
-sudo systemctl enable --now seahorse-client
-sudo systemctl status seahorse-server
+sudo systemctl enable --now seahorse-server seahorse-client
+sudo systemctl status seahorse-server seahorse-client
 ```
+
+`enable --now` returns success even when a program stops again straight away.
+`status` has to say `active (running)` for both.
 
 ### 3.3 Windows Installation
 
-**Option A: NSIS Installer (recommended)**
+The Windows programs are console programs. They do not implement the Windows
+service interface, so a service registered for them directly with `sc create`
+does not start: Windows waits for an answer, reports error 1053 and ends the
+program. Run them in a console, or under a service wrapper: a small program,
+such as WinSW or NSSM, that is the service and runs a console program for you.
+No wrapper is shipped with, or tested by, this project.
 
-1. Build the project first with Visual Studio or CMake.
-2. Place `SeaHorseServer.exe` and `SeaHorseClient.exe` into a `build/` directory.
-3. Run NSIS compiler: `makensis installer/installer_windows.nsi`
-4. Execute the generated `SecureSeaHorseSIEM-Setup.exe`.
-5. Choose which components to install (Server, Client, or both).
+**Do not use `installer/installer_windows.nsi` yet.** It is not built or tested
+in CI, it registers services that cannot start for the reason above, and it
+does not package the OpenSSL and libpq DLLs. It is kept in the repository as
+the starting point for a supported installer.
 
-The installer:
-- Installs to `C:\Program Files\SecureSeaHorse\`
-- Creates Windows services (SeaHorseServer, SeaHorseClient)
-- Adds firewall rules for ports 65432 and 8080
-- Creates Start Menu shortcuts
-
-**Option B: Manual Installation**
-
-1. Create `C:\SeaHorse\server\` and `C:\SeaHorse\client\`
-2. Copy executables and config files to the appropriate directories.
-3. Register as Windows services:
+1. Create `C:\SeaHorse\client\` with a `certs\` directory in it. For the
+   server, create `C:\SeaHorse\server\` in the same way.
+2. Copy the program into its directory, together with the DLLs it needs. The
+   agent needs the two OpenSSL DLLs (`libssl-3-x64.dll` and
+   `libcrypto-3-x64.dll`); the Windows archive of a release contains them. The
+   server also needs `libpq.dll` and the DLLs that one depends on. There is no
+   released Windows archive of the server; build it from source (§3.1).
+3. Copy `client/config/client.conf` into the agent's directory. For the server,
+   copy `server.conf`, `rules.conf` and `sigma\` from `server/config/`, and
+   `server/feeds/`.
+4. Copy the certificates into `certs\` (§3.4). Certificates issued by the Linux
+   installer work on Windows.
+5. Start the program from its own directory. The paths in the shipped
+   configuration files are relative to the directory it is started from:
 
 ```cmd
-sc create SeaHorseServer binPath= "C:\SeaHorse\server\seahorse-server.exe --config C:\SeaHorse\server\server.conf" start= auto
-sc create SeaHorseClient binPath= "C:\SeaHorse\client\seahorse-client.exe --config C:\SeaHorse\client\client.conf" start= auto
+cd /d C:\SeaHorse\client
+SeaHorseClient.exe --config client.conf
 ```
+
+```cmd
+cd /d C:\SeaHorse\server
+SeaHorseServer.exe --config server.conf
+```
+
+With a service wrapper, set the program, the arguments (`--config client.conf`)
+and the start directory (`C:\SeaHorse\client`). Without the start directory a
+service runs in `C:\Windows\System32` and finds neither its configuration nor
+its certificates. Quote any path that contains a space.
+
+Agents reach the server on TCP port 65432; allow it in the Windows firewall of
+the server.
 
 ### 3.4 TLS Certificate Setup
 
@@ -242,6 +331,10 @@ sudo ./installer/install_linux.sh certs
 sudo SEAHORSE_SERVER_SANS="DNS:siem.example.com,IP:10.0.0.5" \
   ./installer/install_linux.sh certs reissue-server
 
+# Issue a new certificate for this host's own agent, for example before the old
+# one expires.
+sudo ./installer/install_linux.sh certs reissue-client
+
 # The default client leaf is CN=device-7001, with
 # DNS:device-7001.agent.seahorse and URI:urn:seahorse:device:7001.
 # mtls_device_bind=enforce reads that id. Another agent:
@@ -254,16 +347,57 @@ sudo ./installer/install_linux.sh certs revoke /opt/seahorse/certs/clients/devic
 sudo SEAHORSE_CERT_CONFIRM=replace-ca ./installer/install_linux.sh certs init-ca
 ```
 
-The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and key usage `keyCertSign, cRLSign`. Leaf certificates are valid for 365 days, with `basicConstraints=CA:FALSE`. The server leaf has key usage `digitalSignature, keyEncipherment`, extended key usage `serverAuth`, and subjectAltName entries for the host name, `localhost`, `seahorse-server`, `127.0.0.1`, and any `SEAHORSE_SERVER_SANS` values. Each client leaf has key usage `digitalSignature`, extended key usage `clientAuth`, and its own common name. The default client certificate is `device-7001`, with DNS `device-7001.agent.seahorse` and URI `urn:seahorse:device:7001`, which `mtls_device_bind=enforce` accepts. `certs issue-client <name>` issues a further leaf. A name that is not `device-<id>` is not a device id.
+The installer keeps its originals in `/opt/seahorse/certs` and copies them to `server/certs/` and `client/certs/`, where the programs read them. A certificate or key that is already in one of those two directories is replaced only by the command that says so:
+
+| Command | Replaces the published |
+|---|---|
+| `certs reissue-server` | server certificate and key |
+| `certs reissue-client` | client certificate and key |
+| `certs init-ca` | CA certificate, both pairs, CRL |
+| `certs crl`, `certs revoke` | CRL only |
+| `certs`, `server`, `client`, `both`, `build` | nothing; they only fill in what is missing |
+
+So a renewed certificate, the certificate of another device id, or a server certificate from your own CA survives upgrades and the monthly `certs crl`. The installer says which files it kept. It does not make a backup of a published key that you ask it to replace.
+
+`certs reissue-client` takes the device id from `/opt/seahorse/client/config/client.conf` (7001 when there is no such file). For an agent on another host, run `sudo SEAHORSE_REISSUE=1 ./installer/install_linux.sh certs issue-client device-<id>` on the CA host and copy the new pair to that agent. The CA is only on the host where `certs` created it. A CA that `certs` creates on an agent host is a different one, and certificates from it are refused by the server. The installer therefore publishes nothing, and `reissue-client` and `reissue-server` stop, when the `ca.crt` in use is not the CA in `/opt/seahorse/certs`. `init-ca` asks for the confirmation shown above in that case too. A program reads its certificate when it starts, so restart it afterwards.
+
+Nothing is renewed automatically. Every installer and `certs` run warns when a certificate in `server/certs/` or `client/certs/` has expired or has less than 30 days left, and says whether it can be renewed on this host.
+
+The CA certificate is valid for 10 years, with `basicConstraints=CA:TRUE` and key usage `keyCertSign, cRLSign`. Leaf certificates are valid for 365 days, with `basicConstraints=CA:FALSE`. The server leaf has key usage `digitalSignature, keyEncipherment`, extended key usage `serverAuth`, and subjectAltName entries for the host name, `localhost`, `seahorse-server`, `127.0.0.1`, and any `SEAHORSE_SERVER_SANS` values. Each client leaf has key usage `digitalSignature`, extended key usage `clientAuth`, and its own common name. The default client certificate is `device-7001` (or the device id in an installed `client.conf`), with DNS `device-7001.agent.seahorse` and URI `urn:seahorse:device:7001`, which `mtls_device_bind=enforce` accepts. `certs issue-client <name>` issues a further leaf. A name that is not `device-<id>` is not a device id.
 
 The agent checks the server certificate against `server_ip` (an IP address). That IP has to be in the server subjectAltName. Clients that match a DNS name and do not use the common name need that DNS name in the same extension. Re-issue the server leaf from the existing CA after the names change. If `cert_pin_sha256` is set, update the pin after re-issuing the server certificate.
 
-**Upgrading to 5.1.2.** A deployment whose agents connect to the server by an IP other than `127.0.0.1` must put that address in `SEAHORSE_SERVER_SANS` and run `certs reissue-server` after upgrading. The new leaf is signed by the current CA, so agents that already trust it keep their client certificates.
+**Upgrading to 5.1.2 (or later) from 5.1.1 or older.** Two things changed for certificates that an earlier installer issued, and both stop agents from connecting until they are dealt with:
 
-```bash
-sudo SEAHORSE_SERVER_SANS="IP:10.0.0.5" \
-  ./installer/install_linux.sh certs reissue-server
-```
+- The old *server* certificate names no IP address. Agents check `server_ip` against the certificate, `127.0.0.1` included, and refuse it. Agents of 5.1.1 and older did so already, so a fleet that works today with an older version has a server certificate the operator made. Keep that one if it lists the address in `server_ip`; `reissue-server` would replace it.
+- The old *client* certificates (`CN=seahorse-client`) carry no device id. The server now binds each session to the device id in the certificate. A `server.conf` kept from an older version has no `mtls_device_bind` line, and that means `enforce`: the server closes every session of an agent with such a certificate. The installer prints a warning when it keeps a `server.conf` like that.
+
+Steps:
+
+1. Install the new version on the server with `installer/install_linux.sh build`. Do not restart the service yet.
+2. Issue a server certificate with every address and name the agents use. Skip this step if you keep a certificate of your own that lists them:
+
+   ```bash
+   sudo SEAHORSE_SERVER_SANS="DNS:siem.example.com,IP:10.0.0.5" \
+     ./installer/install_linux.sh certs reissue-server
+   ```
+
+   It is signed by the existing CA, so the agents still trust it. If an agent sets `cert_pin_sha256`, update the pin.
+3. Add this line to `/opt/seahorse/server/config/server.conf`. While it is there, the server accepts the old client certificates and trusts the device id the agent reports:
+
+   ```ini
+   mtls_device_bind = warn
+   ```
+
+4. Restart the server: `sudo systemctl restart seahorse-server`. Agents with old certificates connect again.
+5. Give each agent its own certificate. The number is the `device_id` in that agent's `client.conf`:
+
+   ```bash
+   sudo ./installer/install_linux.sh certs issue-client device-7002
+   ```
+
+   Copy `/opt/seahorse/certs/clients/device-7002.crt` and `.key` to the agent as `client.crt` and `client.key` in `/opt/seahorse/client/certs/` (the key with mode 600), and restart the agent. For an agent on the server host itself, `certs reissue-client` does all of this. Agents of version 5.1.1 work with the new certificates too, so agent programs can be upgraded later.
+6. While an agent still uses an old certificate, the server log keeps repeating a line with `[MTLS] unbound` and that agent's address. When no new ones appear, change the line to `mtls_device_bind = enforce` and restart the server. Do not leave it at `warn`: until then any agent can report under another agent's device id.
 
 `certs` writes `crl.pem` with no revoked certificates when that file is missing. CRL checking stays off while `crl_path` is empty. Set `crl_path` to the published copy: `/opt/seahorse/server/certs/crl.pem` on the server (that directory is owned by the `seahorse` user) and `/opt/seahorse/client/certs/crl.pem` on each agent. Do not point it at `/opt/seahorse/certs/crl.pem`. That directory is mode 700 and the service user cannot read it, so the process exits at startup. If `crl_path` is set and the file is missing or is not a PEM CRL, the process exits.
 
@@ -437,7 +571,7 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 
 | Key | Default | Description |
 |---|---|---|
-| `server_ip` | `127.0.0.1` | Server hostname or IP |
+| `server_ip` | `127.0.0.1` | Server IPv4 address (not a host name). The server certificate has to list it |
 | `port` | `65432` | Server TLS port |
 | `device_id` | `7001` | Unique device ID. Must match the client certificate (see §3.4) when the server uses `mtls_device_bind=enforce` |
 | `client_crt` | `certs/client.crt` | Client TLS certificate |
@@ -449,16 +583,25 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 
 | Key | Default | Description |
 |---|---|---|
-| `report_interval_s` | `30` | Telemetry report interval in seconds |
 | `heartbeat_interval_s` | `15` | Heartbeat interval |
 | `heartbeat_timeout_s` | `45` | Heartbeat timeout before reconnect |
+
+The agent sends a telemetry report about every 2 seconds. The interval is
+fixed; there is no key for it.
 
 #### Log Collection
 
 | Key | Default | Description |
 |---|---|---|
-| `log_source` | `/var/log/syslog` | Log file to monitor (Linux) |
-| `log_read_lines` | `100` | Lines to read per cycle |
+| `auth_log_enabled` | `true` | Collect logs. `false` also leaves the server's detection rules without any log text from this agent |
+| `auth_log_state_dir` | `.seahorse` | Directory for the read positions, relative to the working directory |
+| `auth_log_max_events_per_cycle` | `32` | Records per report cycle |
+| `auth_log_max_bytes_per_cycle` | `262144` | Bytes per report cycle |
+
+The files are fixed. Linux: `/var/log/auth.log` and `/var/log/secure` where they
+exist, and `/var/log/syslog`, or `/var/log/messages` when there is no syslog.
+Windows: the Security event log. To collect another file, have the system's
+syslog daemon write it to one of these.
 
 #### Phase 6: FIM (Client-side)
 
@@ -466,8 +609,8 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 |---|---|---|
 | `fim_enabled` | `true` | Enable file integrity scanning |
 | `fim_scan_interval_s` | `300` | FIM scan interval |
-| `fim_watch_paths` | `/etc,/usr/bin` | Comma-separated paths to monitor |
-| `fim_max_file_size` | `10485760` | Max file size to hash (10MB) |
+| `fim_watch_paths` | `/etc,/usr/sbin` (Linux) | Comma-separated paths to monitor |
+| `fim_max_file_size` | `104857600` | Max file size to hash (100 MiB) |
 | `fim_max_files` | `50000` | Max files per scan |
 
 #### Phase 11: Process Monitor
@@ -501,88 +644,106 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 
 ### 4.3 Detection Rules (rules.conf)
 
-The rules.conf file defines regex-based log analysis patterns for the alert engine. Each rule has the format:
+`rules.conf` adds log detection rules to the built-in ones. Each rule is one line:
+
+`name | severity | category | pattern`
+
+- `severity` is `low`, `medium`, `high` or `critical`.
+- `category` is free text. Threshold alerts count events per category, so use one that has a threshold (`auth_failure`, `brute_force`, `privilege_escalation`, `account_lockout`, `resource_exhaustion`, `crash`) where it fits.
+- `pattern` is a regular expression (ECMAScript, not case-sensitive) and is the rest of the line, so it may contain `|`.
+
+A rule with the name of a built-in rule replaces it. Lines starting with `#` are comments. There is no threshold per rule.
 
 ```
-[rule_name]
-pattern = <regex pattern>
-severity = low|medium|high|critical
-description = Human-readable description
-threshold = <count>         # Optional: trigger only after N matches
-window_seconds = <seconds>  # Optional: time window for threshold
+ssh_root_login    | high     | auth_failure | failed password for root from
+vpn_auth_failure  | high     | auth_failure | vpn.*authentication failed for user\s+\S+
+myapp_error       | medium   | app_failure  | myapp\[\d+\]:\s*(fatal|panic)
 ```
 
-Example rules:
-
-```
-[ssh_brute_force]
-pattern = Failed password for .* from .* port
-severity = high
-description = SSH brute force attempt
-threshold = 5
-window_seconds = 300
-
-[root_login]
-pattern = session opened for user root
-severity = medium
-description = Root login detected
-```
+The file is read when the server starts. The start-up log line `Regex engine:` shows how many user rules were loaded, and a warning with the line number is logged for each line that was not. More examples are in `server/config/rules.conf`.
 
 ---
 
 ## 5. Getting Started -- First Run
 
-**Step 1: Generate certificates**
+This runs the server and one agent on the same Linux machine, straight from the
+build directory, without installing anything and without root. To install them as
+services, see §3.2.
+
+Everything happens in `build/`, because the paths in the shipped configuration
+files are relative to the directory a program is started from. Build first
+(§3.1).
+
+**Step 1: Create certificates**
+
+From the root of the clone:
 
 ```bash
-cd SecureSeaHorseSIEM
-sudo ./installer/install_linux.sh certs
-# Or generate manually (see Section 3.4)
+SEAHORSE_PREFIX="$PWD/build" ./installer/install_linux.sh certs
 ```
+
+This writes a CA, a server certificate for `127.0.0.1` and a client certificate
+for device 7001 to `build/certs/`, where the shipped configuration files look for
+them. (Without `SEAHORSE_PREFIX` they go to `/opt/seahorse/certs/`, for an
+installed host.)
 
 **Step 2: Configure the server**
 
-Edit `server/config/server.conf`. At minimum, verify the TLS certificate paths are correct. Change the REST API token:
+Edit `build/server.conf`. Set a REST API token, or the dashboard does not start,
+and switch the database off unless you have set one up (§10):
 
 ```ini
-rest_api_token = your-secret-token-here
+rest_api_token = a-long-random-string
+db_enabled = false
 ```
+
+These are copies for trying things out. The next `cmake -S . -B build` puts the
+shipped files back.
 
 **Step 3: Start the server**
 
 ```bash
-./build/server/SeaHorseServer --config server/config/server.conf
+cd build
+./server/SeaHorseServer --config server.conf
 ```
 
-You should see startup output:
+The output ends like this (shortened):
 
 ```
-=== SecureSeaHorse Server v5.1.2 starting ===
-[INFO] Traffic Classifier: ENABLED | 6 categories loaded
-[INFO] Threat Intel: ENABLED | 0 IoCs loaded
-[INFO] FIM Monitor: ENABLED
-[INFO] REST API: ENABLED on port 8080
+[INFO] === SecureSeaHorse Server v5.1.2 starting ===
+[INFO] mTLS device bind: enforce
+[INFO] PostgreSQL: disabled.
+[INFO] Regex engine: 18 built-in, 0 user rules
+[INFO] Threat Intel: ENABLED | 3 feeds loaded | 37 IoCs (12 IPs, 17 domains, 8 hashes) | reload every 300s | dir=feeds
 [INFO] Incident Response: ENABLED | 7 playbooks loaded
-[INFO] Fleet Manager: ENABLED | stale=300s offline=900s
-[INFO] Network Inspector: ENABLED
 [INFO] Correlation Engine: ENABLED | 7 rules loaded
-[INFO] Listening on 0.0.0.0:65432 (TLS)
+[INFO] Secure mTLS Server started on Port 65432
+[INFO] REST API: ENABLED on port 8080 | auth=token | dashboard at http://localhost:8080/
 ```
 
-**Step 4: Configure the client**
+**Step 4: Configure the agent**
 
-Edit `client/config/client.conf`. Set the server address:
+`build/client.conf` is ready for this machine:
 
 ```ini
-server_ip = 192.168.1.100      # Your server IP
-device_id = 7001                # Unique per agent
+server_ip = 127.0.0.1
+device_id = 7001
 ```
 
-**Step 5: Start the client**
+For an agent on another machine, `server_ip` is the server's IPv4 address, not a
+name. The server certificate has to list that address, and the agent needs a
+certificate for its own `device_id`. See §3.4.
+
+**Step 5: Start the agent**
+
+In a second terminal:
 
 ```bash
-./build/client/SeaHorseClient --config client/config/client.conf
+cd build
+./client/SeaHorseClient --config client.conf
 ```
+
+It says `TLS Established`, and the server says `TLS session established`.
 
 **Step 6: Open the dashboard**
 
@@ -618,7 +779,7 @@ Monitored Endpoints                     SIEM Server
 
 **Wire Protocol:** Binary V2 protocol with HMAC-SHA256 integrity verification on every packet. The HMAC key is TLS exported keying material. The label passed to `SSL_export_keying_material` is 22 bytes: `SEAHORSE_SIEM_HMAC_V1` followed by a trailing NUL (`strlen` of the text is 21). Message types: telemetry report (0x01), heartbeat (0x02), FIM report (0x03), process report (0x04), connection report (0x05), session report (0x06), software report (0x07).
 
-**Data Flow:** Client sends telemetry at configurable intervals. Server processes each report through a pipeline of analyzers (traffic classifier, threat intel, network inspector). Detections feed into the correlation engine and incident response automation. All data is persisted to PostgreSQL (if configured) and available via the REST API.
+**Data Flow:** Client sends telemetry about every 2 seconds, and inventory and FIM reports at configurable intervals. Server processes each report through a pipeline of analyzers (traffic classifier, threat intel, network inspector). Detections feed into the correlation engine and incident response automation. All data is persisted to PostgreSQL (if configured) and available via the REST API.
 
 ---
 
@@ -626,7 +787,7 @@ Monitored Endpoints                     SIEM Server
 
 ### 7.1 Core Telemetry (Phases 1-3)
 
-The client collects and sends: CPU usage, RAM usage, disk usage, network I/O, OS username, hostname, IP address, and raw log lines from configured log sources. The server processes each report, stores metrics in PostgreSQL, and runs the detection pipeline.
+The client collects and sends: CPU usage, RAM usage, disk usage, network I/O, OS username, hostname, IP address, and raw log lines from the system logs (§4.2). The server processes each report, stores metrics in PostgreSQL, and runs the detection pipeline.
 
 Additional security features include HMAC-SHA256 packet integrity, heartbeat keep-alive with configurable timeout, CRL/OCSP certificate revocation checking, and exponential backoff on connection failures.
 
@@ -647,18 +808,22 @@ Each detection includes a severity rating (low/medium/high/critical) and confide
 
 ### 7.3 Threat Intelligence Feeds (Phase 5)
 
-Place CSV files in the `config/feeds/` directory. Supported formats:
+Put feed files in the directory `feeds_dir` names; on an installed server that is `/opt/seahorse/server/config/feeds/`. Every file ending in `.csv` is read. The fields are separated by `|`, not by commas:
 
-```csv
-type,value,severity,description,mitre_id,tags
-ip,203.0.113.50,high,Known C2 server,T1071.001,apt
-domain,evil-domain.xyz,critical,Malware distribution,T1566,phishing
-hash_sha256,abc123...,medium,Trojan dropper,T1059,malware
-url,http://bad.com/payload,high,Exploit kit,T1190,exploit
-email,attacker@evil.com,low,Phishing sender,T1566.001,phishing
+`type | value | severity | description | mitre_id | tags`
+
+```
+ip     | 203.0.113.50                     | high     | Known C2 server       | T1071.001 | apt
+cidr   | 198.51.100.0/24                  | medium   | Scanner network       | T1046     | scan
+domain | evil-domain.example              | critical | Malware distribution  | T1566     | phishing
+hash   | 44d88612fea8a8f36de82e1278abb02f | medium   | EICAR test file (MD5) | T1204     | test
+url    | http://bad.example/payload       | high     | Exploit kit           | T1190     | exploit
+email  | attacker@evil.example            | low      | Phishing sender       | T1566.001 | phishing
 ```
 
-Feeds are automatically reloaded at the configured interval (default: hourly).
+Only `type` and `value` are required; without a severity an indicator is `high`. `ip` and `cidr` take IPv4 only. A domain also matches its subdomains. `hash` takes MD5, SHA-1 or SHA-256. Lines starting with `#` are comments. A line that cannot be used is skipped, with a warning in the server log.
+
+Feeds are reloaded every `feeds_reload_interval_s` seconds (default 300).
 
 ### 7.4 File Integrity Monitoring (Phase 6)
 
@@ -876,13 +1041,18 @@ sudo -u postgres psql -c "ALTER USER seahorse PASSWORD 'your-password';"
 **Enable in server.conf:**
 
 ```ini
-pg_enabled = true
-pg_host = localhost
-pg_port = 5432
-pg_dbname = seahorse
-pg_user = seahorse
-pg_password = your-password
+db_enabled = true
+db_host = 127.0.0.1
+db_port = 5432
+db_name = seahorse
+db_user = seahorse
+db_pass = your-password
 ```
+
+The shipped file already has all of these except the password. Restart the
+server. The log says `PostgreSQL: connected to ...`, or `PostgreSQL: connection
+failed -- CSV fallback only.` The password must not contain a `#` (§4.1). To run
+without a database on purpose, set `db_enabled = false`.
 
 Tables are created automatically on first connection. The database stores telemetry, threat detections, IoC matches, FIM events, and security events with full query support via the REST API.
 
@@ -907,12 +1077,8 @@ and `/opt/seahorse/server/data` (`ProtectSystem=strict` plus those two
 `alert_log`, and any RBAC store files so they land in those directories.
 See §3.2.
 
-**Windows:**
-
-```cmd
-sc start SeaHorseServer
-sc start SeaHorseClient
-```
+**Windows:** the programs run in a console or under a service wrapper. They
+cannot be registered as services themselves. See §3.3.
 
 ### 11.2 Log Management
 
@@ -931,7 +1097,7 @@ Back up the following:
 For large deployments (100+ agents):
 
 - Increase `pool_max` to match expected concurrent connections.
-- Set `report_interval_s` to 60 or higher to reduce server load.
+- Size the server for one telemetry report from each agent about every 2 seconds. The agent has no setting for this interval.
 - Increase `software_scan_interval_s` to 7200 (2 hours) since software changes infrequently.
 - Use PostgreSQL for persistent storage rather than CSV.
 - Open file descriptor limits: `LimitNOFILE=65535` in the systemd service.
@@ -967,8 +1133,8 @@ For large deployments (100+ agents):
 - Confirm the API token in the dashboard matches `rest_api_token` in server.conf
 
 **High CPU usage on server:**
-- Reduce `inspect_entropy` if log content is large (entropy analysis is regex-heavy)
-- Increase client report intervals
+- Set `inspect_entropy = false` if log content is large (entropy analysis is regex-heavy)
+- Increase the scan intervals in client.conf (`process_scan_interval_s`, `connection_scan_interval_s`, `session_scan_interval_s`, `fim_scan_interval_s`)
 - Check for regex patterns in rules.conf that may cause backtracking
 
 **Database connection failures:**
@@ -979,7 +1145,7 @@ For large deployments (100+ agents):
 **FIM generating too many alerts:**
 - Add frequently-changing files to `fim_exclude_ext` (e.g., `.log`, `.tmp`)
 - Reduce `fim_watch_paths` to only critical directories
-- Increase `fim_max_file_size` threshold
+- Lower `fim_max_file_size`; larger files are skipped
 
 **Process monitor causing performance issues:**
 - Increase `process_scan_interval_s` to 120 or 300
@@ -1023,16 +1189,16 @@ For large deployments (100+ agents):
 
 | File | Description |
 |---|---|
-| `config/server.conf` | Server settings (~177 lines) |
-| `config/client.conf` | Client settings (~95 lines) |
-| `config/rules.conf` | Regex detection rules |
+| `server/config/server.conf` | Server settings (~177 lines) |
+| `client/config/client.conf` | Client settings (~95 lines) |
+| `server/config/rules.conf` | Regex detection rules |
 
 ### Installer Files (2)
 
 | File | Description |
 |---|---|
 | `installer/install_linux.sh` | Linux installer (build/install/certs/uninstall) |
-| `installer/installer_windows.nsi` | NSIS installer script for Windows |
+| `installer/installer_windows.nsi` | NSIS installer script for Windows; not supported yet (§3.3) |
 
 ---
 

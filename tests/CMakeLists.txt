@@ -54,6 +54,7 @@ set(SEAHORSE_TESTS
     test_threat_intel
     test_correlation_rules
     test_ir_actions
+    test_manual_examples
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -214,6 +215,12 @@ if(TARGET test_threat_intel)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
+# test_manual_examples loads the examples printed in docs/USER_MANUAL.md.
+if(TARGET test_manual_examples)
+    target_compile_definitions(test_manual_examples PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+endif()
+
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
 if(TARGET test_sigma)
     target_compile_definitions(test_sigma PRIVATE
@@ -228,6 +235,13 @@ if(UNIX AND TARGET SeaHorseServer AND TARGET SeaHorseClient
                 "$<TARGET_FILE:SeaHorseServer>"
                 "$<TARGET_FILE:SeaHorseClient>")
     set_tests_properties(test_pki PROPERTIES TIMEOUT 180)
+endif()
+
+# What the Linux installer leaves on a host, in a scratch directory.
+if(UNIX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_installer.sh")
+    add_test(NAME test_installer
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_installer.sh")
+    set_tests_properties(test_installer PROPERTIES TIMEOUT 180)
 endif()
 
 if(TARGET test_chimera_ingest)
@@ -277,3 +291,21 @@ if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py"
                 --root "${CMAKE_SOURCE_DIR}")
 endif()
+
+# Steps of the tag-only release workflow, run in a scratch directory.
+if(UNIX AND Python3_Interpreter_FOUND
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_release_workflow.py")
+    add_test(NAME test_release_workflow
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_release_workflow.py"
+                --root "${CMAKE_SOURCE_DIR}")
+endif()
+
+# Several tests use a folder with a fixed name in the temporary directory. Two
+# test runs at the same time, of a Release and a sanitizer build for example,
+# took each other's files away. So every build tree gets a temporary directory
+# of its own. This has to stay below the last add_test().
+set(SIEM_TEST_TMP "${CMAKE_CURRENT_BINARY_DIR}/tmp")
+file(MAKE_DIRECTORY "${SIEM_TEST_TMP}")
+get_property(SIEM_ALL_TESTS DIRECTORY PROPERTY TESTS)
+set_property(TEST ${SIEM_ALL_TESTS} APPEND PROPERTY ENVIRONMENT
+    "TMPDIR=${SIEM_TEST_TMP}" "TMP=${SIEM_TEST_TMP}" "TEMP=${SIEM_TEST_TMP}")
