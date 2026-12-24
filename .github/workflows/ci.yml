@@ -14,6 +14,9 @@ name: CI
 # lives in dependency-versions.yml. coverage publishes a gcov line percentage
 # and an HTML/XML report. e2e-smoke starts PostgreSQL for that job only and
 # runs one agent session with certificates and an admin password created
+# during the job. dashboard-browser starts PostgreSQL for that job only and
+# drives the embedded dashboard in Chromium (tests/dashboard) against the
+# server it has just built, with certificates and a REST token created
 # during the job. workflow-lint checks the workflow files, including the
 # tag-only release workflow, which does not run on branch pushes or pull
 # requests.
@@ -564,6 +567,108 @@ jobs:
       - name: Smoke (agent, database, dashboard)
         run: bash .github/scripts/e2e_smoke.sh
 
+  # Browser tests of the embedded dashboard (tests/dashboard). The suite
+  # starts the server itself, on a database it creates on the job's
+  # PostgreSQL and drops again. Its certificates, REST token and server.conf
+  # live in a temporary directory outside the workspace. Only the test
+  # results directory is uploaded, and only when a test failed.
+  dashboard-browser:
+    name: Dashboard browser tests (Chromium + PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: seahorse
+          POSTGRES_DB: seahorse
+          # This database server exists only for the job. No password is stored.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U seahorse -d seahorse"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          # Drop the runner image's packages.microsoft.com list. A 403 from
+          # that repo fails apt-get update, and these jobs only need Ubuntu.
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          apt_retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -lt 3 ]; then
+                echo "apt failed (attempt ${attempt}); retrying" >&2
+                sleep $((attempt * 5))
+              fi
+            done
+            echo "apt failed after 3 attempts" >&2
+            return 1
+          }
+          apt_retry sudo apt-get -o Acquire::Retries=3 update
+          apt_retry sudo apt-get -o Acquire::Retries=3 install -y build-essential cmake libssl-dev libpq-dev postgresql-client
+
+      - name: Configure (server only)
+        run: >
+          cmake -S . -B build-dashboard
+          -DCMAKE_BUILD_TYPE=Release
+          -DSIEM_WERROR=ON
+          -DBUILD_CLIENT=OFF
+          -DBUILD_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build-dashboard -j"$(nproc)"
+
+      # The lockfile pins the test runner, and --no-install keeps npx from
+      # fetching anything else. Chromium and the system libraries it needs
+      # come from "playwright install", which runs apt-get itself (the
+      # Microsoft list is already gone, see above).
+      - name: Install the test runner and Chromium
+        working-directory: tests/dashboard
+        run: |
+          set -euo pipefail
+          node --version
+          npm ci --ignore-scripts
+          for attempt in 1 2 3; do
+            if npx --no-install playwright install --with-deps chromium; then
+              exit 0
+            fi
+            echo "playwright install failed (attempt ${attempt})" >&2
+            sleep $((attempt * 5))
+          done
+          exit 1
+
+      - name: Dashboard browser tests
+        working-directory: tests/dashboard
+        env:
+          SIEM_SERVER_BIN: ${{ github.workspace }}/build-dashboard/server/SeaHorseServer
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: seahorse
+        run: npx --no-install playwright test
+
+      # The suite writes leak-check.txt after it has searched the directory
+      # for its own secrets. Without it nothing is uploaded.
+      - name: Upload test results
+        if: failure() && hashFiles('tests/dashboard/test-results/leak-check.txt') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-browser-test-results
+          path: tests/dashboard/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
   workflow-lint:
     name: Workflow lint
     runs-on: ubuntu-24.04
@@ -603,6 +708,7 @@ jobs:
       - dependency-versions
       - coverage
       - e2e-smoke
+      - dashboard-browser
       - workflow-lint
     if: always()
     runs-on: ubuntu-24.04
@@ -624,6 +730,7 @@ jobs:
           RESULT_DEPENDENCY_VERSIONS: ${{ needs.dependency-versions.result }}
           RESULT_COVERAGE: ${{ needs.coverage.result }}
           RESULT_E2E: ${{ needs.e2e-smoke.result }}
+          RESULT_DASHBOARD_BROWSER: ${{ needs.dashboard-browser.result }}
           RESULT_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
         run: |
           set -eu
@@ -648,13 +755,14 @@ jobs:
           check dependency-versions "${RESULT_DEPENDENCY_VERSIONS}"
           check coverage "${RESULT_COVERAGE}"
           check e2e-smoke "${RESULT_E2E}"
+          check dashboard-browser "${RESULT_DASHBOARD_BROWSER}"
           check workflow-lint "${RESULT_WORKFLOW_LINT}"
           if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
             echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
             fail=1
           fi
-          # needs.*.result is a JSON array of the ten job results. Anything other
-          # than ten "success" values is a failure, cancellation, or skip.
+          # needs.*.result is a JSON array of the eleven job results. Anything other
+          # than eleven "success" values is a failure, cancellation, or skip.
           if ! python3 - "${RESULTS_JSON}" <<'PY'
           import json, sys
           raw = sys.argv[1]
@@ -663,10 +771,10 @@ jobs:
           except json.JSONDecodeError as exc:
               print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
               sys.exit(1)
-          if not isinstance(data, list) or len(data) != 10 or any(item != "success" for item in data):
-              print(f"::error title=ci-pass::expected 10 success results in needs.*.result, got {data!r}")
+          if not isinstance(data, list) or len(data) != 11 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 11 success results in needs.*.result, got {data!r}")
               sys.exit(1)
-          print("needs.*.result: 10 success")
+          print("needs.*.result: 11 success")
           PY
           then
             fail=1

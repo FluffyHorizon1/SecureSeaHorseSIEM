@@ -20,6 +20,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   per-prefix SSH key-exchange start rate limit. `max_attempts` remains the
   per-session authentication attempt cap. Any other unknown `data.reason`
   string is still rejected (FluffyHorizon1/chimera#273).
+- **Browser tests for the dashboard.** `tests/dashboard` starts the server on a PostgreSQL database of its own and checks the page in Chromium: signing in, the four panels, the stats cards, the 15-second refresh, and that text from the database is shown as text. The CI job `dashboard-browser` runs them and `ci-pass` requires it. See `tests/dashboard/README.md`.
 
 ### Changed
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
@@ -51,6 +52,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   whatever the agent sent.
 - **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
   that disconnects mid-write no longer kills the server. No-op on Windows.
+- **The dashboard takes the colour class of a severity or change type from a fixed list.** It was made from the stored value. The four severities and three kinds of change count in any letter case. Anything else is shown in the plain text colour, also a value such as `high risk`, which used to get the colour of its first word. The stats cards show a number or 0, whatever `/api/stats` answers.
 
 ## [5.1.2] — 2026-11-29 — Certificate issuance and CRL loading
 
