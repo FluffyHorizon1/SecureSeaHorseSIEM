@@ -15,6 +15,8 @@
 //   - IP blocklist with expiry, device quarantine set
 //   - Audit trail: every action recorded with timestamp and outcome
 //   - Thread-safe action queue processed by background worker
+//   - Phase 36: guardrails (ir_guardrails.h) and a kill switch in front of
+//     every action that is meant to change something
 // =============================================================================
 
 #include <string>
@@ -30,6 +32,11 @@
 #include <sstream>
 #include <algorithm>
 #include <cstdint>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+
+#include "ir_guardrails.h"
 
 // =============================================================================
 // RESPONSE ACTION TYPES
@@ -80,7 +87,7 @@ struct ResponseAction {
     ActionType  type         = ActionType::ACT_LOG;
     std::string target;        // IP to block, webhook URL, script name
     std::string params;        // Extra parameters
-    int         duration_s   = 0; // Duration for temp actions (0=permanent)
+    int         duration_s   = 0; // Duration for temp actions (0 = the ir_max_block_s limit)
 };
 
 // =============================================================================
@@ -95,6 +102,7 @@ struct ActionResult {
     ActionType  action_type        = ActionType::ACT_LOG;
     std::string target;
     bool        success            = false;
+    std::string outcome;       // "done","dry_run","refused","failed"
     std::string detail;
 };
 
@@ -117,7 +125,7 @@ struct PlaybookRule {
 struct BlockEntry {
     std::string ip;
     int64_t     blocked_at_ms = 0;
-    int64_t     expires_at_ms = 0;  // 0 = permanent
+    int64_t     expires_at_ms = 0;  // Always set; no block is permanent
     std::string reason;
     int32_t     device_id     = 0;
 };
@@ -141,7 +149,16 @@ public:
     void set_webhook_url(const std::string& url) { webhook_url_ = url; }
     void set_script_dir(const std::string& dir)   { script_dir_ = dir; }
 
+    // Call before start().
+    void set_guardrails(const seahorse::IrGuardrailConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        guard_ = seahorse::IrGuardrails(cfg);
+    }
+    // Test hook. Call before start().
+    void set_clock(std::function<int64_t()> clock) { clock_ = std::move(clock); }
+
     void start() {
+        poll_kill_switch();
         running_ = true;
         worker_ = std::thread([this]() { process_loop(); });
     }
@@ -168,8 +185,7 @@ public:
 
             // Cooldown check
             std::string ckey = std::to_string(incident.device_id) + ":" + incident.category + ":" + rule.name;
-            auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
+            const int64_t now_ms = clock_();
             auto it = cooldown_map_.find(ckey);
             if (it != cooldown_map_.end() && (now_ms - it->second) < (rule.cooldown_seconds * 1000LL))
                 continue;
@@ -182,7 +198,9 @@ public:
                 qa.rule_name = rule.name;
                 if (qa.action.target.empty()) {
                     if (qa.action.type == ActionType::ACT_BLOCK_IP)
-                        qa.action.target = incident.ioc_value.empty() ? incident.machine_ip : incident.ioc_value;
+                        // machine_ip is the device that reported the incident, i.e. the
+                        // victim. Blocking it would cut off the wrong host.
+                        qa.action.target = incident.ioc_value;
                     else if (qa.action.type == ActionType::ACT_QUARANTINE)
                         qa.action.target = std::to_string(incident.device_id);
                     else if (qa.action.type == ActionType::ACT_WEBHOOK)
@@ -199,19 +217,95 @@ public:
     // BLOCKLIST / QUARANTINE ACCESS
     // =========================================================================
     bool is_ip_blocked(const std::string& ip) const {
+        seahorse::IpAddr a;
+        if (!seahorse::parse_ip(ip, a)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        auto it = blocklist_.find(ip);
-        if (it == blocklist_.end()) return false;
-        return (it->second.expires_at_ms == 0 || now_ms <= it->second.expires_at_ms);
+        auto it = blocklist_.find(a.str());
+        return it != blocklist_.end() && clock_() < it->second.expires_at_ms;
     }
 
+    // Live entries only.
     std::vector<BlockEntry> get_blocklist() const {
         std::lock_guard<std::mutex> lock(mutex_);
+        const int64_t now_ms = clock_();
         std::vector<BlockEntry> r;
-        for (const auto& kv : blocklist_) r.push_back(kv.second);
+        for (const auto& kv : blocklist_)
+            if (now_ms < kv.second.expires_at_ms) r.push_back(kv.second);
         return r;
+    }
+
+    // --- Analyst release ---
+    bool release_ip(const std::string& ip, const std::string& by) {
+        seahorse::IpAddr a;
+        if (!seahorse::parse_ip(ip, a)) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (blocklist_.erase(a.str()) == 0) return false;
+        audit_operator_locked(ActionType::ACT_BLOCK_IP, a.str(), "Block released", by);
+        return true;
+    }
+
+    bool release_device(int32_t dev, const std::string& by) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (quarantined_.erase(dev) == 0) return false;
+        audit_operator_locked(ActionType::ACT_QUARANTINE, std::to_string(dev),
+                              "Quarantine released", by);
+        return true;
+    }
+
+    // =========================================================================
+    // KILL SWITCH -- flush every block and quarantine, refuse new ones
+    // =========================================================================
+    // The state is the presence of kill_switch_file, so it survives a restart
+    // and can be thrown from a shell when the REST API is unreachable. Returns
+    // false when the state could not be written to disk: engaging still holds in
+    // memory, releasing does not happen.
+    bool engage_kill_switch(const std::string& by) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string& path = guard_.config().kill_switch_file;
+        bool persisted = false;
+        if (!path.empty()) {
+            std::ofstream f(path, std::ios::app);
+            f << "engaged\n";
+            f.close();
+            persisted = !f.fail();
+        }
+        kill_in_memory_ = !persisted;
+        engage_locked(by);
+        return persisted || path.empty();
+    }
+
+    bool release_kill_switch(const std::string& by) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string& path = guard_.config().kill_switch_file;
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            if (ec) return false;
+        }
+        kill_in_memory_ = false;
+        disengage_locked(by);
+        return true;
+    }
+
+    bool kill_switch_engaged() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return killed_;
+    }
+
+    struct GuardrailStatus {
+        bool   dry_run = true, kill_switch = false;
+        size_t slots_used = 0, slots_max = 0, refused = 0, allowlist = 0;
+        std::vector<std::string> problems;
+    };
+    GuardrailStatus guardrail_status() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        GuardrailStatus g;
+        g.dry_run = guard_.dry_run();   g.kill_switch = killed_;
+        g.slots_used = guard_.slots_used(clock_());
+        g.slots_max = static_cast<size_t>(guard_.config().max_actions);
+        g.refused = total_refused_;     g.allowlist = guard_.allowlist_size();
+        g.problems = guard_.problems();
+        return g;
     }
 
     bool is_device_quarantined(int32_t dev) const {
@@ -234,11 +328,15 @@ public:
     size_t total_incidents() const       { return total_incidents_.load(); }
     size_t total_actions_queued() const  { return total_actions_queued_.load(); }
     size_t total_actions_executed() const { return total_actions_executed_.load(); }
-    size_t blocked_count() const         { std::lock_guard<std::mutex> lock(mutex_); return blocklist_.size(); }
+    size_t blocked_count() const         { return get_blocklist().size(); }
     size_t quarantined_count() const     { std::lock_guard<std::mutex> lock(mutex_); return quarantined_.size(); }
     size_t playbook_count() const        { std::lock_guard<std::mutex> lock(mutex_); return playbooks_.size(); }
 
 private:
+    // AsyncLogger::Level values, which the server callback casts back.
+    static constexpr int LOG_WARN_LEVEL  = 1;
+    static constexpr int LOG_ERROR_LEVEL = 2;
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::thread worker_;
@@ -253,6 +351,21 @@ private:
     std::set<int32_t> quarantined_;
     std::vector<ActionResult> audit_;
 
+    // --- Guardrails (all under mutex_) ---
+    seahorse::IrGuardrails guard_;
+    std::function<int64_t()> clock_ = [] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    };
+    bool   killed_         = false;
+    bool   kill_in_memory_ = false;   // engaged, but the file could not be written
+    bool   cap_announced_  = false;
+    size_t total_refused_  = 0;
+    // Dry-run stand-ins for blocklist_ / quarantined_, so repeats are counted
+    // the way they would be with enforcement on.
+    std::map<std::string, int64_t> shadow_blocks_;
+    std::set<int32_t> shadow_quarantined_;
+
     struct QueuedAction {
         Incident incident;
         ResponseAction action;
@@ -266,6 +379,8 @@ private:
 
     void process_loop() {
         while (running_) {
+            poll_kill_switch();
+            purge_expired();
             QueuedAction qa;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -291,41 +406,179 @@ private:
         }
     }
 
+    void purge_expired() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const int64_t now_ms = clock_();
+        for (auto it = blocklist_.begin(); it != blocklist_.end();)
+            it = now_ms >= it->second.expires_at_ms ? blocklist_.erase(it) : std::next(it);
+        for (auto it = shadow_blocks_.begin(); it != shadow_blocks_.end();)
+            it = now_ms >= it->second ? shadow_blocks_.erase(it) : std::next(it);
+    }
+
+    // --- Kill switch internals -------------------------------------------------
+    void poll_kill_switch() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const std::string& path = guard_.config().kill_switch_file;
+        if (path.empty()) return;
+        std::error_code ec;
+        const bool present = std::filesystem::exists(path, ec);
+        // Unreadable state counts as engaged.
+        const bool want = present || ec || kill_in_memory_;
+        if (want && !killed_) engage_locked("file");
+        else if (!want && killed_) disengage_locked("file");
+    }
+
+    void engage_locked(const std::string& by) {
+        const std::string flushed = std::to_string(blocklist_.size()) + " blocks, "
+            + std::to_string(quarantined_.size()) + " quarantines flushed";
+        killed_ = true;
+        blocklist_.clear();       quarantined_.clear();
+        shadow_blocks_.clear();   shadow_quarantined_.clear();
+        audit_operator_locked(ActionType::ACT_LOG, "kill_switch", "Kill switch ENGAGED, " + flushed, by);
+    }
+
+    void disengage_locked(const std::string& by) {
+        killed_ = false;
+        audit_operator_locked(ActionType::ACT_LOG, "kill_switch", "Kill switch released", by);
+    }
+
+    // --- Audit -----------------------------------------------------------------
+    void push_audit_locked(ActionResult r) {
+        audit_.push_back(std::move(r));
+        if (audit_.size() > 10000)
+            audit_.erase(audit_.begin(), audit_.begin() + static_cast<long>(audit_.size() - 5000));
+    }
+
+    void audit_operator_locked(ActionType type, const std::string& target,
+                               const std::string& what, const std::string& by) {
+        ActionResult r;
+        r.timestamp_ms = clock_();
+        r.incident_source = "operator";
+        r.incident_category = "guardrail";
+        r.action_type = type;   r.target = target;
+        r.success = true;       r.outcome = "done";
+        r.detail = what + " (by " + by + ")";
+        if (log_cb_) log_cb_(LOG_WARN_LEVEL, "[IR] " + r.detail + " | target=" + target);
+        push_audit_locked(std::move(r));
+    }
+
+    // --- Gate ------------------------------------------------------------------
+    // Everything except log and webhook is meant to change something, so it goes
+    // through the kill switch and dry run even where the action is still only
+    // recorded. Returns true when the caller should apply the action.
+    bool gate_locked(const QueuedAction& qa, int64_t now_ms, ActionResult& r) {
+        auto refuse = [&](const std::string& why) {
+            r.outcome = "refused";
+            r.detail  = "Refused " + action_type_str(qa.action.type) + ": " + why;
+            total_refused_++;
+            return false;
+        };
+        if (killed_) return refuse("kill switch engaged");
+
+        const bool dry = guard_.dry_run();
+        const bool block = qa.action.type == ActionType::ACT_BLOCK_IP;
+        const bool quarantine = qa.action.type == ActionType::ACT_QUARANTINE;
+
+        if (block || quarantine) {
+            seahorse::IrDecision d = block
+                ? guard_.check_block(qa.action.target, qa.incident.machine_ip)
+                : guard_.check_quarantine(qa.incident.device_id);
+            if (!d.target.empty()) r.target = d.target;
+            if (!d.allowed) return refuse(d.reason);
+
+            bool live = false;
+            if (block) {
+                auto b = blocklist_.find(r.target);
+                auto w = shadow_blocks_.find(r.target);
+                live = dry ? (w != shadow_blocks_.end() && now_ms < w->second)
+                           : (b != blocklist_.end() && now_ms < b->second.expires_at_ms);
+            } else {
+                live = (dry ? shadow_quarantined_ : quarantined_).count(qa.incident.device_id) > 0;
+            }
+            if (!live && !guard_.take_slot(now_ms)) {
+                if (!cap_announced_ && log_cb_)
+                    log_cb_(LOG_ERROR_LEVEL, "[IR] BLAST-RADIUS CAP reached: "
+                        + std::to_string(guard_.config().max_actions) + " new actions in "
+                        + std::to_string(guard_.config().window_s)
+                        + "s. Alert-only until the window clears; an analyst should look now.");
+                cap_announced_ = true;
+                return refuse("blast-radius cap reached");
+            }
+            if (!live) cap_announced_ = false;
+            if (dry && block) {
+                int64_t& until = shadow_blocks_[r.target];
+                until = std::max(until, now_ms + guard_.block_lifetime_ms(qa.action.duration_s));
+            } else if (dry) {
+                shadow_quarantined_.insert(qa.incident.device_id);
+            }
+        }
+        if (dry) {
+            r.outcome = "dry_run";
+            r.detail  = "Dry run, would " + action_type_str(qa.action.type) + ": " + r.target;
+            return false;
+        }
+        return true;
+    }
+
     void execute_action(const QueuedAction& qa) {
         ActionResult r;
-        auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        r.timestamp_ms = now_ms;
-        r.device_id = qa.incident.device_id;
-        r.incident_source = qa.incident.source;
-        r.incident_category = qa.incident.category;
-        r.severity = qa.incident.severity;
-        r.action_type = qa.action.type;
-        r.target = qa.action.target;
+        // Checked per action, so throwing the switch stops a queued burst.
+        poll_kill_switch();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const int64_t now_ms = clock_();
+            r.timestamp_ms = now_ms;
+            r.device_id = qa.incident.device_id;
+            r.incident_source = qa.incident.source;
+            r.incident_category = qa.incident.category;
+            r.severity = qa.incident.severity;
+            r.action_type = qa.action.type;
+            r.target = qa.action.target;
 
+            const bool notify_only = qa.action.type == ActionType::ACT_LOG
+                                  || qa.action.type == ActionType::ACT_WEBHOOK;
+            if (notify_only || gate_locked(qa, now_ms, r)) {
+                apply_locked(qa, now_ms, r);
+                r.outcome = r.success ? "done" : "failed";
+            }
+        }
+        total_actions_executed_++;
+
+        if (log_cb_) {
+            const int level = r.outcome == "failed" ? LOG_ERROR_LEVEL : LOG_WARN_LEVEL;
+            log_cb_(level, "[IR] " + action_type_str(qa.action.type)
+                + " | rule=" + qa.rule_name + " | dev=" + std::to_string(qa.incident.device_id)
+                + " | " + r.detail);
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        push_audit_locked(std::move(r));
+    }
+
+    void apply_locked(const QueuedAction& qa, int64_t now_ms, ActionResult& r) {
         switch (qa.action.type) {
             case ActionType::ACT_LOG:
                 r.success = true;
                 r.detail = "Incident logged: " + qa.incident.description;
                 break;
             case ActionType::ACT_BLOCK_IP: {
-                std::lock_guard<std::mutex> lock(mutex_);
-                BlockEntry be;
-                be.ip = qa.action.target; be.blocked_at_ms = now_ms;
-                be.expires_at_ms = qa.action.duration_s > 0 ? now_ms + qa.action.duration_s * 1000LL : 0;
-                be.reason = qa.incident.description; be.device_id = qa.incident.device_id;
-                blocklist_[qa.action.target] = be;
+                const int64_t until = now_ms + guard_.block_lifetime_ms(qa.action.duration_s);
+                BlockEntry& be = blocklist_[r.target];
+                // A shorter playbook must not cut a longer block short.
+                if (until > be.expires_at_ms) {
+                    be.ip = r.target;           be.blocked_at_ms = now_ms;
+                    be.expires_at_ms = until;   be.reason = qa.incident.description;
+                    be.device_id = qa.incident.device_id;
+                }
                 r.success = true;
-                r.detail = "IP blocked: " + qa.action.target;
+                r.detail = "IP blocked: " + r.target;
                 break;
             }
-            case ActionType::ACT_QUARANTINE: {
-                std::lock_guard<std::mutex> lock(mutex_);
+            case ActionType::ACT_QUARANTINE:
                 quarantined_.insert(qa.incident.device_id);
                 r.success = true;
                 r.detail = "Device quarantined: " + std::to_string(qa.incident.device_id);
                 break;
-            }
             case ActionType::ACT_WEBHOOK:
                 r.success = !qa.action.target.empty();
                 r.detail = r.success ? "Webhook queued: " + qa.action.target : "No webhook URL";
@@ -343,18 +596,6 @@ private:
                 r.detail = "User flagged from device " + std::to_string(qa.incident.device_id);
                 break;
         }
-        total_actions_executed_++;
-
-        if (log_cb_) {
-            log_cb_(r.success ? 1 : 3, "[IR] " + action_type_str(qa.action.type)
-                + " | rule=" + qa.rule_name + " | dev=" + std::to_string(qa.incident.device_id)
-                + " | " + r.detail);
-        }
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        audit_.push_back(std::move(r));
-        if (audit_.size() > 10000)
-            audit_.erase(audit_.begin(), audit_.begin() + static_cast<long>(audit_.size() - 5000));
     }
 
     void init_default_playbooks() {

@@ -387,6 +387,13 @@ contain a `#`.
 | `ir_enabled` | `true` | Enable automated incident response |
 | `ir_webhook_url` | _(empty)_ | Webhook URL for notifications |
 | `ir_script_dir` | `scripts` | Directory for response scripts |
+| `ir_dry_run` | `true` | Evaluate and audit actions without blocking or quarantining anything |
+| `ir_allowlist` | _(empty)_ | Comma-separated IPs and CIDRs that are never blocked. Required before dry run can be turned off |
+| `ir_protected_devices` | _(empty)_ | Comma-separated device ids that are never quarantined |
+| `ir_max_actions` | `20` | New blocks + quarantines allowed per window (0 = never act) |
+| `ir_window_s` | `600` | Length of that window in seconds |
+| `ir_max_block_s` | `86400` | Longest lifetime of any block |
+| `ir_kill_switch_file` | `ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused |
 
 #### Phase 9: Fleet Management
 
@@ -677,6 +684,16 @@ Seven built-in playbooks map detection events to automated response actions:
 
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 
+**Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet.
+
+**Guardrails (Phase 36).** Every action except log and webhook passes these checks first. The audit trail records the result as `done`, `dry_run`, `refused` or `failed`.
+
+- *Dry run* is on by default. It stays on if `ir_allowlist` is empty or has an entry that does not parse, and the server logs the reason at startup.
+- *Targets.* A block needs one literal remote IP address from the detection. Domains, hashes and ranges are refused, and so is the reporting device's own address. Loopback, link-local, multicast and `ir_allowlist` addresses are never blocked.
+- *Blast-radius cap.* After `ir_max_actions` new blocks and quarantines in `ir_window_s`, further ones are refused and one error is logged. Extending a live block does not count.
+- *Expiry.* No block lasts longer than `ir_max_block_s`. Quarantines last until an analyst releases them.
+- *Kill switch.* Create the file named by `ir_kill_switch_file`, or call `POST /api/ir/kill-switch`. All blocks and quarantines are dropped within about a second and new ones are refused, across restarts, until the file is removed or the switch is released.
+
 ### 7.7 Agent Fleet Management (Phase 9)
 
 Every connecting agent is automatically registered in the device inventory. The fleet manager tracks hostname, IP, OS, agent version, first/last seen timestamps, and per-device threat/alert/FIM counters. Devices are classified as online (< 5min), stale (< 15min), or offline (>= 15min) based on last contact time. A health score (0.0-1.0) is computed based on connectivity freshness and threat history.
@@ -777,6 +794,9 @@ Authorization: Bearer your-secret-token-here
 | `GET` | `/api/ir/actions` | IR audit trail |
 | `GET` | `/api/ir/blocklist` | Blocked IPs |
 | `GET` | `/api/ir/quarantined` | Quarantined device IDs |
+| `GET` | `/api/ir/guardrails` | Dry-run, kill switch and cap state, and any config problems |
+| `POST` | `/api/ir/release` | Release `{"ip":"..."}` or `{"device_id":N}` (analyst) |
+| `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin) |
 | `GET` | `/api/correlations?limit=50` | Correlated incidents |
 
 **Example usage with curl:**
