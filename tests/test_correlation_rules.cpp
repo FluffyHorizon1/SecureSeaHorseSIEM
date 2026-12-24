@@ -571,6 +571,109 @@ int main() {
         CHECK(corr_events_from_fim_alerts({}).empty());
     }
 
+    // ---- The window holds only events that some rule can use ----------------
+    {
+        CorrelationEngine corr;
+        ingest_all(corr, ioc_events(701));
+        const size_t useful = corr.window_size();
+        CHECK(useful > 0);
+
+        CorrEvent other;   // what a busy decoy sends all day; no rule names it
+        other.device_id    = 702;
+        other.timestamp_ms = now_ms();
+        other.source       = "chimera";
+        other.category     = "deception.session.start";
+        other.severity     = "low";
+        corr.ingest(other);
+        CHECK(corr.window_size() == useful);
+        if (corr.window_size() == useful) {
+            // More of them than the window can hold leave the first half of an
+            // incident where it is.
+            for (int i = 0; i < 50000; ++i) corr.ingest(other);
+            CHECK(corr.window_size() == useful);
+            CHECK(corr.total_events() == useful + 50001);
+            ingest_all(corr, exfil_events(701));
+            CHECK(fired(corr, "ioc_then_exfil"));
+        }
+    }
+    {
+        // An event that is not kept still makes the engine look at the window.
+        // Incidents held back by a cooldown come out that way. A rule added
+        // late stands in for the end of a cooldown here.
+        CorrelationEngine corr;
+        ingest_auth_lines(corr, 703, {kSudoLine, kSudoLine});
+        CorrelationRule late;
+        late.name       = "two_sudo";
+        late.severity   = "high";
+        late.min_events = 2;
+        late.stages.push_back({seahorse::corr_source::kSession, cat::kPrivEscalation, "medium"});
+        corr.add_rule(late);
+        CHECK(!fired(corr, "two_sudo"));
+
+        CorrEvent unrelated;
+        unrelated.device_id    = 703;
+        unrelated.timestamp_ms = now_ms();
+        unrelated.source       = "connection";
+        unrelated.category     = "suspicious_connection";
+        unrelated.severity     = "medium";
+        const size_t kept = corr.window_size();
+        corr.ingest(unrelated);
+        CHECK(corr.window_size() == kept);
+        CHECK(fired(corr, "two_sudo"));
+    }
+    {
+        // 200 logins and one attack: the incident counts them all and lists 100.
+        CorrEvent login;
+        login.device_id    = 705;
+        login.timestamp_ms = now_ms();
+        login.source       = seahorse::corr_source::kSession;
+        login.category     = "login_success";
+        login.severity     = "low";
+        CorrEvent attack = login;
+        attack.source   = seahorse::corr_source::kTraffic;
+        attack.category = cat::kBruteforce;
+        attack.severity = "high";
+        CorrelationEngine corr;
+        for (int i = 0; i < 200; ++i) corr.ingest(login);
+        CHECK(corr.total_incidents() == 0);
+        CHECK(corr.window_walks() == 0);
+        corr.ingest(attack);
+        const auto incidents = corr.get_recent_incidents();
+        CHECK(incidents.size() == 1 && incidents[0].rule_name == "brute_force_then_login");
+        CHECK(incidents.size() == 1 && incidents[0].event_count == 201);
+        CHECK(incidents.size() == 1 && incidents[0].events.size() == 100);
+        CHECK(incidents.size() == 1 && incidents[0].events.back() == "traffic/bruteforce from device 705");
+        CHECK(corr.incidents_to_json().find("\"event_count\":201,") != std::string::npos);
+
+        // The flood goes on. The window is walked when a rule can fire, not for
+        // every event: that made each one slower than the one before.
+        for (int i = 1; i <= 20000; ++i) corr.ingest(i % 500 ? login : attack);
+        CHECK(corr.window_size() == 20201);
+        CHECK(corr.window_walks() == corr.total_incidents());
+    }
+    {
+        // Rules that are switched off keep nothing.
+        CorrEvent decoy;
+        decoy.device_id    = 704;
+        decoy.timestamp_ms = now_ms();
+        decoy.source       = "chimera";
+        decoy.category     = "deception.auth.attempt";
+        decoy.severity     = "medium";
+        CorrelationRule rule;
+        rule.name    = "decoy_touched";
+        rule.enabled = false;
+        rule.stages.push_back({"chimera", "", "medium"});
+        CorrelationEngine off;
+        off.add_rule(rule);
+        off.ingest(decoy);
+        CHECK(off.window_size() == 0);
+        rule.enabled = true;
+        CorrelationEngine on;
+        on.add_rule(rule);
+        on.ingest(decoy);
+        CHECK(on.window_size() == 1);
+    }
+
     // ---- server.cpp feeds the correlator and the IR engine through them -----
     {
         const std::string server =

@@ -10,6 +10,8 @@
 #include <cstring>
 #include <fstream>
 #include <random>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -111,6 +113,497 @@ static ValidateResult must_parse(const std::string& line) {
         return r;
     }
     return validate_event(p.value);
+}
+
+// A sensor that signs with the published test key.
+struct TestSensor {
+    static constexpr const char* kId = "3f6c2a1e-8b4d-4e7a-9c15-2d8e6f0a7b93";
+    static constexpr int32_t kDevice = 1988090721;
+    uint8_t seed[32] = {};
+
+    TestSensor() {
+        JVal fix;
+        std::vector<uint8_t> bytes;
+        CHECK(load_fixture(fix));
+        const JVal* key = j_get(fix, "test_key");
+        const JVal* hex = key ? j_get(*key, "seed_hex") : nullptr;
+        CHECK(hex && from_hex(hex->str, bytes) && bytes.size() == 32);
+        if (bytes.size() == 32) std::memcpy(seed, bytes.data(), 32);
+    }
+
+    static void enrol(Pipeline& pipe) {
+        CHECK(pipe.enrol_test_only_label("scs", kId, "test-only-k1", kChimeraTestOnlyPubkey) ==
+              EnrolError::Ok);
+    }
+
+    // `raw` comes from minimal(). Gives it its own event and session id, and a
+    // time `ms` after 2026-11-28T18:00:00Z (less than an hour).
+    std::string sign(std::string raw, unsigned event, unsigned session, unsigned ms = 2726014) const {
+        char text[40];
+        std::snprintf(text, sizeof text, "%012x", event);
+        raw.replace(raw.find("66dd2431755d"), 12, text);
+        std::snprintf(text, sizeof text, "%012x", session);
+        raw.replace(raw.find("45bbf10579c0"), 12, text);
+        std::snprintf(text, sizeof text, "18:%02u:%02u.%03uZ", (ms / 60000) % 60, (ms / 1000) % 60, ms % 1000);
+        raw.replace(raw.find("18:45:26.014Z"), 13, text);
+        JsonParse body = parse_json(raw);
+        CHECK(body.ok);
+        uint8_t sig[64] = {};
+        if (body.ok) CHECK(sign_msg(seed, signing_input(body.value), sig));
+        return body.ok ? with_sig(body.value, "test-only-k1", sig) : std::string();
+    }
+
+    IngestResult send(Pipeline& pipe, int64_t seq, int64_t now_ms,
+                      const std::vector<std::string>& records) const {
+        return pipe.ingest(batch_of(kDevice, seq, static_cast<uint64_t>(now_ms), records), now_ms);
+    }
+};
+
+static std::string heartbeat_raw() {
+    return minimal("sensor.heartbeat", "{\"interval_secs\":300}", "production", "sensor", "sensor",
+                   "0.0.0.0", 0, "0.0.0.0", 0);
+}
+
+static std::string handshake_raw(const char* src = "203.0.113.7",
+                                 const char* hassh = "0123456789abcdef0123456789abcdef") {
+    const std::string data = std::string("{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\",") +
+        "\"hassh\":\"" + hassh + "\",\"hassh_algorithms\":\"curve25519;aes128-ctr;hmac-sha2;none\"}";
+    return minimal("ssh.handshake", data.c_str(), "production", "ssh", "openssh", src, 22,
+                   "198.51.100.2", 22);
+}
+
+static void test_duplicates(const TestSensor& sensor) {
+    // Delivered twice, every kind of record is a duplicate, handshakes too.
+    Pipeline pipe;
+    TestSensor::enrol(pipe);
+    const std::vector<std::string> records = {
+        sensor.sign(heartbeat_raw(), 1, 1),
+        sensor.sign(minimal("session.start", "{\"transport\":\"tcp\"}", "production"), 2, 2),
+        sensor.sign(handshake_raw(), 3, 3),
+        sensor.sign(handshake_raw(), 4, 3),   // a second one in the same session
+    };
+    const IngestResult once = sensor.send(pipe, 1, 1000000, records);
+    CHECK(once.accepted == 3);
+    CHECK(once.rejected == 1 && once.records_out[3].reason == "session_kind_repeat");
+    const IngestResult again = sensor.send(pipe, 1, 1100000, records);
+    CHECK(again.accepted == 0);
+    CHECK(again.rejected == 0);
+    CHECK(again.duplicates == 4);
+
+    // The sensor stops. Its last batch keeps arriving, and it is still
+    // reported silent: 2 x 300 s + 300 s after the last new record.
+    size_t notices = again.notices.size();
+    for (int64_t now = 1200000; now <= 1800000; now += 100000)
+        notices += sensor.send(pipe, 1, now, records).notices.size();
+    CHECK(notices == 0);
+    const IngestResult late = sensor.send(pipe, 1, 1900000, records);
+    CHECK(late.notices.size() == 1);
+    CHECK(late.notices.size() == 1 && late.notices[0].name == "deception.sensor.silent");
+}
+
+// 2026-11-28T18:00:00Z, the hour that TestSensor::sign() counts from.
+static int64_t signing_hour() {
+    static const int64_t at_ms = must_parse(handshake_raw()).view.ts_ms - 2726014;
+    return at_ms;
+}
+
+static void test_memory_is_bounded(const TestSensor& sensor) {
+    const int64_t hour = signing_hour();
+    const std::string start = minimal("session.start", "{\"transport\":\"tcp\"}", "production");
+    CHECK(kRememberedPerSensor == 50000);   // docs/CHIMERA_INGEST.md says so
+    CHECK(kSessionsPerSensor == 10000);
+    {
+        // Room for 50 records and 20 sessions. 200 records arrive, one per second,
+        // every other one an SSH handshake.
+        Pipeline pipe(50, 20);
+        TestSensor::enrol(pipe);
+        std::vector<std::string> sent;
+        for (unsigned n = 1; n <= 200; ++n) {
+            sent.push_back(n % 2 ? sensor.sign(start, n, n, n * 1000)
+                                 : sensor.sign(handshake_raw(), n, n, n * 1000));
+            CHECK(sensor.send(pipe, n, hour + n * 1000 + 40, {sent.back()}).accepted == 1);
+        }
+        CHECK(pipe.footprint().events == 50);
+        CHECK(pipe.footprint().sessions == 20);
+
+        // Played back, the remembered ones are duplicates and the forgotten
+        // ones are refused. None is accepted a second time.
+        int duplicates = 0, refused = 0, other = 0;
+        for (const std::string& record : sent) {
+            const IngestResult r = sensor.send(pipe, 201, hour + 300000, {record});
+            if (r.duplicates == 1) ++duplicates;
+            else if (r.rejected == 1 && r.records_out[0].reason == "replay_window") ++refused;
+            else ++other;
+        }
+        CHECK(duplicates == 50);
+        CHECK(refused == 150);
+        CHECK(other == 0);
+
+        // A record that arrives late, but was signed after the forgotten ones, is
+        // taken.
+        CHECK(sensor.send(pipe, 202, hour + 300000, {sensor.sign(start, 900, 900, 175500)}).accepted == 1);
+
+        // A record that is refused is no sign of life either: 900 s after the last
+        // new one the sensor is reported silent.
+        CHECK(sensor.send(pipe, 203, hour + 300000, {sensor.sign(heartbeat_raw(), 901, 901, 300000)}).health_updates == 1);
+        for (int64_t after = 100000; after <= 900000; after += 100000) {
+            const IngestResult r = sensor.send(pipe, 204, hour + 300000 + after, {sent[0]});
+            CHECK(r.records_out[0].reason == "replay_window");
+            CHECK(r.notices.size() == (after == 900000 ? 1u : 0u));
+        }
+    }
+    {
+        // Age alone refuses nothing: an old backlog is taken, newest first too, and
+        // so is one that was held up while many newer records arrived.
+        Pipeline pipe(50);
+        TestSensor::enrol(pipe);
+        CHECK(sensor.send(pipe, 1, hour + 3500000, {sensor.sign(start, 1, 1, 3000000)}).accepted == 1);
+        CHECK(sensor.send(pipe, 2, hour + 3500000, {sensor.sign(start, 2, 2, 5)}).accepted == 1);
+        int taken = 0;
+        for (unsigned n = 200; n > 0; --n)
+            taken += sensor.send(pipe, 3, hour + 3500000, {sensor.sign(start, 10 + n, 10 + n, 2000000 + n * 1000)}).accepted;
+        CHECK(taken == 200);
+        taken = 0;
+        for (unsigned n = 0; n < 10; ++n)   // from the minutes nothing has come from yet
+            taken += sensor.send(pipe, 4, hour + 3500000, {sensor.sign(start, 300 + n, 300 + n, 1000000 + n * 1000)}).accepted;
+        CHECK(taken == 10);
+    }
+    {
+        // Two handshakes of one session count once, also for a session older than
+        // all those that are remembered.
+        Pipeline pipe(50, 5);
+        TestSensor::enrol(pipe);
+        for (unsigned n = 1; n <= 8; ++n)
+            CHECK(sensor.send(pipe, n, hour + 3500000, {sensor.sign(handshake_raw(), n, n, 3000000 + n)}).accepted == 1);
+        const IngestResult old = sensor.send(pipe, 9, hour + 3500000,
+            {sensor.sign(handshake_raw(), 20, 20, 1000), sensor.sign(handshake_raw(), 21, 20, 1001)});
+        CHECK(old.accepted == 1);
+        CHECK(old.records_out[1].reason == "session_kind_repeat");
+        CHECK(pipe.footprint().sessions == 5);
+    }
+    {
+        // Device ids that no signature backs up are not collected without end.
+        Pipeline pipe;
+        for (int32_t n = 0; n < 5000; ++n) (void)pipe.ingest(batch_of((1 << 30) + n, 1, 1, {start}), 1);
+        CHECK(pipe.footprint().devices == 4096);
+        TestSensor::enrol(pipe);
+        CHECK(sensor.send(pipe, 7, hour, {sensor.sign(start, 1, 1)}).accepted == 1);
+        CHECK(pipe.footprint().devices == 4097);
+        CHECK(sensor.send(pipe, 9, hour, {sensor.sign(start, 2, 2)}).batch_seq_gap);
+    }
+    {
+        // One fingerprint seen from 300 addresses within the hour.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        size_t notices = 0;
+        for (unsigned n = 1; n <= 300; ++n) {
+            const std::string ip = "198.51." + std::to_string(n / 200) + "." + std::to_string(n % 200);
+            notices += sensor.send(pipe, n, hour + n * 1000, {sensor.sign(handshake_raw(ip.c_str()), n, n, n * 1000)})
+                           .notices.size();
+        }
+        CHECK(notices == 1);
+        CHECK(pipe.footprint().prefixes == 64);
+    }
+    {
+        // Counters this version does not know: each name once, and not without end.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        for (unsigned n = 1; n <= 60; ++n) {
+            // Every name comes twice in a row, 30 of the 40 before the list is full.
+            const std::string data = "{\"events_dropped_error\":1,\"future_" + std::to_string(n < 20 ? n / 2 : n) + "\":1}";
+            const IngestResult r = sensor.send(pipe, n, hour + n * 60000,
+                {sensor.sign(minimal("sensor.health", data.c_str(), "production", "sensor", "sensor",
+                                     "0.0.0.0", 0, "0.0.0.0", 0), n, 1, (n % 60) * 60000 + n)});
+            CHECK(r.health_updates == 1);
+        }
+        HealthView view;
+        CHECK(pipe.health("scs", TestSensor::kId, view));
+        CHECK(view.ignored_members.size() == 32);
+        const std::set<std::string> names(view.ignored_members.begin(), view.ignored_members.end());
+        CHECK(names.size() == view.ignored_members.size());
+    }
+}
+
+static void test_clock_corrected(const TestSensor& sensor) {
+    // For a while a clock is half an hour ahead: the sensor's alone, or the
+    // server's as well, because both follow the same source. More records come in
+    // that time than the pipeline remembers. Then the clock is set right.
+    const int64_t hour = signing_hour();
+    const int64_t minute = 60000;
+    const std::string start = minimal("session.start", "{\"transport\":\"tcp\"}", "production");
+    for (const bool server_too : {false, true}) {
+        Pipeline pipe(50);
+        TestSensor::enrol(pipe);
+        std::vector<std::string> taken;
+        unsigned id = 0;
+        auto send = [&](unsigned count, unsigned from_ms, unsigned ahead_ms) {
+            int accepted = 0;
+            for (unsigned n = 0; n < count; ++n) {
+                const unsigned at_ms = from_ms + n * 100;
+                ++id;
+                const std::string record = sensor.sign(start, id, id, at_ms + ahead_ms);
+                const int64_t received = hour + at_ms + 40 + (server_too ? ahead_ms : 0);
+                const IngestResult r = sensor.send(pipe, id, received, {record});
+                accepted += r.accepted;
+                if (r.accepted == 1) taken.push_back(record);
+            }
+            return accepted;
+        };
+        CHECK(send(20, 0, 0) == 20);
+        CHECK(send(120, 10000, 30 * 60000) == 120);
+        CHECK(send(100, 30000, 0) == 100);        // nothing is refused once it is right
+        for (const int64_t now : {hour + minute, hour + 45 * minute}) {
+            int again = 0;
+            for (const std::string& record : taken) again += sensor.send(pipe, 1, now, {record}).accepted;
+            CHECK(again == 0);                    // and nothing is taken twice
+        }
+        CHECK(pipe.footprint().events == 50);
+        CHECK(send(10, 51 * 60000, 0) == 10);
+    }
+}
+
+static void test_fingerprint_table(const TestSensor& sensor) {
+    const int64_t hour = signing_hour();
+    const int64_t day = 86400000;
+    const char* fresh = "ffffffffffffffffffffffffffffffff";
+    unsigned id = 0;
+    int64_t now = hour + 3600000;
+    // One handshake, signed `ms` after the hour. Returns the number of notices.
+    auto seen = [&](Pipeline& pipe, const char* hassh, unsigned host, unsigned ms, const char* date = "2026-11-28") {
+        ++id;
+        std::string raw = handshake_raw(("203.0.113." + std::to_string(host)).c_str(), hassh);
+        raw.replace(raw.find("2026-11-28"), 10, date);
+        return sensor.send(pipe, id, now, {sensor.sign(raw, id, id, ms)}).notices.size();
+    };
+    auto from_twelve_hosts = [&](Pipeline& pipe) {
+        size_t notices = 0;
+        for (unsigned host = 1; host <= 12; ++host) notices += seen(pipe, fresh, host, host * 1000);
+        return notices;
+    };
+    {
+        // Full of fingerprints last seen a day ago: they make room.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        pipe.prefill_hassh_slots("scs", 4096, hour - day, false);
+        CHECK(from_twelve_hosts(pipe) == 1);
+        CHECK(pipe.hassh_overflow_count("scs") == 0);
+        CHECK(pipe.footprint().fingerprints == 1);
+    }
+    {
+        // Full of fingerprints seen today: a sixteenth of them makes room.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        pipe.prefill_hassh_slots("scs", 4096, hour - day / 2, false);
+        CHECK(from_twelve_hosts(pipe) == 1);
+        CHECK(pipe.hassh_overflow_count("scs") == 0);
+        CHECK(pipe.footprint().fingerprints == 4096 - 256 + 1);
+    }
+    {
+        // Full of fingerprints that had their notice today: they stay.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        pipe.prefill_hassh_slots("scs", 4096, hour - day / 2, true);
+        CHECK(from_twelve_hosts(pipe) == 0);
+        CHECK(pipe.hassh_overflow_count("scs") == 12);
+        CHECK(pipe.footprint().fingerprints == 4096);
+    }
+    {
+        // One host with ever new fingerprints does not keep the others out.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        pipe.prefill_hassh_slots("scs", 4096, hour, false);
+        size_t notices = 0;
+        for (unsigned host = 1; host <= 12; ++host) {
+            for (unsigned n = 0; n < 100; ++n) {
+                char hassh[40];
+                std::snprintf(hassh, sizeof hassh, "e%031x", host * 1000 + n);
+                notices += seen(pipe, hassh, 200, host * 100000 + n * 10);
+            }
+            notices += seen(pipe, fresh, host, host * 100000 + 5000);
+        }
+        CHECK(notices == 1);
+    }
+    for (const bool one_client : {true, false}) {
+        // A fingerprint seen from nine hosts, then a table full of newer ones and
+        // one more. When the newer ones come from one client, they make room. From
+        // a client each, the one not seen for longest goes, which is the first.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        for (unsigned host = 1; host <= 9; ++host) CHECK(seen(pipe, fresh, host, host * 1000) == 0);
+        pipe.prefill_hassh_slots("scs", 4096, hour + 10000, false, one_client);
+        CHECK(seen(pipe, "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", 200, 20000) == 0);
+        CHECK(pipe.footprint().fingerprints == 4096 - 256 + 1);
+        CHECK(seen(pipe, fresh, 10, 21000) == (one_client ? 1u : 0u));
+    }
+    {
+        // A late record does not push out what was seen after it.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        pipe.prefill_hassh_slots("scs", 4096, hour + 3000000, false);
+        CHECK(seen(pipe, fresh, 1, 1000) == 0);
+        CHECK(pipe.footprint().fingerprints == 4096);
+        CHECK(pipe.hassh_overflow_count("scs") == 1);
+    }
+    {
+        // One notice a day, also when the records arrive newest first.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        size_t notices = 0;
+        for (unsigned n = 40; n >= 1; --n) notices += seen(pipe, fresh, n, n * 60000);
+        CHECK(notices == 1);
+    }
+    {
+        // Nine sources today and one from a month ago are not ten in a day, and
+        // the old record does not make the notice come twice.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        size_t notices = 0;
+        for (unsigned host = 1; host <= 9; ++host) notices += seen(pipe, fresh, host, host * 1000);
+        notices += seen(pipe, fresh, 100, 5000, "2026-10-29");
+        CHECK(notices == 0);
+        CHECK(seen(pipe, fresh, 10, 11000) == 1);
+        CHECK(seen(pipe, fresh, 101, 5000, "2026-10-29") == 0);
+        CHECK(seen(pipe, fresh, 11, 12000) == 0);
+    }
+    now = hour + day + 3600000;
+    {
+        // A late record of a source does not make the source look older than it
+        // is. Nine sources at 18:50, one of them once more from 18:00, and a
+        // tenth just within 24 h of 18:50.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        for (unsigned host = 1; host <= 9; ++host) CHECK(seen(pipe, fresh, host, 3000000 + host) == 0);
+        CHECK(seen(pipe, fresh, 1, 100) == 0);
+        CHECK(seen(pipe, fresh, 10, 60000, "2026-11-29") == 1);
+    }
+    {
+        // Of many sources the newest are kept: 100 of them in five minutes, and
+        // a day later the last twenty still count.
+        Pipeline pipe;
+        TestSensor::enrol(pipe);
+        size_t notices = 0;
+        for (unsigned host = 1; host <= 100; ++host) notices += seen(pipe, fresh, host, host * 3000);
+        CHECK(notices == 1);
+        CHECK(seen(pipe, fresh, 150, 240000, "2026-11-29") == 1);
+    }
+}
+
+static void test_mapped_addresses(const TestSensor& sensor) {
+    using event_detail::mapped_ipv4;
+    CHECK(mapped_ipv4("::ffff:203.0.113.7") == "203.0.113.7");
+    CHECK(mapped_ipv4("::FFFF:cb00:7107") == "203.0.113.7");
+    CHECK(mapped_ipv4("0:0:0:0:0:ffff:203.0.113.7") == "203.0.113.7");
+    CHECK(mapped_ipv4("0:0:0:0:0:ffff:1:2") == "0.1.0.2");
+    for (const char* other : {"203.0.113.7", "2001:db8::1", "::1", "::", "::203.0.113.7", "::fffe:1:2",
+                              "1::ffff:1:2", "64:ff9b::203.0.113.7", "ffff::", "::ffff:0:203.0.113.7",
+                              "2001:db8:0:0:0:ffff:1:2"})
+        CHECK(mapped_ipv4(other).empty());
+
+    // Ten clients behind a dual-stack listener are ten sources, not one.
+    Pipeline pipe;
+    TestSensor::enrol(pipe);
+    size_t notices = 0;
+    std::string indicator, machine_ip;
+    for (unsigned n = 1; n <= 10; ++n) {
+        const std::string ip = "::ffff:203.0.113." + std::to_string(n);
+        std::string raw = handshake_raw(ip.c_str());
+        raw.replace(raw.find("198.51.100.2"), 12, "::ffff:198.51.100.2");
+        const IngestResult r = sensor.send(pipe, n, 1000000, {sensor.sign(raw, n, n)});
+        CHECK(r.accepted == 1);
+        notices += r.notices.size();
+        if (!r.for_correlation.empty()) {
+            indicator = r.for_correlation[0].indicator;
+            machine_ip = r.for_correlation[0].machine_ip;
+        }
+        CHECK(r.records_out[0].stripped.find(ip) != std::string::npos);
+    }
+    CHECK(notices == 1);
+    CHECK(indicator == "203.0.113.10");
+    CHECK(machine_ip == "198.51.100.2");
+}
+
+static void test_long_http_method() {
+    // The correlation detail holds at most 1,024 bytes and is shortened one
+    // character at a time, so whatever goes into it has to be short already.
+    const std::string data = "{\"request\":1,\"method\":{\"text\":\"" + std::string(60000, 'M') +
+        "\"},\"target\":{\"text\":\"/x\"},\"version\":{\"text\":\"HTTP/1.1\"},"
+        "\"headers\":[],\"status\":404}";
+    const ValidateResult vr = must_parse(minimal("http.request", data.c_str(), "production", "http", "nginx"));
+    CHECK(vr.ok);
+    if (!vr.ok) std::printf("    %s\n", vr.error.c_str());
+    const MappedEvent m = map_event(vr.view, 1988090721, 0);
+    CHECK(m.mapped);
+    CHECK(m.event.detail.size() <= 1024);
+    CHECK(m.event.detail.find("\"method\":\"" + std::string(128, 'M') + "\"") != std::string::npos);
+    CHECK(m.event.detail.find("\"target\":\"/x\"") != std::string::npos);
+
+    // A method cut inside a two-byte character ends before it.
+    std::string umlauts;
+    for (int n = 0; n < 100; ++n) umlauts += "\xC3\xA9";
+    const std::string split = "{\"request\":1,\"method\":{\"text\":\"x" + umlauts +
+        "\"},\"target\":{\"text\":\"/\"},\"version\":{\"text\":\"HTTP/1.1\"},\"headers\":[],\"status\":404}";
+    const ValidateResult cut = must_parse(minimal("http.request", split.c_str(), "production", "http", "nginx"));
+    CHECK(cut.ok);
+    CHECK(cut.view.method.size() == 127);
+}
+
+static void test_session_end_ssh() {
+    // docs/CHIMERA_INGEST.md: kexinit_bytes may be absent, but not 0.
+    auto parse = [](const char* ssh) {
+        const std::string data = std::string("{\"reason\":\"client_closed\",\"duration_ms\":1,\"bytes_in\":1,"
+            "\"bytes_out\":1,\"auth_attempts\":0,\"raw_input\":{\"b64\":\"\",\"captured_bytes\":0,"
+            "\"total_bytes\":0,\"sha256\":\"\"},\"ssh\":") + ssh + "}";
+        return must_parse(minimal("session.end", data.c_str(), "production", "ssh", "openssh"));
+    };
+    for (const char* ssh : {"{}", "{\"publickey_offers\":2}"}) {
+        const ValidateResult vr = parse(ssh);
+        CHECK(vr.ok);
+        CHECK(!vr.view.has_kexinit);
+        CHECK(map_event(vr.view, 1988090721, 0).event.detail.find("kexinit") == std::string::npos);
+    }
+    const ValidateResult with = parse("{\"kexinit_bytes\":40}");
+    CHECK(with.ok);
+    CHECK(with.view.has_kexinit);
+    CHECK(with.view.kexinit_bytes == 40);
+    for (const char* ssh : {"{\"kexinit_bytes\":0}", "{\"kexinit_bytes\":\"40\"}", "{\"kexinit_bytes\":-1}",
+                            "{\"kexinit_bytes\":4294967296}", "{\"other\":1}"})
+        CHECK(!parse(ssh).ok);
+}
+
+static void test_url_credentials() {
+    using event_detail::redact_params;
+    using event_detail::restrip_one_url;
+    using event_detail::restrip_urls_in_text;
+    struct Row { const char* in; const char* out; };
+    for (const Row& r : {
+            Row{"wget http://u:pw@h/a?x=1#f -O-", "wget http://h/a -O-"},
+            Row{"wget HTTP://u:pw@h/a?x=1", "wget HTTP://h/a"},
+            Row{"curl Https://u:pw@h/a FTP://b:pw@i/c", "curl Https://h/a FTP://i/c"},
+            Row{"ftp ftp://me@example.com:pw@h/a", "ftp ftp://h/a"},
+            Row{"tftp://h/a@b?k", "tftp://h/a@b"},
+            Row{"echo a@b no url", "echo a@b no url"},
+            Row{"x http://a:p1@h1/x;http://b:p2@h2/y", "x http://h1/x;http://h2/y"},
+            Row{"http://web/http://u:pw@h/a", "http://web/http://h/a"},
+            Row{"http://h/a?next=http://u:pw@i/b tail", "http://h/a tail"},
+            Row{"HTTP://", "HTTP://"},
+        }) {
+        const std::string got = restrip_urls_in_text(r.in);
+        CHECK(got == r.out);
+        if (got != r.out) std::printf("    %s -> %s\n", r.in, got.c_str());
+    }
+    CHECK(restrip_one_url("http://me@example.com:pw@h") == "http://h");
+    CHECK(restrip_one_url("http://h/me@example.com") == "http://h/me@example.com");
+    CHECK(redact_params("http://me@example.com:pw@h/a") == "http://REDACTED@h/a");
+    CHECK(redact_params("http://u:pw@h/a@b") == "http://REDACTED@h/a@b");
+    CHECK(redact_params("/a@b?x=1").find("REDACTED@") == std::string::npos);
+    CHECK(redact_params("http://a:p1@h/x;http://b:p2@i/y") == "http://REDACTED@h/x;http://REDACTED@i/y");
+    CHECK(redact_params("/go?u=HTTP://b:p2@i/y") == "/go?u=HTTP://REDACTED@i/y");
+    CHECK(redact_params("//u:pw@h/a") == "//REDACTED@h/a");
+    CHECK(redact_params("http://@h/a") == "http://@h/a");
+    CHECK(redact_params("http://") == "http://");
+    // The urls a decoy lists stay lower case only.
+    CHECK(event_detail::absolute_decoy_url("http://h/a"));
+    CHECK(!event_detail::absolute_decoy_url("HTTP://h/a"));
 }
 
 int main() {
@@ -868,11 +1361,13 @@ int main() {
             "ssh.handshake",
             "{\"stage\":\"version\",\"client_version\":\"SSH-2.0-x\"}",
             "production", "ssh", "openssh"), 1);
+        // A new event in a session that already had its handshake.
+        second.replace(second.find("aba1-000000000001"), 17, "aba1-0000000000ff");
         IngestResult rep = pipe.ingest(batch_of(1988090721, 12, 1000000, {sign_raw(second)}), 1000000);
         CHECK(rep.records_out[0].reason == "session_kind_repeat");
         CHECK(rep.for_correlation.empty());
 
-        pipe.prefill_hassh_slots("scs", 4096);
+        pipe.prefill_hassh_slots("scs", 4096, 1000000, true);
         std::string overflow = unique(minimal(
             "ssh.handshake",
             "{\"stage\":\"kexinit\",\"client_version\":\"SSH-2.0-x\","
@@ -975,6 +1470,16 @@ int main() {
         CHECK(!near.ok);
         CHECK(near.error == "reason");
     }
+
+    const TestSensor sensor;
+    test_duplicates(sensor);
+    test_memory_is_bounded(sensor);
+    test_clock_corrected(sensor);
+    test_fingerprint_table(sensor);
+    test_mapped_addresses(sensor);
+    test_long_http_method();
+    test_session_end_ssh();
+    test_url_credentials();
 
     TEST_MAIN_RETURN();
 }
