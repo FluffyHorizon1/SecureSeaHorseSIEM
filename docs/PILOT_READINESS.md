@@ -51,7 +51,9 @@ it.
 ### 3.1 Partner (endpoints we do not operate)
 
 - Endpoints running a supported agent OS: Windows 10+, Ubuntu 18.04+, or RHEL 7+
-  (see User Manual §2).
+  (see User Manual §2). On Windows the agent is a console program and cannot be
+  registered as a service itself, so a Windows endpoint needs a service wrapper
+  that we choose and test before the pilot (User Manual §3.3).
 - Network path from each agent to the managed server on **TCP 65432** (mTLS).
   No other inbound ports need to be opened on the partner side for a standard
   agent-only pilot.
@@ -143,7 +145,8 @@ the server writes (`log_file`, `csv_output`, `alert_log`, and the RBAC store
 paths) so they sit under `logs/` or `data/`. For example
 `log_file = /opt/seahorse/server/logs/server.log` and
 `csv_output = /opt/seahorse/server/data/s_log.csv`. Certificate and rules
-paths are read-only and may stay relative.
+paths are read-only and may stay relative: the installer links `rules.conf`,
+`feeds` and `sigma` in the working directory to the copies under `config/`.
 
 **Config values and `#`.** `load_config` keeps the text before the first `#`
 on each line and drops the rest. A `#` inside a token, password, or path
@@ -246,7 +249,7 @@ a real secret (not a placeholder) was committed.
 |---|---|---|
 | `rest_api_token` | Before go-live; after any suspected leak; when staff with access leave | Only meaningful if RBAC is off. After the rest-auth branch, enabling RBAC ignores and clears this value. |
 | `rbac_jwt_secret` | Before go-live; after any suspected leak | 32+ random bytes. Rotating it invalidates outstanding JWTs — plan a short re-login window. The config comment says "rotate via API"; treat a documented operator procedure as **TBD** if that API path is not yet exercised in our runbooks. |
-| TLS CA, server cert/key, per-partner client certs | Before go-live; on expiry; after a CA incident | Re-issue partner client certs from a CA they do not hold. |
+| TLS CA, server cert/key, per-partner client certs | Before go-live; on expiry; after a CA incident | Re-issue partner client certs from a CA they do not hold. On an installed host, `certs reissue-server` and `certs reissue-client` renew the pair in use; nothing renews by itself, but every installer run warns in the last 30 days. |
 | Postgres password (`db_pass`) | Before go-live; on staff change | Not in world-readable files. |
 | Reverse-proxy TLS cert | Per the proxy's own expiry | Off-box, but part of the pilot surface. |
 

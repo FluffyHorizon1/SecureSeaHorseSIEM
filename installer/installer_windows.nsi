@@ -3,6 +3,11 @@
 ; =============================================================================
 ; Build: makensis installer\installer_windows.nsi   (run from repo root)
 ; Requires: NSIS 3.x (https://nsis.sourceforge.io)
+;
+; Not supported yet: no CI job builds or tests this installer. The programs are
+; console programs without a service entry point, so Windows cannot start the
+; services registered below without a service wrapper, and the OpenSSL and
+; libpq DLLs are not packaged. See section 3.3 of docs/USER_MANUAL.md.
 ; =============================================================================
 
 !cd ".."
@@ -25,7 +30,7 @@ RequestExecutionLevel admin
 !define MUI_WELCOMEPAGE_TEXT "This wizard will install SecureSeaHorse SIEM v${PRODUCT_VERSION}.$\n$\nYou can install the Server, Client, or both.$\n$\nClick Next to continue."
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "LICENSE.txt"
+!insertmacro MUI_PAGE_LICENSE "LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -39,15 +44,19 @@ Section "SIEM Server" SEC_SERVER
     File /oname=seahorse-server.exe "server\build\Release\SeaHorseServer.exe"
 
     SetOutPath "$INSTDIR\server\config"
+    ; Keep the files of an earlier installation. The new ones go beside them.
+    SetOverwrite off
     File "server\config\server.conf"
     File "server\config\rules.conf"
+    SetOverwrite on
+    File /oname=server.conf.new "server\config\server.conf"
 
     CreateDirectory "$INSTDIR\server\config\feeds"
     CreateDirectory "$INSTDIR\server\certs"
     CreateDirectory "$INSTDIR\server\scripts"
     CreateDirectory "$INSTDIR\server\logs"
 
-    nsExec::ExecToLog 'sc create SeaHorseServer binPath= "$INSTDIR\server\seahorse-server.exe --config $INSTDIR\server\config\server.conf" start= auto DisplayName= "SecureSeaHorse SIEM Server"'
+    nsExec::ExecToLog 'sc create SeaHorseServer binPath= "\"$INSTDIR\server\seahorse-server.exe\" --config \"$INSTDIR\server\config\server.conf\"" start= auto DisplayName= "SecureSeaHorse SIEM Server"'
     nsExec::ExecToLog 'sc description SeaHorseServer "SecureSeaHorse SIEM Server - Security monitoring and threat detection"'
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="SeaHorse Server TLS" dir=in action=allow protocol=TCP localport=65432'
     nsExec::ExecToLog 'netsh advfirewall firewall add rule name="SeaHorse Dashboard" dir=in action=allow protocol=TCP localport=8080'
@@ -69,12 +78,15 @@ Section "SIEM Client Agent" SEC_CLIENT
     File /oname=seahorse-client.exe "client\build\Release\SeaHorseClient.exe"
 
     SetOutPath "$INSTDIR\client\config"
+    SetOverwrite off
     File "client\config\client.conf"
+    SetOverwrite on
+    File /oname=client.conf.new "client\config\client.conf"
 
     CreateDirectory "$INSTDIR\client\certs"
     CreateDirectory "$INSTDIR\client\logs"
 
-    nsExec::ExecToLog 'sc create SeaHorseClient binPath= "$INSTDIR\client\seahorse-client.exe --config $INSTDIR\client\config\client.conf" start= auto DisplayName= "SecureSeaHorse SIEM Agent"'
+    nsExec::ExecToLog 'sc create SeaHorseClient binPath= "\"$INSTDIR\client\seahorse-client.exe\" --config \"$INSTDIR\client\config\client.conf\"" start= auto DisplayName= "SecureSeaHorse SIEM Agent"'
     nsExec::ExecToLog 'sc description SeaHorseClient "SecureSeaHorse SIEM Agent - Endpoint monitoring and telemetry"'
 SectionEnd
 

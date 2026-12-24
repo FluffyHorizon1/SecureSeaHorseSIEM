@@ -24,7 +24,3 @@ ip | 176.10.104.240  | high     | DDoS-for-hire infrastructure                | 
 # --- CIDR Ranges (known-bad networks) ---
 cidr | 5.188.86.0/24   | high     | Bulletproof hosting — frequent abuse reports | T1583.003 | bulletproof,hosting
 cidr | 185.100.87.0/24 | high     | Tor-associated infrastructure block          | T1090.003 | tor,anonymization
-
-# --- Spam / Phishing Sources ---
-ip | 209.85.220.69   | medium   | Known phishing campaign relay               | T1566.002 | phishing,spam
-ip | 104.47.58.100   | medium   | Spam relay used in credential harvesting    | T1566.001 | phishing,credential_harvest

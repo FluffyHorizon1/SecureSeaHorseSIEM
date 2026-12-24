@@ -8,6 +8,10 @@ Unread keys that default to true over-claim a feature. This script fails
 when that happens, with one documented exception: hunt_enabled (POST
 /api/hunt is live; the key itself is not read and cannot turn hunt off).
 
+The user manual is held to the same list: a key in one of its ```ini blocks,
+or in a table headed Key | Default | Description, must be one the code reads.
+An operator who copies an unread key gets no error and no effect.
+
 allow_protocol_v1 must be present in the shipped server.conf, set false,
 and read by conf.get*. A true shipped value would accept CRC-only v1 on
 every fresh install; an unread key would ignore the operator.
@@ -72,6 +76,59 @@ def code_get_keys(root: Path) -> set[str]:
     return keys
 
 
+MANUAL = Path("docs") / "USER_MANUAL.md"
+
+
+def manual_keys(path: Path):
+    """(key, line) for every configuration key the manual tells people to set."""
+    rows = []
+    fence = None      # info string of the code block we are in
+    in_table = False
+    for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        s = line.strip()
+        if s.startswith("```"):
+            fence = s[3:].strip() if fence is None else None
+            continue
+        if fence is not None:
+            m = KEY_RX.match(s.split("#", 1)[0].strip()) if fence == "ini" else None
+            if m:
+                rows.append((m.group(1), i))
+            continue
+        if not s.startswith("|"):
+            in_table = False
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if cells == ["Key", "Default", "Description"]:
+            in_table = True
+        elif in_table:
+            m = re.match(r"`([A-Za-z0-9_.-]+)`$", cells[0])
+            if m:
+                rows.append((m.group(1), i))
+    return rows
+
+
+def windows_installer_problems(root: Path, script: str) -> list[str]:
+    """Mistakes that show only on Windows. No CI job compiles the script."""
+    problems = []
+    for name in re.findall(r'MUI_PAGE_LICENSE\s+"([^"]+)"', script):
+        if not (root / name).is_file():
+            problems.append(f"names a licence file that does not exist: {name}")
+    # $INSTDIR contains a space. Unquoted, the program gets `--config C:\Program`.
+    for command in re.findall(r"binPath= (.*?) start=", script):
+        if command.count("$INSTDIR") != command.count('\\"$INSTDIR'):
+            problems.append(f"does not quote a path in binPath: {command}")
+    # An existing configuration file may be replaced only under another name.
+    overwrite = True
+    for line in script.splitlines():
+        words = line.split()
+        if words[:1] == ["SetOverwrite"]:
+            overwrite = words[1] != "off"
+        elif words[:1] == ["File"] and line.rstrip().endswith('.conf"'):
+            if overwrite and not re.search(r"/oname=\S+\.new\b", line):
+                problems.append(f"overwrites an existing file: {line.strip()}")
+    return problems
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", type=Path, default=None)
@@ -107,6 +164,18 @@ def main() -> int:
             "ok-true (allow-listed)" if key in ALLOW_UNREAD_TRUE and is_true(val) else "unread"
         )
         print(f"    [{flag}] {rel}:{line}  {key} = {val}")
+
+    quoted = manual_keys(root / MANUAL)
+    print(f"  keys quoted in {MANUAL.as_posix()}: {len(quoted)}")
+    unknown = [(key, line) for key, line in quoted if key not in got]
+    if len(quoted) < 50:
+        print(f"\nFAIL: found only {len(quoted)} keys in the manual; its tables or blocks changed shape")
+        return 1
+    if unknown:
+        print("\nFAIL: the manual names configuration keys the code never reads:")
+        for key, line in unknown:
+            print(f"  {MANUAL.as_posix()}:{line}  {key}")
+        return 1
 
     policy_fail = []
     for rel_s, keys in REQUIRED_READ_FALSE.items():
@@ -166,6 +235,10 @@ def main() -> int:
         return 1
     if assign_rx.search(windows_installer):
         print("\nFAIL: installer_windows.nsi must not assign mtls_device_bind")
+        return 1
+
+    for problem in windows_installer_problems(root, windows_installer):
+        print(f"\nFAIL: installer_windows.nsi {problem}")
         return 1
 
     print("\nOK: no unread shipped key defaults to true (except documented hunt_enabled).")

@@ -11,6 +11,7 @@
 #   sudo ./install_linux.sh certs     # Ensure CA, server, and one client cert
 #   sudo ./install_linux.sh certs init-ca
 #   sudo ./install_linux.sh certs reissue-server
+#   sudo ./install_linux.sh certs reissue-client
 #   sudo ./install_linux.sh certs issue-client <common-name>
 #   sudo ./install_linux.sh certs revoke <certificate>
 #   sudo ./install_linux.sh certs crl
@@ -45,6 +46,13 @@ warn()   { echo -e "${YELLOW}[!]${NC} $1"; }
 error()  { echo -e "${RED}[!]${NC} $1"; exit 1; }
 header() { echo -e "\n${BLUE}=== $1 ===${NC}\n"; }
 
+have_libpq_headers() {
+    local dir
+    dir="$(pg_config --includedir 2>/dev/null || true)"
+    [ -n "$dir" ] && [ -f "$dir/libpq-fe.h" ]
+}
+
+# check_prereqs [agent-only]: the agent does not use PostgreSQL.
 check_prereqs() {
     if [ "$(id -u)" -ne 0 ]; then
         error "This installer must be run as root (sudo)."
@@ -68,10 +76,16 @@ check_prereqs() {
             yum install -y -q openssl-devel 2>/dev/null || true
         fi
     fi
-    if command -v pg_config &>/dev/null; then
-        log "PostgreSQL found: $(pg_config --version)"
-    else
-        warn "PostgreSQL not found. DB features will be disabled (CSV-only mode)."
+    if [ "${1:-}" = "agent-only" ]; then
+        return 0
+    fi
+    if ! have_libpq_headers; then
+        log "Installing PostgreSQL client development headers..."
+        if command -v apt-get &>/dev/null; then
+            apt-get install -y -qq libpq-dev 2>/dev/null || true
+        elif command -v yum &>/dev/null; then
+            yum install -y -q libpq-devel 2>/dev/null || true
+        fi
     fi
 }
 
@@ -91,25 +105,43 @@ build_from_source() {
     mkdir -p "$SERVER_BUILD" "$CLIENT_BUILD"
     cd "$SERVER_BUILD"
     log "Running CMake..."
-    cmake "$SCRIPT_DIR/server" -DCMAKE_BUILD_TYPE=Release && make -j"$(nproc)"
+    # Separate commands: set -e ignores a failure on the left of &&, and an
+    # older program in build/ would then be installed as the new one.
+    if ! cmake "$SCRIPT_DIR/server" -DCMAKE_BUILD_TYPE=Release; then
+        error "The server cannot be configured; see the CMake error above. It needs the development files of OpenSSL 3 and of the PostgreSQL client: libpq-dev (Debian, Ubuntu) or libpq-devel (RHEL). A host that only runs the agent does not need them: build client/ on its own, then run '$0 client'."
+    fi
+    make -j"$(nproc)"
     log "Server built. Building client..."
     cd "$CLIENT_BUILD"
     cmake "$SCRIPT_DIR/client" -DCMAKE_BUILD_TYPE=Release
     log "Compiling..."
     make -j"$(nproc)"
-    log "Build complete."
     cd "$SCRIPT_DIR"
+    [ -f "$SERVER_BUILD/SeaHorseServer" ] || error "The build left no $SERVER_BUILD/SeaHorseServer."
+    [ -f "$CLIENT_BUILD/SeaHorseClient" ] || error "The build left no $CLIENT_BUILD/SeaHorseClient."
+    log "Build complete."
+}
+
+# Rename the new program into place. Copying onto the program of a running
+# service fails with "Text file busy". Sets PROGRAM_REPLACED.
+install_program() {
+    local src="$1" dest="$2"
+    if [ -e "$dest" ]; then
+        PROGRAM_REPLACED=1
+    fi
+    copy_atomic "$src" "$dest" 750
 }
 
 install_server() {
     header "Installing Server"
+    PROGRAM_REPLACED=0
     ensure_prefix
     mkdir -p "$PREFIX/server/bin" "$PREFIX/server/config/feeds" \
              "$PREFIX/server/certs" "$PREFIX/server/scripts" \
              "$PREFIX/server/logs" "$PREFIX/server/data"
 
     if [ -f "$SCRIPT_DIR/server/build/SeaHorseServer" ]; then
-        cp "$SCRIPT_DIR/server/build/SeaHorseServer" "$PREFIX/server/bin/seahorse-server"
+        install_program "$SCRIPT_DIR/server/build/SeaHorseServer" "$PREFIX/server/bin/seahorse-server"
     else
         warn "Server binary not found in build/. Run with 'build' option first."
     fi
@@ -120,6 +152,12 @@ install_server() {
     else
         cp "$SCRIPT_DIR/server/config/server.conf" "$PREFIX/server/config/server.conf.new"
         warn "Existing server.conf preserved. New saved as server.conf.new"
+        # Only a warning: writing "warn" here would switch device binding off
+        # without the operator having decided it.
+        if ! grep -qE '^[[:space:]]*mtls_device_bind[[:space:]]*=' "$PREFIX/server/config/server.conf"; then
+            warn "It has no mtls_device_bind line, which means enforce: agents whose certificate carries no device id (CN=seahorse-client from 5.1.1 and older) are refused after the restart."
+            warn "For such a fleet, set mtls_device_bind to warn before restarting, give each agent a certificate ($0 certs issue-client device-<id>), then set it to enforce. See 'Upgrading to 5.1.2' in docs/USER_MANUAL.md."
+        fi
     fi
     [ ! -f "$PREFIX/server/config/rules.conf" ] && cp "$SCRIPT_DIR/server/config/rules.conf" "$PREFIX/server/config/"
 
@@ -129,6 +167,16 @@ install_server() {
     cp -n "$SCRIPT_DIR/server/feeds/"*.csv "$PREFIX/server/config/feeds/" 2>/dev/null || true
     [ ! -f "$PREFIX/server/config/usb_whitelist.csv" ] && cp "$SCRIPT_DIR/server/config/usb_whitelist.csv" "$PREFIX/server/config/" || true
     cp -n "$SCRIPT_DIR/server/updates/manifest.json" "$PREFIX/server/updates/" 2>/dev/null || true
+
+    # server.conf names these relative to the unit's WorkingDirectory. Links,
+    # and not absolute values in a new server.conf, also cover a server.conf
+    # that an earlier version installed and this one preserves.
+    local name
+    for name in rules.conf feeds sigma; do
+        if [ ! -e "$PREFIX/server/$name" ] && [ ! -L "$PREFIX/server/$name" ]; then
+            ln -s "config/$name" "$PREFIX/server/$name"
+        fi
+    done
 
     chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/server"
     chmod 750 "$PREFIX/server/bin/seahorse-server" 2>/dev/null || true
@@ -140,6 +188,7 @@ install_server() {
         CA_DIR="$CERT_DIR/ca"
         publish_copies
     fi
+    warn_expiring
 
     cat > /etc/systemd/system/seahorse-server.service << EOF
 [Unit]
@@ -170,16 +219,21 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    log "Server installed. Next: place certs in $PREFIX/server/certs/ then: systemctl enable --now seahorse-server"
+    if [ "$PROGRAM_REPLACED" = "1" ]; then
+        warn "Server program replaced. A running server keeps using the old one until: systemctl restart seahorse-server"
+    else
+        log "Server installed. Next: place certs in $PREFIX/server/certs/ then: systemctl enable --now seahorse-server"
+    fi
 }
 
 install_client() {
     header "Installing Client Agent"
+    PROGRAM_REPLACED=0
     ensure_prefix
     mkdir -p "$PREFIX/client/bin" "$PREFIX/client/config" "$PREFIX/client/certs" "$PREFIX/client/logs"
 
     if [ -f "$SCRIPT_DIR/client/build/SeaHorseClient" ]; then
-        cp "$SCRIPT_DIR/client/build/SeaHorseClient" "$PREFIX/client/bin/seahorse-client"
+        install_program "$SCRIPT_DIR/client/build/SeaHorseClient" "$PREFIX/client/bin/seahorse-client"
     else
         warn "Client binary not found in build/. Run with 'build' option first."
     fi
@@ -199,6 +253,7 @@ install_client() {
         CA_DIR="$CERT_DIR/ca"
         publish_copies
     fi
+    warn_expiring
 
     cat > /etc/systemd/system/seahorse-client.service << EOF
 [Unit]
@@ -207,6 +262,9 @@ After=network.target
 
 [Service]
 Type=simple
+# client.conf names its certificates, its log and its state directory relative
+# to this directory.
+WorkingDirectory=$PREFIX/client
 ExecStart=$PREFIX/client/bin/seahorse-client --config $PREFIX/client/config/client.conf
 Restart=always
 RestartSec=10
@@ -216,7 +274,11 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    log "Client installed. Next: place certs + set server_ip, then: systemctl enable --now seahorse-client"
+    if [ "$PROGRAM_REPLACED" = "1" ]; then
+        warn "Agent program replaced. A running agent keeps using the old one until: systemctl restart seahorse-client"
+    else
+        log "Client installed. Next: place certs + set server_ip, then: systemctl enable --now seahorse-client"
+    fi
 }
 
 do_uninstall() {
@@ -267,16 +329,18 @@ certs_prepare() {
 }
 
 certs_usage() {
-    echo "Usage: $0 certs [ensure|init-ca|reissue-server|issue-client <cn>|revoke <cert>|crl]"
+    echo "Usage: $0 certs [ensure|init-ca|reissue-server|reissue-client|issue-client <cn>|revoke <cert>|crl]"
     echo "  (no subcommand)   Create the CA only if missing, then any missing leaf and an initial CRL."
     echo "  init-ca           Create a CA. If one exists, set SEAHORSE_CERT_CONFIRM=replace-ca."
     echo "  reissue-server    Issue a new server leaf from the existing CA."
+    echo "  reissue-client    Issue a new certificate for this host's own agent (device_id in its client.conf)."
     echo "  issue-client <cn> Issue a client leaf with that common name."
     echo "  revoke <cert>     Revoke a certificate and write a new CRL."
     echo "  crl               Write a CRL from the CA index."
     echo "Server subjectAltName defaults: hostname, localhost, seahorse-server, 127.0.0.1."
     echo "Add names with SEAHORSE_SERVER_SANS=DNS:host.example,IP:10.0.0.5"
-    echo "The default client leaf is CN=device-7001 (DNS and URI SANs for that id)."
+    echo "The default client leaf is CN=device-<device_id of the installed client.conf>, or device-7001."
+    echo "A published certificate or key is replaced only by reissue-server, reissue-client and init-ca."
 }
 
 validate_cn() {
@@ -521,7 +585,7 @@ ensure_ca() {
 }
 
 require_ca() {
-    ca_files_present || error "CA not found under $CERT_DIR. Run: $0 certs"
+    ca_files_present || error "CA not found under $CERT_DIR. Run this on the host that holds the CA, or create one: $0 certs"
 }
 
 issue_leaf() {
@@ -560,39 +624,141 @@ copy_atomic() {
     mv -f "$tmp" "$dest"
 }
 
-publish_copies() {
-    if [ -d "$PREFIX/server/certs" ]; then
-        copy_atomic "$CERT_DIR/ca.crt" "$PREFIX/server/certs/ca.crt" 644
-        if [ -f "$CERT_DIR/server.crt" ] && [ -f "$CERT_DIR/server.key" ]; then
-            copy_atomic "$CERT_DIR/server.crt" "$PREFIX/server/certs/server.crt" 644
-            copy_atomic "$CERT_DIR/server.key" "$PREFIX/server/certs/server.key" 600
-        fi
-        if [ -f "$CERT_DIR/crl.pem" ]; then
-            copy_atomic "$CERT_DIR/crl.pem" "$PREFIX/server/certs/crl.pem" 644
-        fi
-        chmod 600 "$PREFIX/server/certs/"*.key 2>/dev/null || true
-        chmod 644 "$PREFIX/server/certs/"*.crt 2>/dev/null || true
-        [ -f "$PREFIX/server/certs/crl.pem" ] && chmod 644 "$PREFIX/server/certs/crl.pem"
-        if [ "$(id -u)" -eq 0 ] && id "$SERVICE_USER" &>/dev/null; then
-            chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/server/certs"
-        fi
+# Which published files this run may replace. A command that is asked to
+# replace them sets these. Everything else only fills empty places: the copy in
+# use may be a renewed certificate, another device's, or the operator's own key.
+REPLACE_CA=0
+REPLACE_SERVER=0
+REPLACE_CLIENT=0
+
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# Whether the program that reads this directory trusts the CA in CERT_DIR. An
+# agent host can hold a CA of its own from an earlier `certs` run while its
+# agent uses files from the server's CA. Nothing from the wrong CA works there.
+trusts_this_ca() {
+    if [ ! -f "$CERT_DIR/ca.crt" ] || ! present "$1/ca.crt"; then
+        return 0
     fi
-    if [ -d "$PREFIX/client/certs" ]; then
-        copy_atomic "$CERT_DIR/ca.crt" "$PREFIX/client/certs/ca.crt" 644
-        if [ -f "$CERT_DIR/client.crt" ] && [ -f "$CERT_DIR/client.key" ]; then
-            copy_atomic "$CERT_DIR/client.crt" "$PREFIX/client/certs/client.crt" 644
-            copy_atomic "$CERT_DIR/client.key" "$PREFIX/client/certs/client.key" 600
-        fi
-        if [ -f "$CERT_DIR/crl.pem" ]; then
-            copy_atomic "$CERT_DIR/crl.pem" "$PREFIX/client/certs/crl.pem" 644
-        fi
-        chmod 600 "$PREFIX/client/certs/"*.key 2>/dev/null || true
-        chmod 644 "$PREFIX/client/certs/"*.crt 2>/dev/null || true
-        [ -f "$PREFIX/client/certs/crl.pem" ] && chmod 644 "$PREFIX/client/certs/crl.pem"
+    openssl verify -no_check_time -CAfile "$1/ca.crt" "$CERT_DIR/ca.crt" >/dev/null 2>&1
+}
+
+# Called before a pair is reissued, while the one in use is still there.
+require_trusted_ca() {
+    local dir="$1"
+    if [ -d "$dir" ] && ! trusts_this_ca "$dir"; then
+        error "$dir/ca.crt is not the CA in $CERT_DIR, so a certificate issued here would be refused. Issue it on the host that holds that CA. Nothing was changed."
     fi
 }
 
+# A certificate and its key are published together or not at all.
+publish_pair() {
+    local dir="$1" name="$2" replace="$3" command="$4"
+    local crt="$CERT_DIR/$name.crt" key="$CERT_DIR/$name.key"
+    if [ ! -f "$crt" ] || [ ! -f "$key" ]; then
+        return 0
+    fi
+    if ! trusts_this_ca "$dir"; then
+        warn "No $name certificate published to $dir: its ca.crt is not the CA in $CERT_DIR."
+        return 0
+    fi
+    if [ "$replace" != "1" ] && { present "$dir/$name.crt" || present "$dir/$name.key"; }; then
+        if ! cmp -s "$crt" "$dir/$name.crt" || ! cmp -s "$key" "$dir/$name.key"; then
+            log "Kept $dir/$name.crt and $name.key. They differ from $crt. To replace them: $0 $command"
+        fi
+        return 0
+    fi
+    copy_atomic "$key" "$dir/$name.key" 600
+    copy_atomic "$crt" "$dir/$name.crt" 644
+}
+
+publish_ca() {
+    local dir="$1"
+    if [ ! -f "$CERT_DIR/ca.crt" ]; then
+        return 0
+    fi
+    if [ "$REPLACE_CA" != "1" ] && present "$dir/ca.crt"; then
+        if ! cmp -s "$CERT_DIR/ca.crt" "$dir/ca.crt"; then
+            log "Kept $dir/ca.crt. It differs from $CERT_DIR/ca.crt."
+        fi
+        return 0
+    fi
+    copy_atomic "$CERT_DIR/ca.crt" "$dir/ca.crt" 644
+}
+
+# publish_crl replace|missing
+publish_crl() {
+    local mode="$1" dir
+    if [ ! -f "$CERT_DIR/crl.pem" ]; then
+        return 0
+    fi
+    for dir in "$PREFIX/server/certs" "$PREFIX/client/certs"; do
+        if [ ! -d "$dir" ] || { [ "$mode" != "replace" ] && present "$dir/crl.pem"; }; then
+            continue
+        fi
+        if trusts_this_ca "$dir"; then
+            copy_atomic "$CERT_DIR/crl.pem" "$dir/crl.pem" 644
+        else
+            warn "No CRL published to $dir: its ca.crt is not the CA in $CERT_DIR."
+        fi
+    done
+    own_server_certs
+}
+
+# The server runs as the service user and reads its certificates as that user.
+own_server_certs() {
+    if [ -d "$PREFIX/server/certs" ] && [ "$(id -u)" -eq 0 ] && id "$SERVICE_USER" &>/dev/null; then
+        chown -R "$SERVICE_USER:$SERVICE_USER" "$PREFIX/server/certs"
+    fi
+}
+
+publish_copies() {
+    if [ -d "$PREFIX/server/certs" ]; then
+        publish_ca "$PREFIX/server/certs"
+        publish_pair "$PREFIX/server/certs" server "$REPLACE_SERVER" "certs reissue-server"
+        chmod 600 "$PREFIX/server/certs/"*.key 2>/dev/null || true
+        chmod 644 "$PREFIX/server/certs/"*.crt 2>/dev/null || true
+    fi
+    if [ -d "$PREFIX/client/certs" ]; then
+        publish_ca "$PREFIX/client/certs"
+        publish_pair "$PREFIX/client/certs" client "$REPLACE_CLIENT" "certs reissue-client"
+        chmod 600 "$PREFIX/client/certs/"*.key 2>/dev/null || true
+        chmod 644 "$PREFIX/client/certs/"*.crt 2>/dev/null || true
+    fi
+    publish_crl missing
+    own_server_certs
+}
+
+# Nothing renews a certificate by itself, and an expired one stops every
+# connection, so each run says what is about to run out. Only a certificate
+# from the CA on this host can be renewed on this host.
+warn_expiring() {
+    local crt renew end
+    for crt in "$PREFIX/server/certs/ca.crt" "$PREFIX/server/certs/server.crt" \
+               "$PREFIX/client/certs/ca.crt" "$PREFIX/client/certs/client.crt"; do
+        [ -f "$crt" ] || continue
+        case "$crt" in
+            */server.crt) renew="Renew it: $0 certs reissue-server" ;;
+            */client.crt) renew="Renew it: $0 certs reissue-client" ;;
+            *) renew="Replacing the CA means new certificates for the server and every agent." ;;
+        esac
+        if [ "${crt##*/}" != "ca.crt" ] &&
+           ! openssl verify -no_check_time -CAfile "$PREFIX/certs/ca.crt" "$crt" >/dev/null 2>&1; then
+            renew="It was not issued by a CA on this host. Renew it where it was issued."
+        fi
+        if ! end="$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null)"; then
+            warn "$crt is not a readable PEM certificate."
+        elif ! openssl x509 -in "$crt" -noout -checkend 0 >/dev/null; then
+            warn "$crt expired on ${end#notAfter=}. $renew"
+        elif ! openssl x509 -in "$crt" -noout -checkend 2592000 >/dev/null; then
+            warn "$crt expires on ${end#notAfter=}. $renew"
+        fi
+    done
+}
+
+# write_crl replace|missing: whether a CRL that is already published is replaced.
 write_crl() {
+    local mode="$1"
     certs_prepare
     require_ca
     ensure_ca_db
@@ -602,7 +768,7 @@ write_crl() {
     openssl ca -config "$CA_DIR/openssl.cnf" -batch -gencrl -out "$tmp"
     chmod 644 "$tmp"
     mv -f "$tmp" "$CERT_DIR/crl.pem"
-    publish_copies
+    publish_crl "$mode"
     log "CRL written to $CERT_DIR/crl.pem"
     log "Checking stays off until crl_path is set."
     log "Server: crl_path = $PREFIX/server/certs/crl.pem (owned by $SERVICE_USER)."
@@ -617,7 +783,7 @@ ensure_initial_crl() {
         log "CRL already present: $CERT_DIR/crl.pem"
         return 0
     fi
-    write_crl
+    write_crl missing
 }
 
 index_has_serial() {
@@ -647,11 +813,25 @@ issue_server_leaf() {
     log "Issued server certificate: $CERT_DIR/server.crt"
 }
 
+# Common name of this host's own agent certificate, in DEFAULT_CLIENT_CN.
+# mtls_device_bind defaults to enforce and refuses a certificate without the
+# device id the agent reports (or with none, like the old shared CN
+# seahorse-client). The sample client.conf says 7001.
+default_client_cn() {
+    local conf="$PREFIX/client/config/client.conf" id=""
+    if [ -r "$conf" ]; then
+        id="$(sed -n 's/#.*//; s/^[[:space:]]*device_id[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "$conf" | tail -n 1)"
+    fi
+    id="${id:-7001}"
+    # The agent reads a signed 32-bit number.
+    [[ "$id" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$id" -le 2147483647 ] || error "device_id in $conf is '$id', which is not a device number."
+    DEFAULT_CLIENT_CN="device-$id"
+}
+
 issue_default_client() {
-    # Sample client.conf device_id is 7001. mtls_device_bind defaults to
-    # enforce and refuses a certificate with no device id (the old shared
-    # CN seahorse-client). issue-client still mints any other common name.
-    local cn="device-7001"
+    local cn
+    default_client_cn
+    cn="$DEFAULT_CLIENT_CN"
     rm -f "$CERT_DIR/client.crt" "$CERT_DIR/client.key"
     issue_leaf client "$cn" "$CERT_DIR/client.key" "$CERT_DIR/client.crt"
     log "Issued client certificate CN=$cn: $CERT_DIR/client.crt"
@@ -700,9 +880,12 @@ backup_ca_material() {
 init_ca() {
     header "Creating Certificate Authority"
     certs_prepare
-    if [ -f "$CERT_DIR/ca.crt" ] || [ -f "$CERT_DIR/ca.key" ]; then
+    default_client_cn
+    # A published ca.crt counts too: this host may use a CA kept elsewhere.
+    if [ -f "$CERT_DIR/ca.crt" ] || [ -f "$CERT_DIR/ca.key" ] ||
+       present "$PREFIX/server/certs/ca.crt" || present "$PREFIX/client/certs/ca.crt"; then
         if [ "${SEAHORSE_CERT_CONFIRM:-}" != "replace-ca" ]; then
-            error "A CA already exists at $CERT_DIR. Refusing to replace it. Set SEAHORSE_CERT_CONFIRM=replace-ca to create a new CA."
+            error "A CA already exists at $CERT_DIR or is in use under $PREFIX. Refusing to replace it. Set SEAHORSE_CERT_CONFIRM=replace-ca to create a new CA."
         fi
         backup_ca_material
     fi
@@ -710,8 +893,11 @@ init_ca() {
     ensure_ca_db
     issue_server_leaf
     issue_default_client
-    ensure_initial_crl
+    REPLACE_CA=1
+    REPLACE_SERVER=1
+    REPLACE_CLIENT=1
     publish_copies
+    write_crl replace
     warn "A new CA was created. Agents need the new ca.crt before they can connect."
 }
 
@@ -719,6 +905,7 @@ reissue_server() {
     header "Re-issuing Server Certificate"
     certs_prepare
     require_ca
+    require_trusted_ca "$PREFIX/server/certs"
     ensure_ca_db
     if [ -f "$CERT_DIR/server.crt" ]; then
         local stamp dest
@@ -729,8 +916,34 @@ reissue_server() {
         log "Previous server certificate saved to $dest"
     fi
     issue_server_leaf
+    REPLACE_SERVER=1
     publish_copies
+    if [ -d "$PREFIX/server/certs" ]; then
+        log "Restart the server to use it: systemctl restart seahorse-server"
+    fi
     log "If cert_pin_sha256 is set, update it to the new server certificate."
+}
+
+reissue_client() {
+    header "Re-issuing Client Certificate"
+    certs_prepare
+    require_ca
+    require_trusted_ca "$PREFIX/client/certs"
+    ensure_ca_db
+    default_client_cn
+    if [ -f "$CERT_DIR/client.crt" ]; then
+        local dest
+        dest="$CA_DIR/prev-client-$(date +%Y%m%d%H%M%S).crt"
+        cp -f "$CERT_DIR/client.crt" "$dest"
+        chmod 644 "$dest"
+        log "Previous client certificate saved to $dest. It stays valid until it expires or is revoked."
+    fi
+    issue_default_client
+    REPLACE_CLIENT=1
+    publish_copies
+    if [ -d "$PREFIX/client/certs" ]; then
+        log "Restart the agent on this host to use it: systemctl restart seahorse-client"
+    fi
 }
 
 issue_client_cmd() {
@@ -768,7 +981,7 @@ revoke_cert() {
     fi
     import_cert_if_untracked "$cert"
     openssl ca -config "$CA_DIR/openssl.cnf" -batch -revoke "$cert"
-    write_crl
+    write_crl replace
 }
 
 certs_command() {
@@ -785,13 +998,15 @@ certs_command() {
             shift
             revoke_cert "${1:-}"
             ;;
-        crl) write_crl ;;
-        help|-h|--help) certs_usage ;;
+        crl) write_crl replace ;;
+        reissue-client) reissue_client ;;
+        help|-h|--help) certs_usage; return 0 ;;
         *)
             certs_usage
             error "Unknown certs command: $sub"
             ;;
     esac
+    warn_expiring
 }
 
 echo ""
@@ -802,7 +1017,7 @@ echo ""
 
 case "${1:-help}" in
     server)    check_prereqs; create_user; install_server ;;
-    client)    check_prereqs; install_client ;;
+    client)    check_prereqs agent-only; install_client ;;
     both)      check_prereqs; create_user; install_server; install_client ;;
     build)     check_prereqs; build_from_source; create_user; install_server; install_client ;;
     certs)

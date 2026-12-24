@@ -27,8 +27,19 @@ would be published without that approval.
    that commit on `main`.
 2. Tag that commit `vMAJOR.MINOR.PATCH` (the workflow trigger is the glob
    `v*.*.*`) and push the tag. Pushing the tag is what starts the workflow.
+   Both packaging jobs stop when the tag does not match `VERSION`, and nothing
+   is signed or published. Delete the tag, correct the mistake and tag again.
 3. `publish` waits until the required reviewers of the `release` environment
    approve it, then creates the GitHub Release and uploads the assets.
+
+### Pre-release tags
+
+A tag may add a suffix after a hyphen: `v5.2.0-rc1`. The part before the first
+hyphen must still be exactly what `VERSION` says, here `5.2.0`. `VERSION`
+itself never carries a suffix, because CMake accepts only numbers there. So
+the programs of `v5.2.0-rc1` and `v5.2.0` both report `v5.2.0`; the suffix is
+only in the tag, the archive names and the GitHub Release, which is marked as
+a pre-release.
 
 The workflow does not store a signing key. Checksums and the other release
 files are signed with Sigstore cosign using the job's GitHub OIDC token.
@@ -40,7 +51,10 @@ SLSA build provenance is recorded for the archives, the SBOM, and
 In the Actions tab, open **Release** and choose **Run workflow**. That path
 builds, writes checksums, generates the SBOM, signs, and records provenance.
 It does not create a GitHub Release and does not upload release assets.
-The asset names use the `VERSION` file plus `-dryrun`.
+The asset names use the `VERSION` file plus `-dryrun`. A dry run does not
+reach the `publish` job, so it does not test that job.
+`tests/test_release_workflow.py` runs the step that creates the release with
+a stand-in for `gh`, as part of the normal test suite.
 
 ## Job graph
 
