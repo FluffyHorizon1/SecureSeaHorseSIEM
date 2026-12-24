@@ -18,7 +18,8 @@ cargo test
 | `linux.rs` | The system calls; the only `unsafe` code |
 | `config.rs`, `rules.rs` | Read the settings and the rules |
 | `reader.rs`, `decode.rs`, `pcap.rs` | From bytes to a packet |
-| `flow.rs`, `stream.rs` | Follow connections, put TCP data in order |
+| `flow.rs`, `tcp.rs` | Follow connections, and decide which packets the other end takes |
+| `stream.rs` | Puts TCP data in order |
 | `app.rs` | DNS queries, the start of TLS, web requests |
 | `matcher.rs`, `inspect.rs` | Find which rules may match, then check them |
 | `engine.rs` | Puts the parts together for each packet |

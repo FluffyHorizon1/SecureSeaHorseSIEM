@@ -21,7 +21,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   per-session authentication attempt cap. Any other unknown `data.reason`
   string is still rejected (FluffyHorizon1/chimera#273).
 
-- **Phase 39: network sensor, detect-only.** `sensor/` is a separate program in Rust, without dependencies, that listens on an interface (Linux) or reads a capture file. It follows connections, matches a part of Suricata's rule language, and writes alerts, flow records and its own health as EVE JSON. It cannot block or send anything, and nothing ingests its events yet. `docs/NETWORK_SENSOR.md` lists what it does not see: IP fragments, tunnels, encrypted content. CI runs it as a service on Linux.
+- **Phase 39: network sensor, detect-only.** `sensor/` is a separate program in Rust, without dependencies, that listens on an interface (Linux) or reads a capture file. It follows connections, matches a part of Suricata's rule language, and writes alerts, flow records, anomalies (such as two versions of the same bytes) and its own health as EVE JSON. It cannot block or send anything, and nothing ingests its events yet. `docs/NETWORK_SENSOR.md` lists what it does not see: IP fragments, tunnels, encrypted content. CI runs it as a service on Linux.
 
 ### Changed
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
