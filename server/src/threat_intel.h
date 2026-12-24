@@ -368,6 +368,12 @@ public:
                cidr_ranges_.size();
     }
 
+    // Every IP and CIDR entry, for the block rule compiler (feed_rules.h).
+    template <class Fn> void for_each_network(Fn fn) const {
+        for (const auto& kv : ip_map_) fn(kv.second);
+        for (const auto& c : cidr_ranges_) fn(c.entry);
+    }
+
     size_t ip_count() const      { return ip_map_.size() + cidr_ranges_.size(); }
     size_t domain_count() const  { return domain_map_.size(); }
     size_t hash_count() const    { return hash_map_.size(); }

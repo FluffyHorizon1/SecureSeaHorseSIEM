@@ -13,7 +13,7 @@
 //   text      SSH-BLOCKLIST/1\n
 //             device <device_id>\n
 //             nonce <32 hex>\n
-//             <ip> <seconds left>\n      (0..kBlocklistMaxEntries, any order)
+//             <ip or CIDR> <seconds left>\n   (0..kBlocklistMaxEntries, any order)
 //             end <entry count>\n
 //
 // The signature covers the whole text. It binds the list to one device and one
@@ -40,14 +40,15 @@
 
 namespace seahorse {
 
-constexpr size_t  kBlocklistMaxEntries  = 1000;
+constexpr size_t  kBlocklistMaxEntries  = 10000;
 constexpr int64_t kBlocklistMaxLifetime = 604800;   // seconds
 constexpr size_t  kBlocklistSigLen      = 64;
-// Agents discard unknown messages only below 64 KiB, so stay below it.
-constexpr size_t  kBlocklistMaxPayload  = 60000;
+// Only an agent that asked gets a list, so the 64 KiB limit up to which older
+// agents skip unknown messages does not matter here.
+constexpr size_t  kBlocklistMaxPayload  = 600000;
 
 struct BlocklistItem {
-    std::string ip;           // canonical form
+    std::string ip;           // address or CIDR, canonical form
     int64_t     seconds = 0;  // left to live
 };
 
@@ -176,10 +177,10 @@ inline std::string open_blocklist(EVP_PKEY* key, const std::string& payload,
     for (size_t i = 3; i < 3 + count; ++i) {
         const size_t sp = lines[i].find(' ');
         BlocklistItem it;
-        IpAddr a;
+        IpRange r;
         if (sp == std::string::npos) return "bad entry";
         it.ip = lines[i].substr(0, sp);
-        if (!parse_ip(it.ip, a) || a.str() != it.ip) return "bad address";
+        if (!parse_ip_range(it.ip, r) || r.canonical().str() != it.ip) return "bad address";
         if (!blocklist_number(lines[i].substr(sp + 1), kBlocklistMaxLifetime, it.seconds)
             || it.seconds == 0) return "bad lifetime";
         if (!seen.insert(it.ip).second) return "duplicate address";

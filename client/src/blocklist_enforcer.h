@@ -51,7 +51,8 @@ public:
         keep_.clear();
         for (const std::string& s : addrs) {
             IpAddr a;
-            if (parse_ip(s, a)) keep_.push_back(a.str());
+            IpRange r;
+            if (parse_ip(s, a) && parse_ip_range(s, r)) keep_.push_back(r);
         }
         for (auto it = active_.begin(); it != active_.end();) {
             if (refusal(it->first).empty()) { ++it; continue; }
@@ -88,11 +89,13 @@ public:
     // Drop lapsed blocks. Call often, connected or not.
     void expire(int64_t now_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<std::string> notes;
         for (auto it = active_.begin(); it != active_.end();) {
             if (now_ms < it->second) { ++it; continue; }
-            log_(false, "DRY RUN: would unblock " + it->first + " (expired)");
+            notes.push_back("DRY RUN: would unblock " + it->first + " (expired)");
             it = active_.erase(it);
         }
+        log_some(false, notes, "expired");
     }
 
     bool active(const std::string& ip) const {
@@ -102,53 +105,63 @@ public:
     size_t size() const { std::lock_guard<std::mutex> lock(mutex_); return active_.size(); }
 
 private:
+    static constexpr size_t kLogEach = 20;
+
     mutable std::mutex             mutex_;
     PkeyPtr                        key_;
     Log                            log_;
     std::vector<IpRange>           allow_;
-    std::vector<std::string>       keep_;      // canonical addresses
+    std::vector<IpRange>           keep_;      // single addresses
     std::vector<std::string>       problems_;
-    std::map<std::string, int64_t> active_;    // address -> monotonic deadline
+    std::map<std::string, int64_t> active_;    // address or CIDR -> monotonic deadline
     std::set<std::string>          refused_;
     int32_t                        device_id_ = 0;
     std::string                    nonce_;     // of the outstanding request
     std::string                    last_reject_;
 
+    // A feed can bring thousands of entries at once. Show the first few.
+    void log_some(bool warn, const std::vector<std::string>& notes, const std::string& what) const {
+        for (size_t i = 0; i < notes.size() && i < kLogEach; ++i) log_(warn, notes[i]);
+        if (notes.size() > kLogEach)
+            log_(warn, "... and " + std::to_string(notes.size() - kLogEach) + " more " + what);
+    }
+
     // Replace the current set with a verified snapshot.
     void apply_locked(const std::vector<BlocklistItem>& items, int64_t now_ms) {
         std::map<std::string, int64_t> next;
+        std::set<std::string> refused;
+        std::vector<std::string> notes;
         for (const auto& i : items) {
             const std::string why = refusal(i.ip);
             if (!why.empty()) {
                 // Once per address, not once per poll.
-                if (refused_.insert(i.ip).second)
-                    log_(true, "Refused to block " + i.ip + ": " + why);
+                if (!refused_.count(i.ip))
+                    notes.push_back("Refused to block " + i.ip + ": " + why);
+                refused.insert(i.ip);
                 continue;
             }
             next[i.ip] = now_ms + i.seconds * 1000;
         }
-        // Forget refusals the server no longer asks for.
-        for (auto it = refused_.begin(); it != refused_.end();) {
-            const bool still = std::any_of(items.begin(), items.end(),
-                [&](const BlocklistItem& i) { return i.ip == *it; });
-            it = still ? std::next(it) : refused_.erase(it);
-        }
+        refused_ = std::move(refused);
+        log_some(true, notes, "refusals");
+        notes.clear();
         for (const auto& kv : active_)
-            if (!next.count(kv.first)) log_(false, "DRY RUN: would unblock " + kv.first);
+            if (!next.count(kv.first)) notes.push_back("DRY RUN: would unblock " + kv.first);
+        log_some(false, notes, "would be unblocked");
+        notes.clear();
         for (const auto& kv : next)
-            if (!active_.count(kv.first)) log_(true, "DRY RUN: would block " + kv.first);
+            if (!active_.count(kv.first)) notes.push_back("DRY RUN: would block " + kv.first);
+        log_some(true, notes, "would be blocked");
         active_ = std::move(next);
     }
 
     std::string refusal(const std::string& ip) const {
-        IpAddr a;
-        if (!parse_ip(ip, a)) return "not an IP address";
-        for (const IpRange& r : reserved_ranges())
-            if (r.contains(a)) return "protected system range";
-        for (const IpRange& r : allow_)
-            if (r.contains(a)) return "on enforcer_allowlist";
-        if (std::find(keep_.begin(), keep_.end(), a.str()) != keep_.end())
-            return "the SIEM server or this host";
+        IpRange r;
+        if (!parse_ip_range(ip, r)) return "not an IP address or range";
+        const std::string why = range_refusal(r);
+        if (!why.empty()) return why;
+        if (overlaps_any(r, allow_)) return "on enforcer_allowlist";
+        if (overlaps_any(r, keep_)) return "the SIEM server or this host";
         return "";
     }
 };

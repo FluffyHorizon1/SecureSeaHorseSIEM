@@ -77,18 +77,22 @@ static void test_wire() {
     CHECK(open(sign(head + "end 0")) == "truncated");
     CHECK(open(sign(head + "203.0.113.9 60\nend 2\n")) == "bad entry count");
     CHECK(open(sign(head + "203.0.113.9\nend 1\n")) == "bad entry");
-    CHECK(open(sign(head + "203.0.113.0/24 60\nend 1\n")) == "bad address");
+    CHECK(open(sign(head + "203.0.113.1/24 60\nend 1\n")) == "bad address");
     CHECK(open(sign(head + "2001:DB8::1 60\nend 1\n")) == "bad address");
     for (const char* n : {"0", "-1", "060", "604801", "99999999999", "1x", ""})
         CHECK(open(sign(head + "203.0.113.9 " + n + "\nend 1\n")) == "bad lifetime");
     CHECK(open(sign(head + "203.0.113.9 60\n203.0.113.9 61\nend 2\n")) == "duplicate address");
 
-    // A full list still fits an old agent's 64 KiB skip limit.
+    CHECK(open(sign(head + "203.0.113.9/32 60\nend 1\n")) == "bad address");
+    CHECK(open(sign(head + "203.0.113.0/33 60\nend 1\n")) == "bad address");
+    CHECK(open(sign(head + "203.0.113.0/24 60\n2001:db8::/32 60\nend 2\n")).empty());
+
+    // A full list of the longest entries fits the payload limit.
     std::vector<BlocklistItem> many;
     bool all = true;
-    for (int i = 0; i < 1001; ++i) {
+    for (int i = 0; i < 10001; ++i) {
         char ip[48];
-        std::snprintf(ip, sizeof(ip), "2001:db8:1111:1111:1111:1111:1111:%x", 0x1000 + i);
+        std::snprintf(ip, sizeof(ip), "2001:db8:1111:1111:1111:1111:1111:%x/127", 0x1000 + 2 * i);
         all = add_blocklist_item(many, ip, 900000000000LL, 0);
     }
     CHECK(!all && many.size() == kBlocklistMaxEntries);
@@ -183,6 +187,21 @@ static void test_refusals() {
     CHECK(a.poll({}, 2));
     CHECK(a.poll({{"127.0.0.1", 60}}, 3));
     CHECK(a.count("Refused to block") == 9);
+
+    // Ranges: one that contains a protected address is refused as a whole.
+    CHECK(a.poll({{"192.0.2.0/24", 60}, {"198.51.0.0/16", 60}, {"10.0.0.0/16", 60},
+                  {"0.0.0.0/1", 60}, {"8.0.0.0/9", 60}, {"2000::/18", 60},
+                  {"203.0.113.0/24", 60}, {"2a00:4c80::/29", 60}, {"10.1.2.3", 60}}, 3));
+    CHECK(a.e.size() == 3 && a.e.active("203.0.113.0/24") && a.e.active("2a00:4c80::/29"));
+    CHECK(a.e.active("10.1.2.3"));                           // one internal host is allowed
+
+    // Thousands of new entries do not flood the log.
+    std::vector<BlocklistItem> many;
+    for (int i = 0; i < 500; ++i)
+        many.push_back({"203.0." + std::to_string(i / 250) + "." + std::to_string(i % 250), 60});
+    const size_t before = a.log.size();
+    CHECK(a.poll(many, 3) && a.e.size() == 500);
+    CHECK(a.log.size() - before <= 3 + 21 && a.count("and 480 more would be blocked") == 1);
 
     // This host is given an address that is currently blocked.
     CHECK(a.poll({{"203.0.113.9", 60}}, 4));

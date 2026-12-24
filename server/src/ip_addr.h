@@ -23,6 +23,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,24 @@ struct IpRange {
         const uint8_t mask = static_cast<uint8_t>(0xff << (8 - rest));
         return (base.bytes[full] & mask) == (a.bytes[full] & mask);
     }
+    bool overlaps(const IpRange& o) const {
+        return prefix <= o.prefix ? contains(o.base) : o.contains(base);
+    }
+    bool is_v4() const { return prefix >= 96 && base.is_v4(); }
+    bool single() const { return prefix == 128; }
+
+    // Host bits cleared, so equal ranges compare and print the same.
+    IpRange canonical() const {
+        IpRange r = *this;
+        for (int bit = prefix; bit < 128; ++bit)
+            r.base.bytes[static_cast<size_t>(bit / 8)] &= static_cast<uint8_t>(~(0x80 >> (bit % 8)));
+        return r;
+    }
+    // "10.0.0.0/8", or just the address for a single host.
+    std::string str() const {
+        if (single()) return base.str();
+        return base.str() + "/" + std::to_string(is_v4() ? prefix - 96 : prefix);
+    }
 };
 
 // "10.0.0.1", "10.0.0.0/8", "fe80::/10"
@@ -115,19 +134,41 @@ inline std::vector<std::string> ir_split(const std::string& s) {
     return out;
 }
 
+inline std::vector<IpRange> ir_ranges(std::initializer_list<const char*> texts) {
+    std::vector<IpRange> v;
+    for (const char* s : texts) {
+        IpRange r;
+        if (parse_ip_range(s, r)) v.push_back(r);
+    }
+    return v;
+}
+
 // Never a valid block target, whatever any list says.
 inline const std::vector<IpRange>& reserved_ranges() {
-    static const std::vector<IpRange> ranges = [] {
-        std::vector<IpRange> v;
-        for (const char* s : {"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16",
-                              "224.0.0.0/4", "240.0.0.0/4",
-                              "::/128", "::1/128", "fe80::/10", "ff00::/8"}) {
-            IpRange r;
-            if (parse_ip_range(s, r)) v.push_back(r);
-        }
-        return v;
-    }();
+    static const std::vector<IpRange> ranges = ir_ranges(
+        {"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+         "::/128", "::1/128", "fe80::/10", "ff00::/8"});
     return ranges;
+}
+
+// Internal networks. One internal host may be blocked, a range of them may not.
+inline const std::vector<IpRange>& private_ranges() {
+    static const std::vector<IpRange> ranges = ir_ranges(
+        {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"});
+    return ranges;
+}
+
+inline bool overlaps_any(const IpRange& r, const std::vector<IpRange>& list) {
+    return std::any_of(list.begin(), list.end(), [&](const IpRange& o) { return o.overlaps(r); });
+}
+
+// Why a range must never be blocked, or "" if nothing speaks against it.
+inline std::string range_refusal(const IpRange& r) {
+    if (overlaps_any(r, reserved_ranges())) return "protected system range";
+    if (r.single()) return "";
+    if (r.prefix < (r.is_v4() ? 96 + 10 : 19)) return "range is too wide";
+    if (overlaps_any(r, private_ranges())) return "range covers internal addresses";
+    return "";
 }
 
 } // namespace seahorse

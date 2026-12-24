@@ -40,6 +40,7 @@ set(SEAHORSE_TESTS
     test_syslog_listener
     test_ir_guardrails
     test_blocklist_enforcer
+    test_feed_rules
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -133,6 +134,10 @@ if(TARGET test_ir_guardrails)
     endif()
 endif()
 
+if(TARGET test_feed_rules AND WIN32)
+    target_link_libraries(test_feed_rules PRIVATE ws2_32)
+endif()
+
 if(TARGET test_blocklist_enforcer)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()
@@ -183,6 +188,10 @@ endif()
 # Optional: full unread-key audit (lists every shipped key the code never
 # conf.get-s). Skipped if Python is not on PATH or the script is absent.
 find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_feeds.py")
+    add_test(NAME test_fetch_feeds
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_feeds.py")
+endif()
 if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py")
     add_test(NAME check_conf_keys
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py"

@@ -395,6 +395,10 @@ contain a `#`.
 | `ir_max_block_s` | `86400` | Longest lifetime of any block |
 | `ir_kill_switch_file` | `data/ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused. Must be writable by the server, or the engine stays in dry run |
 | `blocklist_signing_key` | _(empty)_ | Phase 37: Ed25519 private key (PEM, no passphrase) that signs the blocklist for agents. Empty: agents get no list |
+| `feed_block_sources` | _(empty)_ | Phase 38: feeds whose IPs and CIDRs become block rules, by file name without `.csv` |
+| `feed_block_min_severity` | `high` | Lowest severity that becomes a rule |
+| `feed_block_max_entries` | `5000` | A feed with more entries gives no rules |
+| `feed_block_max_age_h` | `72` | A feed file older than this gives no rules |
 
 #### Phase 9: Fleet Management
 
@@ -659,14 +663,17 @@ Each detection includes a severity rating (low/medium/high/critical) and confide
 
 Place CSV files in the `config/feeds/` directory. Supported formats:
 
-```csv
-type,value,severity,description,mitre_id,tags
-ip,203.0.113.50,high,Known C2 server,T1071.001,apt
-domain,evil-domain.xyz,critical,Malware distribution,T1566,phishing
-hash_sha256,abc123...,medium,Trojan dropper,T1059,malware
-url,http://bad.com/payload,high,Exploit kit,T1190,exploit
-email,attacker@evil.com,low,Phishing sender,T1566.001,phishing
 ```
+# type|value|severity|description|mitre_id|tags
+ip|203.0.113.50|high|Known C2 server|T1071.001|apt
+cidr|198.51.100.0/24|high|Hijacked netblock||drop
+domain|evil-domain.xyz|critical|Malware distribution|T1566|phishing
+sha256|abc123...|medium|Trojan dropper|T1059|malware
+url|http://bad.com/payload|high|Exploit kit|T1190|exploit
+email|attacker@evil.com|low|Phishing sender|T1566.001|phishing
+```
+
+`scripts/fetch_feeds.py` can download Spamhaus DROP and ThreatFox in this format. Feeds can also be turned into block rules for agents; see `docs/BLOCKLIST_PROTOCOL.md`.
 
 Feeds are automatically reloaded at the configured interval (default: hourly).
 
