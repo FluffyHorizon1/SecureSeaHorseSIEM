@@ -21,9 +21,14 @@ const SO_RCVTIMEO: c_int = 20;
 const SOL_PACKET: c_int = 263;
 const PACKET_ADD_MEMBERSHIP: c_int = 1;
 const PACKET_STATISTICS: c_int = 6;
+const PACKET_AUXDATA: c_int = 8;
 const PACKET_MR_PROMISC: u16 = 1;
 const ETH_P_ALL: u16 = 3;
 const PACKET_OUTGOING: u8 = 4;
+/// The network card fills in the checksum later, or it is no longer right
+/// because the system has made one packet out of several.
+const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
+const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 const MSG_TRUNC: c_int = 0x20;
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
@@ -48,6 +53,36 @@ struct SockaddrLl {
     packet_type: u8,
     address_length: u8,
     address: [u8; 8],
+}
+
+#[repr(C)]
+struct Iovec {
+    base: *mut c_void,
+    length: usize,
+}
+
+#[repr(C)]
+struct Message {
+    name: *mut SockaddrLl,
+    name_length: c_uint,
+    parts: *mut Iovec,
+    part_count: usize,
+    control: *mut Control,
+    control_length: usize,
+    flags: c_int,
+}
+
+/// The header of a control message, and what PACKET_AUXDATA puts into it.
+#[repr(C)]
+#[derive(Default)]
+struct Control {
+    length: usize,
+    level: c_int,
+    kind: c_int,
+    status: u32,
+    lengths: [u32; 2],
+    offsets: [u16; 2],
+    vlan: [u16; 2],
 }
 
 #[repr(C)]
@@ -96,14 +131,7 @@ extern "C" {
         value: *mut c_void,
         n: *mut c_uint,
     ) -> c_int;
-    fn recvfrom(
-        fd: c_int,
-        buffer: *mut c_void,
-        length: usize,
-        flags: c_int,
-        address: *mut SockaddrLl,
-        address_length: *mut c_uint,
-    ) -> isize;
+    fn recvmsg(fd: c_int, message: *mut Message, flags: c_int) -> isize;
     fn if_nametoindex(name: *const c_char) -> c_uint;
     fn signal(number: c_int, handler: usize) -> usize;
     fn capset(header: *mut CapHeader, data: *const CapData) -> c_int;
@@ -126,6 +154,8 @@ pub struct Socket {
 pub struct Received {
     pub link_type: u32,
     pub wire_len: u32,
+    /// The system does not know whether the checksums are right.
+    pub check_sums: bool,
     /// Bytes in the buffer.
     pub length: usize,
 }
@@ -157,6 +187,7 @@ impl Socket {
             address: [0; 8],
         };
         socket.set(SOL_PACKET, PACKET_ADD_MEMBERSHIP, &promiscuous)?;
+        socket.set(SOL_PACKET, PACKET_AUXDATA, &(1 as c_int))?;
         let address = SockaddrLl {
             family: AF_PACKET as u16,
             protocol: ETH_P_ALL.to_be(),
@@ -181,19 +212,21 @@ impl Socket {
     /// Waits for a packet, but not longer than about 0.2 seconds.
     pub fn receive(&self, buffer: &mut [u8]) -> io::Result<Option<Received>> {
         let mut from = SockaddrLl::default();
-        let mut from_length = size_of::<SockaddrLl>() as c_uint;
-        // SAFETY: the kernel writes at most `buffer.len()` bytes to the buffer
-        // and at most `from_length` bytes to `from`, any of which are valid.
-        let length = unsafe {
-            recvfrom(
-                self.fd.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                MSG_TRUNC,
-                &mut from,
-                &mut from_length,
-            )
+        let mut part = Iovec { base: buffer.as_mut_ptr().cast(), length: buffer.len() };
+        let mut control = Control::default();
+        let mut message = Message {
+            name: &mut from,
+            name_length: size_of::<SockaddrLl>() as c_uint,
+            parts: &mut part,
+            part_count: 1,
+            control: &mut control,
+            control_length: size_of::<Control>(),
+            flags: 0,
         };
+        // SAFETY: every pointer in `message` stands next to the size of what it
+        // points to, and all of that lives longer than the call. The kernel
+        // writes only bytes and numbers, any of which are valid.
+        let length = unsafe { recvmsg(self.fd.as_raw_fd(), &mut message, MSG_TRUNC) };
         let Ok(length) = usize::try_from(length) else {
             let error = io::Error::last_os_error();
             return match error.raw_os_error() {
@@ -205,7 +238,10 @@ impl Socket {
         if from.hardware_type == ARPHRD_LOOPBACK && from.packet_type == PACKET_OUTGOING {
             return Ok(None);
         }
+        let known = (control.level, control.kind) == (SOL_PACKET, PACKET_AUXDATA)
+            && control.status & (TP_STATUS_CSUMNOTREADY | TP_STATUS_CSUM_VALID) != 0;
         Ok(Some(Received {
+            check_sums: !known,
             link_type: match from.hardware_type {
                 ARPHRD_ETHER | ARPHRD_LOOPBACK => LINK_ETHERNET,
                 // Tunnels such as WireGuard have no link header.

@@ -1,27 +1,50 @@
 //! Takes packets in and puts out events: finds the connection of each packet,
 //! checks the rules and keeps count.
 
-use crate::app::{self, Chunk, Hello, Http, Request};
+use crate::app::{self, Hello, Request};
 use crate::config::Config;
-use crate::decode::{decode, Skip, Tcp, Transport, ACK, ICMP, ICMPV6, SYN, TCP, UDP};
+use crate::decode::{decode, Frame, Skip, Tcp, Transport, ICMP, ICMPV6, SYN, TCP, UDP};
 use crate::eve::{Counts, Eve};
-use crate::flow::{Alerted, App, Direction, End, Endpoint, Flow, Reading, Seen, Table, TcpSeen};
+use crate::flow::{App, Direction, End, Endpoint, Flow, Seen, Table};
 use crate::inspect::{check, Effort, Input, Verdict};
 use crate::limiter::{Budget, Limiter};
-use crate::matcher::Matcher;
-use crate::rules::{number, Buffer, Kind, Proto, Rule, Test};
-use crate::stream::{Candidate, Missing, Stream};
+use crate::matcher::{Matcher, KEPT};
+use crate::rules::{number, Buffer, Kind, Proto, Rule, Set, Test};
+use crate::stream::{Candidate, Missing, Odd, Segment, Stream, WINDOW};
+use crate::tcp::Trust;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 const SECOND: i64 = 1_000_000;
 /// The same rule alerts on the same connection only this often, unless the
 /// rule has a `threshold` of its own.
 const REPEAT: i64 = 60 * SECOND;
+/// A rule that has been silent for this long may always alert.
+const QUIET: i64 = 60 * SECOND;
 /// Bytes to wait for the rest of a rule after its fast content.
 const PATIENCE: u64 = 4 * 1024;
-const MAX_CANDIDATES: usize = 64;
+/// No more rules than this can wait at a time if their fast contents have at
+/// least four bytes.
+const MAX_CANDIDATES: usize = PATIENCE as usize / 4;
+/// Bytes that may wait for missing ones before them, in one direction.
+const ROOM: usize = 1024 * 1024;
+/// The same when more than half of the memory is in use.
+const LITTLE_ROOM: usize = 64 * 1024;
 /// What comes later in a TLS connection is encrypted.
 const TLS_HANDSHAKE: u64 = 16 * 1024;
+/// Work that a connection may cause at once. It earns more with each packet
+/// and each byte.
+const MAX_EFFORT: usize = 1 << 18;
+const FIRST_EFFORT: usize = 1 << 16;
+const EFFORT_PER_PACKET: usize = 4096;
+const EFFORT_PER_BYTE: usize = 16;
+/// Bytes of a host name that go into events.
+const MAX_HOST: usize = 255;
+/// Two versions of the same bytes. The receiver takes one of them, and the
+/// other is there to hide that from whoever listens.
+const TWO_VERSIONS: (&str, &str) = ("stream", "stream.reassembly_overlap_different_data");
+/// TCP makes its packets small enough. In pieces they are hard to read, and
+/// this sensor does not put them together.
+const TCP_IN_FRAGMENTS: (&str, &str) = ("decode", "decoder.tcp.fragment");
 /// DNS, multicast DNS and its Windows cousin.
 const DNS_PORTS: [u16; 3] = [53, 5353, 5355];
 
@@ -73,8 +96,8 @@ impl Index {
             connection: list(Kind::Connection),
             packet: list(Kind::Packet),
             tcp_stream: matcher(&|r, _| r.kind == Kind::Payload && r.proto.covers(TCP)),
-            // A position can count from the start or the end of the stream or of
-            // a packet.
+            // A position can count from the start or the end of a message or of a
+            // packet.
             tcp_packet: matcher(&|r, _| {
                 let positions = r.kind == Kind::Payload && has_position(r);
                 (positions || r.kind == Kind::PacketPayload) && r.proto.covers(TCP)
@@ -125,7 +148,7 @@ fn applies(rule: &Rule, flow: &Flow, direction: Direction) -> bool {
     };
     let (from, to) = flow.ends(direction);
     rule.proto.covers(flow.proto)
-        && rule.direction.is_none_or(|d| d == direction)
+        && rule.direction.is_none_or(|d| d == direction || flow.guessed)
         && rule.established.is_none_or(|e| e == flow.established())
         && (header(from, to) || (rule.both_ways && header(to, from)))
 }
@@ -139,26 +162,53 @@ enum Stage {
     Over,
 }
 
+/// Where the fast content of a rule was found. Both are positions just after
+/// the bytes that the matcher knows.
+struct Hit {
+    rule: u32,
+    first: usize,
+    last: usize,
+}
+
 /// Rules that were hit, each once.
 struct Hits {
-    list: Vec<u32>,
+    list: Vec<Hit>,
     round: u64,
-    seen_in: Vec<u64>,
+    /// For each rule the round in which it was last hit, and its place in
+    /// `list`.
+    seen_in: Vec<(u64, usize)>,
 }
 
 impl Hits {
     fn scan(&mut self, matcher: &Matcher, state: u32, data: &[u8]) -> u32 {
         self.list.clear();
         self.round += 1;
-        matcher.scan(state, data, |rule, _| {
-            if let Some(seen) = self.seen_in.get_mut(rule as usize) {
-                if *seen != self.round {
-                    *seen = self.round;
-                    self.list.push(rule);
-                }
+        matcher.scan(state, data, |rule, at| {
+            let Some(seen) = self.seen_in.get_mut(rule as usize) else { return };
+            if seen.0 != self.round {
+                *seen = (self.round, self.list.len());
+                self.list.push(Hit { rule, first: at, last: at });
+            } else if let Some(hit) = self.list.get_mut(seen.1) {
+                hit.last = at;
             }
         })
     }
+}
+
+/// What the client's bytes turned out to be, or a server's in TLS.
+#[derive(Default)]
+struct News {
+    /// They are encrypted, so there is nothing to see for the rules.
+    encrypted: bool,
+    /// The server name in a TLS handshake. Empty if there is none.
+    server_name: Option<Vec<u8>>,
+    requests: Vec<Request>,
+}
+
+/// How often a rule alerts.
+struct Noise {
+    budget: Budget,
+    last: i64,
 }
 
 /// One packet as the rules see it.
@@ -166,13 +216,15 @@ struct Packet<'a> {
     payload: &'a [u8],
     tcp: Option<&'a Tcp<'a>>,
     icmp: Option<(u8, u8)>,
+    /// Neither ports nor payload are known.
+    fragment: bool,
 }
 
 pub struct Engine {
     index: Index,
     flows: Table,
     work: Work,
-    ended: Vec<(Flow, End)>,
+    ended: Vec<(Box<Flow>, End)>,
     started: i64,
     next_stats: i64,
     stats_every: i64,
@@ -188,8 +240,9 @@ struct Work {
     limiter: Limiter,
     alerts: Budget,
     /// So that one noisy rule leaves room for the others.
-    alerts_by_rule: Vec<Budget>,
+    noise: Vec<Noise>,
     records: Budget,
+    anomalies: Budget,
     /// Rules that the current packet has matched.
     matched: Vec<u32>,
     max_memory: usize,
@@ -209,14 +262,18 @@ impl Engine {
                 now,
                 eve: Eve::new(&config.sensor_name, &config.interface, clock),
                 counts: Counts { rules: count as u64, ..Counts::default() },
-                hits: Hits { list: Vec::new(), round: 0, seen_in: vec![0; count] },
-                effort: Effort::new(),
+                hits: Hits { list: Vec::new(), round: 0, seen_in: vec![(0, 0); count] },
+                effort: Effort::default(),
                 limiter: Limiter::default(),
                 alerts: Budget::new(config.alerts_per_second),
-                alerts_by_rule: (0..count)
-                    .map(|_| Budget::new(config.alerts_per_second.div_ceil(4)))
+                noise: (0..count)
+                    .map(|_| Noise {
+                        budget: Budget::new(config.alerts_per_second.div_ceil(4)),
+                        last: i64::MIN / 2,
+                    })
                     .collect(),
                 records: Budget::new(config.events_per_second),
+                anomalies: Budget::new(config.events_per_second.div_ceil(4)),
                 matched: Vec::new(),
                 max_memory: config.stream_memcap_mb * 1024 * 1024,
             },
@@ -260,10 +317,10 @@ impl Engine {
         self.guarded(|engine| engine.move_on(now, clock));
     }
 
-    pub fn packet(&mut self, now: i64, clock: i64, link_type: u32, wire_len: u32, frame: &[u8]) {
+    pub fn packet(&mut self, now: i64, clock: i64, frame: &Frame<'_>) {
         self.guarded(|engine| {
             engine.move_on(now, clock);
-            engine.look_at(link_type, wire_len, frame);
+            engine.look_at(frame);
         });
     }
 
@@ -279,11 +336,11 @@ impl Engine {
         }
     }
 
-    fn look_at(&mut self, link_type: u32, wire_len: u32, frame: &[u8]) {
+    fn look_at(&mut self, frame: &Frame<'_>) {
         let counts = &mut self.work.counts;
         counts.packets += 1;
-        counts.bytes += u64::from(wire_len);
-        let packet = match decode(link_type, frame) {
+        counts.bytes += u64::from(frame.wire_len);
+        let packet = match decode(frame) {
             Ok(packet) => packet,
             Err(Skip::NotIp) => {
                 counts.not_ip += 1;
@@ -294,7 +351,7 @@ impl Engine {
                 return;
             }
         };
-        let mut view = Packet { payload: &[], tcp: None, icmp: None };
+        let mut view = Packet { payload: &[], tcp: None, icmp: None, fragment: false };
         let (from_port, to_port) = match &packet.transport {
             Transport::Tcp(tcp) => {
                 view.payload = tcp.payload;
@@ -316,6 +373,7 @@ impl Engine {
             }
             Transport::Fragment => {
                 counts.fragments += 1;
+                view.fragment = true;
                 (0, 0)
             }
         };
@@ -324,21 +382,19 @@ impl Engine {
             proto: packet.proto,
             from: Endpoint { ip: packet.src, port: from_port },
             to: Endpoint { ip: packet.dst, port: to_port },
-            wire_len,
-            tcp: view.tcp.map(|tcp| TcpSeen {
-                flags: tcp.flags,
-                seq: tcp.seq,
-                ack: tcp.ack,
-                data: !tcp.payload.is_empty(),
-            }),
+            wire_len: frame.wire_len,
+            tcp: view.tcp,
         };
-        if let Some((flow, direction)) = self.flows.packet(&seen, &mut self.ended) {
-            let before = flow.memory();
-            self.work.packet(&self.index, flow, direction, &view);
-            let counts = &mut self.work.counts;
-            counts.stream_memory = (counts.stream_memory + flow.memory()).saturating_sub(before);
+        if let Some((flow, direction, trust)) = self.flows.packet(&seen, &mut self.ended) {
+            self.work.packet(&self.index, flow, direction, trust, &view);
+            self.work.count_memory(flow);
         }
         self.finish_ended();
+        while self.work.counts.stream_memory > self.work.max_memory {
+            let Some(flow) = self.flows.release() else { break };
+            self.work.count_memory(flow);
+            self.work.counts.not_reassembled += 1;
+        }
     }
 
     /// Reports all connections as they are and forgets them.
@@ -353,7 +409,7 @@ impl Engine {
     fn finish_ended(&mut self) {
         for (mut flow, end) in self.ended.drain(..) {
             let counts = &mut self.work.counts;
-            counts.stream_memory = counts.stream_memory.saturating_sub(flow.memory());
+            counts.stream_memory = counts.stream_memory.saturating_sub(flow.counted);
             counts.evicted += u64::from(end == End::Evicted);
             self.work.finish(&self.index, &mut flow);
             self.work.record(&mut flow, end);
@@ -365,48 +421,71 @@ impl Engine {
         work.counts.flows = self.flows.len() as u64;
         work.counts.flows_total = self.flows.total();
         work.counts.checks_given_up = work.effort.given_up;
-        work.counts.limiter_full = work.limiter.full;
-        work.counts.records_held_back = work.records.held_back;
+        work.counts.limiter_full = work.limiter.lost;
         work.eve.stats(&work.counts, work.now, self.started);
     }
 }
 
 impl Work {
+    fn count_memory(&mut self, flow: &mut Flow) {
+        let bytes = flow.memory();
+        let counts = &mut self.counts;
+        counts.stream_memory = (counts.stream_memory + bytes).saturating_sub(flow.counted);
+        flow.counted = bytes;
+    }
+
     fn packet(
         &mut self,
         index: &Index,
         flow: &mut Flow,
         direction: Direction,
+        trust: Trust,
         packet: &Packet<'_>,
     ) {
         self.matched.clear();
-        self.effort.refill();
-        self.connection_rules(index, flow, direction);
+        self.connection_rules(index, flow, direction, packet.fragment);
+        if packet.fragment {
+            if flow.proto == TCP {
+                self.anomaly(flow, direction, TCP_IN_FRAGMENTS);
+            }
+            return;
+        }
+        let first = flow.up.packets + flow.down.packets == 1;
+        let earned = EFFORT_PER_PACKET + EFFORT_PER_BYTE * packet.payload.len();
+        let effort = if first { FIRST_EFFORT } else { flow.effort + earned };
+        self.effort.left = effort.min(MAX_EFFORT);
         for id in &index.packet {
             let Some(rule) = index.rules.get(*id as usize) else { continue };
             if packet_matches(rule, packet) && applies(rule, flow, direction) {
-                self.matched(index, flow, direction, *id, None);
+                self.matched(index, flow, direction, *id);
             }
         }
         match (packet.tcp, flow.proto) {
             (Some(tcp), _) => {
-                self.payload(index, &index.tcp_packet, flow, direction, packet);
-                self.tcp(index, flow, direction, tcp, packet);
+                self.payload(index, &index.tcp_packet, flow, direction, packet, true);
+                self.tcp(index, flow, direction, trust, tcp, packet);
             }
             (None, UDP) => {
-                self.payload(index, &index.udp, flow, direction, packet);
+                self.payload(index, &index.udp, flow, direction, packet, true);
                 if [flow.client.port, flow.server.port].iter().any(|p| DNS_PORTS.contains(p)) {
                     self.dns(index, flow, direction, packet.payload);
                 }
             }
             (None, ICMP | ICMPV6) => {
-                self.payload(index, &index.icmp, flow, direction, packet);
+                self.payload(index, &index.icmp, flow, direction, packet, true);
             }
-            (None, _) => self.payload(index, &index.other, flow, direction, packet),
+            (None, _) => self.payload(index, &index.other, flow, direction, packet, true),
         }
+        flow.effort = self.effort.left;
     }
 
-    fn connection_rules(&mut self, index: &Index, flow: &mut Flow, direction: Direction) {
+    fn connection_rules(
+        &mut self,
+        index: &Index,
+        flow: &mut Flow,
+        direction: Direction,
+        fragment: bool,
+    ) {
         let established = flow.established();
         let half = flow.half(direction);
         let first = !std::mem::replace(&mut half.seen, true);
@@ -417,13 +496,16 @@ impl Work {
         for id in &index.connection {
             let Some(rule) = index.rules.get(*id as usize) else { continue };
             let due = if rule.established == Some(true) { now_established } else { first };
-            if due && applies(rule, flow, direction) {
-                self.matched(index, flow, direction, *id, None);
+            // The ports of a fragment are not known.
+            let known = !fragment || (rule.src_port == Set::Any && rule.dst_port == Set::Any);
+            if due && known && applies(rule, flow, direction) {
+                self.matched(index, flow, direction, *id);
             }
         }
     }
 
-    /// Rules on the payload of a single packet.
+    /// Rules on the payload of a single packet. If it is not `complete`, only
+    /// what other bytes cannot change is a match.
     fn payload(
         &mut self,
         index: &Index,
@@ -431,21 +513,22 @@ impl Work {
         flow: &mut Flow,
         direction: Direction,
         packet: &Packet<'_>,
+        complete: bool,
     ) {
         if packet.payload.is_empty() || matcher.is_empty() {
             return;
         }
         self.hits.scan(matcher, 0, packet.payload);
         let hits = std::mem::take(&mut self.hits.list);
-        for id in &hits {
+        for Hit { rule: id, .. } in &hits {
             let Some(rule) = index.rules.get(*id as usize) else { continue };
             if !packet_matches(rule, packet) || !applies(rule, flow, direction) {
                 continue;
             }
-            let input = Input { data: packet.payload, before: 0, complete: true, fast: None };
+            let input = Input { data: packet.payload, before: 0, complete, fast: None };
             let effort = &mut self.effort;
             if rule.parts.iter().all(|part| check(part, &input, effort) == Verdict::Match) {
-                self.matched(index, flow, direction, *id, None);
+                self.matched(index, flow, direction, *id);
             }
         }
         self.hits.list = hits;
@@ -456,109 +539,188 @@ impl Work {
         index: &Index,
         flow: &mut Flow,
         direction: Direction,
+        trust: Trust,
         tcp: &Tcp<'_>,
         packet: &Packet<'_>,
     ) {
         let other = direction.other();
-        if tcp.flags & ACK != 0 && flow.half(other).stream.as_ref().is_some_and(|s| s.has_gap()) {
-            self.read(index, flow, other, Missing::Confirmed(tcp.ack));
+        let established = flow.established();
+        if established {
+            // The packet may confirm what the other side has sent.
+            self.read(index, flow, other, false);
         }
         if !tcp.payload.is_empty() {
-            if flow.speaker == Some(other) {
-                self.message_end(index, flow, other, Stage::Answered);
+            if trust == Trust::Yes {
+                self.answer(index, flow, direction, tcp);
             }
-            flow.speaker = Some(direction);
-            self.add(flow, direction, tcp);
-            if flow.half(direction).reading == Reading::Packets {
-                self.payload(index, &index.tcp_stream, flow, direction, packet);
+            let odd = self.add(flow, direction, trust, tcp);
+            if odd.alone {
+                self.payload(index, &index.tcp_stream, flow, direction, packet, false);
             }
         }
-        if flow.established() {
-            self.read(index, flow, direction, Missing::Wait);
-        }
-        if flow.app == App::Tls {
-            for half in [&mut flow.up, &mut flow.down] {
-                if half.stream.as_ref().is_some_and(|s| s.end() > TLS_HANDSHAKE) {
-                    half.stream = None;
-                    half.reading = Reading::Nothing;
-                }
-            }
+        if established {
+            self.read(index, flow, direction, false);
         }
     }
 
-    fn add(&mut self, flow: &mut Flow, direction: Direction, tcp: &Tcp<'_>) {
-        let syn = match direction {
-            Direction::ToServer => flow.client_seq,
-            Direction::ToClient => flow.server_seq,
-        };
+    /// Whoever answers has seen a complete message, if the answer comes after
+    /// all of it.
+    fn answer(&mut self, index: &Index, flow: &mut Flow, direction: Direction, tcp: &Tcp<'_>) {
+        let half = flow.half(direction.other());
+        let next = half.stream.as_ref().and_then(|stream| stream.next());
+        if !half.talking || !half.tcp.has_all(next, tcp.ack) {
+            return;
+        }
+        half.talking = false;
+        self.candidates(index, flow, direction.other(), Stage::Answered);
+        if let (Direction::ToClient, Some(talk)) = (direction, &mut flow.talk) {
+            talk.http.answer(tcp.payload);
+        }
+    }
+
+    fn add(&mut self, flow: &mut Flow, direction: Direction, trust: Trust, tcp: &Tcp<'_>) -> Odd {
         let half = flow.half(direction);
-        if half.reading != Reading::Stream {
-            return;
+        let start = half.start;
+        self.counts.doubtful += u64::from(trust != Trust::Yes);
+        // Without a start, there is no place for doubtful bytes.
+        let nowhere = trust == Trust::Maybe && half.stream.is_none() && start.is_none();
+        if trust == Trust::No || nowhere {
+            return Odd { alone: true, ..Odd::default() };
         }
-        if half.stream.is_none() && self.counts.stream_memory >= self.max_memory {
-            half.reading = Reading::Packets;
-            self.counts.not_reassembled += 1;
-            return;
+        let stream = half.stream.get_or_insert_with(|| Box::new(Stream::new(start)));
+        let odd = stream.insert(&Segment {
+            // A SYN comes before the first byte.
+            seq: tcp.seq.wrapping_add(u32::from(tcp.flags & SYN != 0)),
+            data: tcp.payload,
+            urgent: tcp.urgent,
+            acked: half.tcp.acked,
+            doubt: (trust == Trust::Maybe).then_some(half.tcp.unlikely),
+        });
+        self.counts.urgent += u64::from(odd.urgent);
+        if odd.differs {
+            self.two_versions(flow, direction);
         }
-        let stream = half.stream.get_or_insert_with(|| Box::new(Stream::new(syn)));
-        // The SYN comes before the first byte.
-        let seq = tcp.seq.wrapping_add(u32::from(tcp.flags & SYN != 0));
-        stream.insert(seq, tcp.payload);
+        odd
     }
 
-    /// Checks the bytes that have come in order since the last call.
-    fn read(&mut self, index: &Index, flow: &mut Flow, direction: Direction, missing: Missing) {
+    fn two_versions(&mut self, flow: &mut Flow, direction: Direction) {
+        self.counts.overlaps += 1;
+        self.anomaly(flow, direction, TWO_VERSIONS);
+    }
+
+    /// Reports something that no honest sender does, once for each direction of
+    /// a connection.
+    fn anomaly(&mut self, flow: &mut Flow, direction: Direction, what: (&str, &str)) {
+        if flow.half(direction).anomaly {
+            return;
+        }
+        if !self.anomalies.has_room(self.now) {
+            self.counts.records_held_back += 1;
+            return;
+        }
+        self.anomalies.spend(1);
+        flow.half(direction).anomaly = true;
+        self.eve.anomaly(flow, direction, what, self.now);
+    }
+
+    /// Checks the bytes that have come in order since the last call. If the
+    /// connection is `over`, it goes on after missing ones.
+    fn read(&mut self, index: &Index, flow: &mut Flow, direction: Direction, over: bool) {
         // Out-of-order bytes are the first thing to go when memory is short.
-        let missing = match missing {
-            Missing::Wait if self.counts.stream_memory >= self.max_memory => Missing::GoOn,
-            other => other,
-        };
+        let short = self.counts.stream_memory > self.max_memory / 2;
+        let room = if short { LITTLE_ROOM } else { ROOM };
         loop {
+            let half = flow.half(direction);
+            let missing = match half.tcp.acked {
+                _ if over => Missing::GoOn,
+                Some(acked) => Missing::Wait(acked),
+                None => Missing::WaitAWhile,
+            };
+            let Some(stream) = &mut half.stream else { return };
+            let fresh = stream.advance(missing, room);
+            if std::mem::take(&mut stream.differs) {
+                self.two_versions(flow, direction);
+            }
+            let Some(fresh) = fresh else { return };
+            let half = flow.half(direction);
+            let starts = !std::mem::replace(&mut half.talking, true);
+            if let Some(stream) = half.stream.as_mut().filter(|_| starts) {
+                stream.message = stream.end() - fresh.bytes as u64;
+            }
+            self.counts.gaps += u64::from(fresh.missing > 0);
+            let news = read_protocol(flow, direction, fresh.bytes, fresh.missing);
             let Some(stream) = &mut flow.half(direction).stream else { return };
-            let gaps = stream.gaps;
-            let Some(fresh) = stream.advance(missing) else { return };
-            self.counts.gaps += u64::from(stream.gaps - gaps);
-            let window = stream.window();
-            let new = window.get(window.len() - fresh..).unwrap_or_default();
-            stream.matcher = self.hits.scan(&index.tcp_stream, stream.matcher, new);
-            let from = stream.end() - fresh as u64;
-            let hits = std::mem::take(&mut self.hits.list);
-            for id in &hits {
-                self.hit(index, flow, direction, *id, from);
+            if news.encrypted {
+                stream.skim();
+            } else {
+                self.scan(index, flow, direction, fresh.bytes);
+                self.candidates(index, flow, direction, Stage::Talking);
             }
-            self.hits.list = hits;
-            self.candidates(index, flow, direction, Stage::Talking);
-            if direction == Direction::ToServer {
-                self.client_data(index, flow, false);
-            }
+            self.news(index, flow, news);
         }
     }
 
-    /// The fast content of a rule is in the stream, at `from` or after it.
-    fn hit(&mut self, index: &Index, flow: &mut Flow, direction: Direction, id: u32, from: u64) {
+    /// Looks for the fast contents of the rules in the last `bytes` of a stream.
+    fn scan(&mut self, index: &Index, flow: &mut Flow, direction: Direction, bytes: usize) {
+        let Some(stream) = &mut flow.half(direction).stream else { return };
+        let window = stream.window();
+        let mut old = window.len().saturating_sub(bytes);
+        if stream.keep < WINDOW {
+            // The bytes before were skimmed.
+            stream.keep = WINDOW;
+            old = 0;
+        }
+        let new = stream.window().get(old..).unwrap_or_default();
+        let from = stream.base() + old as u64;
+        stream.matcher = self.hits.scan(&index.tcp_stream, stream.matcher, new);
+        let hits = std::mem::take(&mut self.hits.list);
+        for hit in &hits {
+            self.hit(index, flow, direction, hit, from);
+        }
+        self.hits.list = hits;
+    }
+
+    /// The fast content of a rule is in the stream. `offset` is where the bytes
+    /// begin that were searched.
+    fn hit(
+        &mut self,
+        index: &Index,
+        flow: &mut Flow,
+        direction: Direction,
+        hit: &Hit,
+        offset: u64,
+    ) {
+        let id = hit.rule;
         let Some(rule) = index.rules.get(id as usize) else { return };
         if !applies(rule, flow, direction) {
             return;
         }
         let Some(stream) = &mut flow.half(direction).stream else { return };
-        if let Some(known) = stream.candidates.iter_mut().find(|c| c.rule == id) {
-            known.latest = from;
-            known.again = 0;
-            return;
-        }
+        let (from, latest) = (offset + hit.first as u64, offset + hit.last as u64);
+        let place = match stream.candidates.binary_search_by_key(&id, |c| c.rule) {
+            Ok(known) => {
+                if let Some(known) = stream.candidates.get_mut(known) {
+                    known.latest = latest;
+                    known.again = 0;
+                }
+                return;
+            }
+            Err(place) => place,
+        };
         match self.check_stream(index, id, stream, from, false) {
-            Verdict::Match => self.matched(index, flow, direction, id, None),
+            Verdict::Match => self.matched(index, flow, direction, id),
             Verdict::NoMatch => {}
             Verdict::Unsure if stream.candidates.len() >= MAX_CANDIDATES => {
                 self.counts.candidates_dropped += 1;
             }
             Verdict::Unsure => {
                 let again = stream.end() + 1;
-                stream.candidates.push(Candidate { rule: id, from, latest: from, again });
+                stream.candidates.insert(place, Candidate { rule: id, from, latest, again });
             }
         }
     }
 
+    /// `from` is the position after the first bytes that the matcher found.
     fn check_stream(
         &mut self,
         index: &Index,
@@ -567,13 +729,34 @@ impl Work {
         from: u64,
         complete: bool,
     ) -> Verdict {
-        let part = index.rules.get(id as usize).and_then(|rule| rule.parts.first());
-        let (Some(part), Some((_, test))) = (part, index.fast.get(id as usize)) else {
+        let Some(rule) = index.rules.get(id as usize) else { return Verdict::NoMatch };
+        let (Some(part), Some((_, test))) = (rule.parts.first(), index.fast.get(id as usize))
+        else {
             return Verdict::NoMatch;
         };
-        let data = stream.window();
-        let input = Input { data, before: stream.base(), complete, fast: Some((*test, from)) };
-        check(part, &input, &mut self.effort)
+        let length = match part.tests.get(*test) {
+            Some(Test::Content(content)) => content.bytes.len().min(KEPT),
+            _ => 0,
+        };
+        let start = from.saturating_sub(length as u64);
+        let (data, before) = (stream.window(), stream.base());
+        let input = Input { data, before, complete, fast: Some((*test, start)) };
+        let verdict = check(part, &input, &mut self.effort);
+        if verdict == Verdict::Match || stream.message == 0 || !has_position(rule) {
+            return verdict;
+        }
+        // Positions can also count from the start of the latest message.
+        let old = stream.message.saturating_sub(before) as usize;
+        let input = Input {
+            data: data.get(old..).unwrap_or_default(),
+            before: before.saturating_sub(stream.message),
+            complete,
+            fast: Some((*test, start.saturating_sub(stream.message))),
+        };
+        match check(part, &input, &mut self.effort) {
+            Verdict::NoMatch => verdict,
+            other => other,
+        }
     }
 
     /// Looks at the rules that were waiting for more bytes.
@@ -610,100 +793,33 @@ impl Work {
         });
         stream.candidates = waiting;
         for id in matched {
-            self.matched(index, flow, direction, id, None);
+            self.matched(index, flow, direction, id);
         }
     }
 
-    /// This side's message is complete, unless some of it is still missing.
-    fn message_end(&mut self, index: &Index, flow: &mut Flow, direction: Direction, stage: Stage) {
-        if flow.half(direction).stream.as_ref().is_some_and(|s| !s.has_gap()) {
-            self.candidates(index, flow, direction, stage);
-            if direction == Direction::ToServer {
-                self.client_data(index, flow, true);
-            }
+    /// Checks the rules on what a client has said in TLS or HTTP.
+    fn news(&mut self, index: &Index, flow: &mut Flow, news: News) {
+        if let Some(name) = news.server_name {
+            flow.app = App::Tls;
+            flow.tls_name.clone_from(&name);
+            self.fields(index, flow, &[(Buffer::TlsSni, &name)], None, &mut Vec::new());
         }
-    }
-
-    /// Reads what a client says as TLS or HTTP. With `last`, its message is
-    /// complete.
-    fn client_data(&mut self, index: &Index, flow: &mut Flow, last: bool) {
-        let Some(stream) = &flow.up.stream else { return };
-        let (window, base) = (stream.window(), stream.base());
-        if !flow.tls_checked {
-            let hello = match base {
-                0 => app::client_hello(window, last),
-                _ => Hello::NotTls,
-            };
-            if hello == Hello::More {
-                return;
-            }
-            flow.tls_checked = true;
-            if let Hello::Done(name) = hello {
-                let name = name.unwrap_or_default();
-                flow.app = App::Tls;
-                flow.tls_name.clone_from(&name);
-                self.fields(index, flow, &[(Buffer::TlsSni, &name)], None, None);
-                return;
-            }
-        }
-        if flow.app == App::Tls {
-            return;
-        }
-        let mut requests = Vec::new();
-        while let Some(next) = flow.http_next {
-            let start = next.checked_sub(base).and_then(|n| usize::try_from(n).ok());
-            let Some(data) = start.and_then(|n| window.get(n..)) else {
-                if next < base {
-                    flow.http_next = None;
-                }
-                break;
-            };
-            if data.is_empty() {
-                break;
-            }
-            if flow.http_chunks {
-                let (length, chunks) = match app::chunk(data) {
-                    Chunk::More => break,
-                    Chunk::Broken => (None, false),
-                    Chunk::Next(length) => (Some(length), true),
-                    Chunk::Last(length) => (Some(length), false),
-                };
-                flow.http_next = length.map(|n| next.saturating_add(n));
-                flow.http_chunks = chunks;
-                continue;
-            }
-            match app::http_request(data, last) {
-                Http::More => break,
-                Http::NotHttp => flow.http_next = None,
-                Http::Request(request) => {
-                    flow.http_next = request.length.map(|n| next.saturating_add(n));
-                    flow.http_chunks = request.chunked;
-                    requests.push(request);
-                }
-            }
-        }
-        if last && flow.http_next.is_none_or(|next| next > stream.end()) {
-            // Whatever the client says next is most likely a new request.
-            flow.http_next = Some(stream.end());
-            flow.http_chunks = false;
-        }
-        for request in requests {
+        for request in news.requests {
             flow.app = App::Http;
-            let Request { method, uri, mut hosts, user_agent, .. } = request;
+            let Request { method, uri, mut hosts, user_agent } = request;
             if hosts.is_empty() {
                 hosts.push(Vec::new());
             }
-            for (i, host) in hosts.iter().enumerate().rev() {
-                flow.http_host.clone_from(host);
+            let mut matched = Vec::new();
+            for host in hosts.iter().rev() {
+                flow.http_host = host.get(..host.len().min(MAX_HOST)).unwrap_or_default().to_vec();
                 let fields: [(Buffer, &[u8]); 4] = [
                     (Buffer::HttpMethod, &method),
                     (Buffer::HttpUri, &uri),
                     (Buffer::HttpHost, host),
                     (Buffer::HttpUserAgent, &user_agent),
                 ];
-                // The other rules need to see a request only once.
-                let only = (i > 0).then_some(Buffer::HttpHost);
-                self.fields(index, flow, &fields, None, only);
+                self.fields(index, flow, &fields, None, &mut matched);
             }
         }
     }
@@ -719,19 +835,21 @@ impl Work {
         for name in &message.names {
             flow.dns.add(name);
             if !message.response && direction == Direction::ToServer {
-                self.fields(index, flow, &[(Buffer::DnsQuery, name)], Some(name), None);
+                let fields = [(Buffer::DnsQuery, name.as_slice())];
+                self.fields(index, flow, &fields, Some(name), &mut Vec::new());
             }
         }
     }
 
-    /// Rules on the fields of one message from a client.
+    /// Rules on the fields of one message from a client. Those in `matched` have
+    /// matched it already.
     fn fields(
         &mut self,
         index: &Index,
         flow: &mut Flow,
         fields: &[(Buffer, &[u8])],
         name: Option<&[u8]>,
-        only: Option<Buffer>,
+        matched: &mut Vec<u32>,
     ) {
         for (buffer, value) in fields {
             let Some((_, matcher)) = index.fields.iter().find(|(b, _)| b == buffer) else {
@@ -745,10 +863,9 @@ impl Work {
             dotted.extend_from_slice(value);
             self.hits.scan(matcher, 0, &dotted);
             let hits = std::mem::take(&mut self.hits.list);
-            for id in &hits {
+            for Hit { rule: id, .. } in &hits {
                 let Some(rule) = index.rules.get(*id as usize) else { continue };
-                let wanted = only.is_none_or(|b| rule.parts.iter().any(|p| p.buffer == b));
-                if !wanted || !applies(rule, flow, Direction::ToServer) {
+                if matched.contains(id) || !applies(rule, flow, Direction::ToServer) {
                     continue;
                 }
                 let matches = rule.parts.iter().all(|part| {
@@ -759,15 +876,25 @@ impl Work {
                     })
                 });
                 if matches {
-                    self.matched(index, flow, Direction::ToServer, *id, name);
+                    matched.push(*id);
+                    self.alert(index, flow, Direction::ToServer, *id, name);
                 }
             }
             self.hits.list = hits;
         }
     }
 
+    /// The same bytes can match as part of the stream and of the packet, which
+    /// is only one match.
+    fn matched(&mut self, index: &Index, flow: &mut Flow, direction: Direction, id: u32) {
+        if !self.matched.contains(&id) {
+            self.matched.push(id);
+            self.alert(index, flow, direction, id, None);
+        }
+    }
+
     /// Counts a match and writes an alert unless there have been enough.
-    fn matched(
+    fn alert(
         &mut self,
         index: &Index,
         flow: &mut Flow,
@@ -775,55 +902,120 @@ impl Work {
         id: u32,
         name: Option<&[u8]>,
     ) {
+        let now = self.now;
         let Some(rule) = index.rules.get(id as usize) else { return };
-        // The same bytes can match as part of the stream and of the packet.
-        if self.matched.contains(&id) {
+        let Some(noise) = self.noise.get_mut(id as usize) else { return };
+        if rule.limit.is_none()
+            && flow.last_alert(id, direction).is_some_and(|before| now - before < REPEAT)
+        {
+            self.counts.alerts_repeated += 1;
             return;
         }
-        self.matched.push(id);
-        let now = self.now;
+        // Whoever makes other rules alert all the time cannot hide a rule that
+        // was silent before.
+        let room = noise.budget.has_room(now) && self.alerts.has_room(now);
+        if !room && now - noise.last < QUIET {
+            flow.alerts = flow.alerts.saturating_add(1);
+            self.counts.alerts_held_back += 1;
+            return;
+        }
         if let Some(limit) = &rule.limit {
             let (from, to) = flow.ends(direction);
             if !self.limiter.allow(id, limit, from.ip, to.ip, now) {
                 return;
             }
         } else {
-            let before = flow.alerted.iter_mut().find(|a| a.rule == id && a.direction == direction);
-            match before {
-                Some(alerted) if now - alerted.time < REPEAT => {
-                    self.counts.alerts_repeated += 1;
-                    return;
-                }
-                Some(alerted) => alerted.time = now,
-                None => flow.alerted.push(Alerted { rule: id, direction, time: now }),
-            }
+            flow.has_alerted(id, direction, now);
         }
+        noise.last = now;
+        noise.budget.spend(1);
+        self.alerts.spend(1);
         flow.alerts = flow.alerts.saturating_add(1);
-        let own = self.alerts_by_rule.get_mut(id as usize);
-        if own.is_some_and(|budget| budget.take(now)) && self.alerts.take(now) {
-            self.counts.alerts += 1;
-            self.eve.alert(rule, flow, direction, name, now);
-        } else {
-            self.counts.alerts_held_back += 1;
-        }
+        self.counts.alerts += 1;
+        self.eve.alert(rule, flow, direction, name, now);
     }
 
     /// Looks at what is left when a connection is over.
     fn finish(&mut self, index: &Index, flow: &mut Flow) {
+        if !flow.established() {
+            return;
+        }
         for direction in [Direction::ToServer, Direction::ToClient] {
             self.matched.clear();
-            self.effort.refill();
-            self.read(index, flow, direction, Missing::GoOn);
-            self.message_end(index, flow, direction, Stage::Over);
+            self.effort.left = flow.effort.max(FIRST_EFFORT);
+            // First without the bytes that come after missing ones.
+            self.candidates(index, flow, direction, Stage::Over);
+            self.read(index, flow, direction, true);
+            self.candidates(index, flow, direction, Stage::Over);
         }
+        let Some(mut talk) = flow.talk.take() else { return };
+        let mut news = News::default();
+        talk.http.end(&mut news.requests);
+        news.server_name = talk.hello.filter(|hello| !hello.is_empty()).map(server_name);
+        self.news(index, flow, news);
     }
 
     fn record(&mut self, flow: &mut Flow, end: End) {
-        if self.records.take(self.now) {
+        if self.records.has_room(self.now) {
+            let before = self.eve.lines.len();
             self.eve.flow(flow, end, self.now);
+            // Somebody who sends long names gets fewer records.
+            let kib = (self.eve.lines.len() - before) / 1024;
+            self.records.spend(1 + kib as u32);
+        } else {
+            self.counts.records_held_back += 1;
         }
         flow.dns = Default::default();
     }
+}
+
+fn server_name(hello: Vec<u8>) -> Vec<u8> {
+    app::server_name(&hello).unwrap_or_default()
+}
+
+/// Reads the last `bytes` of a stream as TLS or HTTP. `missing` is how many are
+/// missing before them.
+fn read_protocol(flow: &mut Flow, direction: Direction, bytes: usize, missing: u64) -> News {
+    let mut news = News::default();
+    let half = match direction {
+        Direction::ToServer => &mut flow.up,
+        Direction::ToClient => &mut flow.down,
+    };
+    let Some(stream) = &half.stream else { return news };
+    let window = stream.window();
+    let new = window.get(window.len().saturating_sub(bytes)..).unwrap_or_default();
+    if flow.app == App::Tls {
+        half.records.skip(missing);
+        if half.records.read(new, |_, _| {}) {
+            news.encrypted = stream.end() - bytes as u64 >= TLS_HANDSHAKE;
+            return news;
+        }
+    }
+    if direction == Direction::ToClient {
+        return news;
+    }
+    let talk = flow.talk.get_or_insert_with(Box::default);
+    if missing > 0 {
+        talk.http.miss(missing, &mut news.requests);
+        if let Some(hello) = talk.hello.take().filter(|hello| !hello.is_empty()) {
+            half.records = Default::default();
+            news.server_name = Some(server_name(hello));
+            return news;
+        }
+    }
+    if let Some(hello) = &mut talk.hello {
+        match app::client_hello(&mut half.records, hello, new) {
+            Hello::More => return news,
+            Hello::NotTls => talk.hello = None,
+            Hello::Done(name) => {
+                news.server_name = Some(name.unwrap_or_default());
+                flow.talk = None;
+                return news;
+            }
+        }
+    }
+    talk.http.read(new, &mut news.requests);
+    news
 }
 
 /// Conditions on the packet itself.
@@ -851,7 +1043,8 @@ mod tests {
         // UDP from 1.1.1.1:1 to 2.2.2.2:2, without a link layer.
         let mut packet = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
         packet.extend([0, 1, 0, 2, 0, 8, 0, 0]);
-        engine.packet(1, 0, 101, 28, &packet);
+        let frame = Frame { link_type: 101, wire_len: 28, check_sums: true, data: &packet };
+        engine.packet(1, 0, &frame);
         assert_eq!(engine.flows.len(), 1);
 
         let before = std::panic::take_hook();
@@ -866,7 +1059,7 @@ mod tests {
         assert_eq!(engine.flows.len(), 0);
         assert_eq!(engine.take_output(), "{\"whole\":1}\n");
 
-        engine.packet(2, 0, 101, 28, &packet);
+        engine.packet(2, 0, &frame);
         assert_eq!(engine.flows.len(), 1);
         engine.finish();
         assert!(engine.take_output().contains("\"event_type\":\"flow\""));

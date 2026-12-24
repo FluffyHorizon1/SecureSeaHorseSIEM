@@ -1,13 +1,23 @@
 //! The few protocol fields that rules and flow records use: DNS names, the
-//! server name in a TLS handshake, and the start of an HTTP request.
+//! server name in a TLS handshake, and the head of an HTTP request.
+//!
+//! TLS and HTTP come in pieces of any size. The readers here take each piece
+//! once and keep only what they still need, so that nobody can make them read
+//! the same bytes again and again.
 
 use crate::reader::Reader;
 
 /// Names kept per message. Real messages ask for one.
 const MAX_NAMES: usize = 4;
-/// Bytes of a TLS or HTTP message to wait for. What is longer is read as far
-/// as this.
-const MAX_HEAD: usize = crate::stream::WINDOW;
+/// No server takes a longer ClientHello, because its lists have to fit into it.
+const MAX_HELLO: usize = 136 * 1024;
+/// Empty TLS records in a row. OpenSSL allows 32.
+const MAX_EMPTY: u8 = 64;
+/// Bytes of an HTTP line that are looked at.
+const MAX_LINE: usize = 64 * 1024;
+/// A head this long is reported before it is complete, and again at the end if
+/// there is more to say.
+const LONG_HEAD: usize = 64 * 1024;
 
 pub struct Dns {
     pub response: bool,
@@ -63,54 +73,108 @@ fn dns_name<'a>(message: &'a [u8], r: &mut Reader<'a>) -> Option<Vec<u8>> {
     None
 }
 
+/// Finds its way through TLS records. Their headers are never encrypted.
+#[derive(Default)]
+pub struct Records {
+    /// Type, version and length of the record, as far as they have arrived.
+    header: [u8; 5],
+    have: usize,
+    /// Bytes of the record that have not arrived.
+    left: usize,
+    /// Empty records in a row.
+    empty: u8,
+}
+
+impl Records {
+    /// Reads on, and calls `found` with the type and the content of each record
+    /// or a part of it. Returns `false` if something is not a record. Then the
+    /// next piece is expected to start with one.
+    pub fn read(&mut self, mut data: &[u8], mut found: impl FnMut(u8, &[u8])) -> bool {
+        while let Some((first, rest)) = data.split_first() {
+            if self.left > 0 {
+                let (part, rest) = data.split_at(self.left.min(data.len()));
+                self.left -= part.len();
+                data = rest;
+                found(self.header.first().copied().unwrap_or(0), part);
+                continue;
+            }
+            if self.have >= self.header.len() {
+                self.have = 0;
+            }
+            if let Some(byte) = self.header.get_mut(self.have) {
+                *byte = *first;
+            }
+            self.have += 1;
+            data = rest;
+            let [kind, version, _, high, low] = self.header;
+            let length = usize::from(u16::from_be_bytes([high, low]));
+            let good = match self.have {
+                1 => (20..=24).contains(&kind),
+                2 => version == 3,
+                5 => {
+                    self.left = length;
+                    self.empty = if length == 0 { self.empty + 1 } else { 0 };
+                    // Encryption may add up to 2 KiB to the 16.
+                    length <= (16 + 2) * 1024 && self.empty < MAX_EMPTY
+                }
+                _ => true,
+            };
+            if !good {
+                *self = Records::default();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Goes on after bytes that are missing.
+    pub fn skip(&mut self, missing: u64) {
+        match (self.left as u64).checked_sub(missing) {
+            Some(left) => self.left = left as usize,
+            None => *self = Records::default(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Hello {
     NotTls,
     /// Looks like TLS so far, but the message is not complete.
     More,
-    /// A complete ClientHello, with its server name if it has one.
+    /// The server name, if there is one.
     Done(Option<Vec<u8>>),
 }
 
-/// Reads the ClientHello at the start of what a client sends. With `last`, no
-/// more bytes will come and what is there is used.
-pub fn client_hello(stream: &[u8], last: bool) -> Hello {
-    let last = last || stream.len() >= MAX_HEAD;
-    let mut r = Reader::new(stream);
-    let mut message = Vec::new();
-    loop {
-        // Record header: handshake (22), version 3.x, length.
-        let head = r.rest();
-        if head.first().is_some_and(|b| *b != 22) || head.get(1).is_some_and(|b| *b != 3) {
-            return Hello::NotTls;
+/// Reads on in the first message of a client. `message` holds what has come
+/// before of it.
+pub fn client_hello(records: &mut Records, message: &mut Vec<u8>, data: &[u8]) -> Hello {
+    let mut handshake = true;
+    let good = records.read(data, |kind, part| {
+        handshake &= kind == 22 || is_whole(message);
+        if handshake && message.len() < MAX_HELLO {
+            message.extend_from_slice(part);
         }
-        let part = r.array().and_then(|[_, _, _, a, b]| {
-            let length = usize::from(u16::from_be_bytes([a, b]));
-            let part = r.take(length);
-            message.extend_from_slice(part.unwrap_or(r.rest()));
-            part
-        });
-        let mut m = Reader::new(&message);
-        if m.u8().is_some_and(|kind| kind != 1) {
-            return Hello::NotTls;
-        }
-        let size = m.be24();
-        if let Some(body) = size.and_then(|size| m.take(size as usize)) {
-            return Hello::Done(server_name(body));
-        }
-        if part.is_none() {
-            return match last {
-                false => Hello::More,
-                true if size.is_some() => Hello::Done(server_name(m.rest())),
-                true => Hello::NotTls,
-            };
-        }
+    });
+    // Type 1 is a ClientHello.
+    if is_whole(message) || message.len() >= MAX_HELLO {
+        Hello::Done(server_name(message))
+    } else if !good || !handshake || message.first().is_some_and(|kind| *kind != 1) {
+        Hello::NotTls
+    } else {
+        Hello::More
     }
 }
 
-fn server_name(hello: &[u8]) -> Option<Vec<u8>> {
+fn is_whole(message: &[u8]) -> bool {
+    let mut r = Reader::new(message);
+    r.u8() == Some(1) && r.be24().is_some_and(|length| r.len() >= length as usize)
+}
+
+/// The name in a ClientHello, which need not be complete.
+pub fn server_name(hello: &[u8]) -> Option<Vec<u8>> {
     let mut r = Reader::new(hello);
-    r.take(2 + 32)?;
+    // Type and length of the message, version, random bytes.
+    r.take(4 + 2 + 32)?;
     let session = r.u8()?;
     r.take(usize::from(session))?;
     let ciphers = r.be16()?;
@@ -138,7 +202,21 @@ fn server_name(hello: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+/// Does this look like the first thing that a client says, in TLS or HTTP?
+pub fn is_from_client(data: &[u8]) -> bool {
+    if let [22, 3, _, _, _, 1, ..] = data {
+        return true;
+    }
+    let (method, target) = split_method(data);
+    let target = target.trim_ascii_start();
+    let full = target.get(..4).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"http"));
+    method.len() >= 3
+        && method.first().is_some_and(u8::is_ascii_alphabetic)
+        && is_method(method)
+        && (target.starts_with(b"/") || full)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: Vec<u8>,
     /// In its plain form; see `plain_uri`.
@@ -147,45 +225,295 @@ pub struct Request {
     /// more than one, and servers differ in which one they use.
     pub hosts: Vec<Vec<u8>>,
     pub user_agent: Vec<u8>,
-    /// Bytes up to the next request, or up to the first chunk of the body.
-    /// `None` if that cannot be told from the head.
-    pub length: Option<u64>,
-    pub chunked: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Http {
-    NotHttp,
-    More,
-    Request(Request),
+/// The fields that matter here.
+#[derive(Clone, Copy)]
+enum Field {
+    Host,
+    UserAgent,
+    ContentLength,
+    TransferEncoding,
+}
+
+const FIELDS: [(&[u8], Field); 4] = [
+    (b"host", Field::Host),
+    (b"user-agent", Field::UserAgent),
+    (b"content-length", Field::ContentLength),
+    (b"transfer-encoding", Field::TransferEncoding),
+];
+
+/// Where the client is.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// In the first line of a request, or before it.
+    #[default]
+    First,
+    Fields,
+    /// Bytes left of the body.
+    Body(u64),
+    /// In the line with the size of a chunk.
+    Size,
+    /// Bytes left of a chunk.
+    Chunk(u64),
+    /// At the line end after a chunk.
+    ChunkEnd,
+    /// In the lines after the last chunk.
+    Trailer,
+    /// This is not HTTP, or it is not known where the next request starts.
+    Lost,
+}
+
+/// Follows the requests of an HTTP client.
+///
+/// Servers are more or less strict. This takes what any of them might accept,
+/// since a request that is not recognised here would get past the rules.
+#[derive(Default)]
+pub struct Http {
+    step: Step,
+    /// The start of a line whose end has not arrived.
+    line: Vec<u8>,
+    /// The rest of a line that was too long is skipped.
+    cut: bool,
+    /// Bytes of the head.
+    head: usize,
+    /// What the head has said so far.
+    request: Request,
+    /// The latest field. The next line may still belong to it.
+    field: Option<(Field, Vec<u8>)>,
+    length: Option<u64>,
+    chunked: bool,
+    /// It cannot be told where the body ends.
+    unclear: bool,
+    /// Number of hosts and size of the user agent at the last report.
+    reported: Option<(usize, usize)>,
+    /// The server has answered before the body was complete.
+    answered: bool,
+}
+
+impl Http {
+    pub fn memory(&self) -> usize {
+        let field = self.field.iter().map(|(_, value)| value);
+        let request = [&self.line, &self.request.uri, &self.request.user_agent];
+        field.chain(&self.request.hosts).chain(request).map(Vec::capacity).sum()
+    }
+
+    /// Reads on and adds each request whose head is complete to `requests`.
+    pub fn read(&mut self, mut data: &[u8], requests: &mut Vec<Request>) {
+        if std::mem::take(&mut self.answered) && is_from_client(data) {
+            self.start(Step::First);
+        }
+        while !data.is_empty() && self.step != Step::Lost {
+            if let (Step::Body(left) | Step::Chunk(left), false) = (self.step, self.cut) {
+                let used = usize::try_from(left).unwrap_or(usize::MAX).min(data.len());
+                self.skip(used as u64);
+                data = data.get(used..).unwrap_or_default();
+                continue;
+            }
+            let end = data.iter().position(|b| *b == b'\n');
+            let (part, rest) = data.split_at(end.unwrap_or(data.len()));
+            data = rest.get(1..).unwrap_or_default();
+            self.head += part.len();
+            if self.cut {
+                self.cut = end.is_none();
+            } else if end.is_some() && self.line.is_empty() && part.len() < MAX_LINE {
+                // Most lines are not split, so there is nothing to keep.
+                self.line(part, requests);
+            } else {
+                let room = MAX_LINE - self.line.len();
+                self.line.extend_from_slice(part.get(..room).unwrap_or(part));
+                if end.is_some() || self.line.len() == MAX_LINE {
+                    let line = std::mem::take(&mut self.line);
+                    self.line(&line, requests);
+                    self.cut = end.is_none();
+                } else if self.step == Step::First && !could_be_request(&self.line) {
+                    self.start(Step::Lost);
+                }
+            }
+            if self.step == Step::Fields && self.head > LONG_HEAD && self.reported.is_none() {
+                self.report(requests);
+            }
+        }
+    }
+
+    /// Goes on after bytes that are missing.
+    pub fn miss(&mut self, bytes: u64, requests: &mut Vec<Request>) {
+        match self.step {
+            Step::Body(left) | Step::Chunk(left) if left >= bytes && !self.cut => self.skip(bytes),
+            _ => self.end(requests),
+        }
+    }
+
+    /// No more bytes will come. Reports a head that is not complete.
+    pub fn end(&mut self, requests: &mut Vec<Request>) {
+        if self.step == Step::First {
+            if let Some((request, _)) = first_line(&self.line, false) {
+                self.request = request;
+                self.step = Step::Fields;
+            }
+        }
+        if self.step == Step::Fields {
+            self.end_field();
+            self.report(requests);
+        }
+        self.start(Step::Lost);
+    }
+
+    /// The server has said something, most likely an answer. If it is not known
+    /// where the client is, it most likely starts anew.
+    pub fn answer(&mut self, answer: &[u8]) {
+        match self.step {
+            Step::Lost => self.start(Step::First),
+            Step::First | Step::Fields => {}
+            // The server may not care about the rest of the body. An answer
+            // such as "100 Continue" asks for it.
+            _ => self.answered = !answer.starts_with(b"HTTP/1.1 1"),
+        }
+    }
+
+    fn start(&mut self, step: Step) {
+        *self = Http { step, ..Http::default() };
+    }
+
+    fn skip(&mut self, bytes: u64) {
+        match self.step {
+            Step::Body(left) if left > bytes => self.step = Step::Body(left - bytes),
+            Step::Chunk(left) if left > bytes => self.step = Step::Chunk(left - bytes),
+            Step::Chunk(_) => self.start(Step::ChunkEnd),
+            _ => self.start(Step::First),
+        }
+    }
+
+    /// Takes one line, without its end.
+    fn line(&mut self, line: &[u8], requests: &mut Vec<Request>) {
+        let complete = line.len() < MAX_LINE;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match self.step {
+            Step::First if line.trim_ascii().is_empty() => self.start(Step::First),
+            Step::First => match first_line(line, complete) {
+                None => self.start(Step::Lost),
+                Some((request, has_fields)) => {
+                    self.request = request;
+                    self.step = Step::Fields;
+                    if !has_fields {
+                        self.end(requests);
+                    }
+                }
+            },
+            Step::Fields if line.is_empty() => {
+                self.end_field();
+                self.report(requests);
+                self.start(match self.length {
+                    _ if self.unclear => Step::Lost,
+                    _ if self.chunked => Step::Size,
+                    Some(length) if length > 0 => Step::Body(length),
+                    _ => Step::First,
+                });
+            }
+            Step::Fields => self.field(line),
+            Step::ChunkEnd if line.is_empty() => self.start(Step::Size),
+            Step::ChunkEnd | Step::Size => {
+                let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                let size = std::str::from_utf8(line.get(..digits).unwrap_or_default())
+                    .ok()
+                    .and_then(|text| u64::from_str_radix(text, 16).ok());
+                self.start(match size {
+                    None => Step::Lost,
+                    Some(0) => Step::Trailer,
+                    Some(size) => Step::Chunk(size),
+                });
+            }
+            Step::Trailer if line.is_empty() => self.start(Step::First),
+            Step::Trailer | Step::Body(_) | Step::Chunk(_) | Step::Lost => {}
+        }
+    }
+
+    fn field(&mut self, line: &[u8]) {
+        if line.first().is_some_and(blank) {
+            // The line before goes on.
+            if let Some((_, value)) = &mut self.field {
+                if value.len() < MAX_LINE {
+                    value.push(b' ');
+                    value.extend_from_slice(line.trim_ascii());
+                }
+            }
+            return;
+        }
+        self.end_field();
+        let Some(colon) = line.iter().position(|b| *b == b':') else { return };
+        let (name, value) = line.split_at(colon);
+        let name = name.trim_ascii();
+        self.field = FIELDS
+            .iter()
+            .find(|(known, _)| name.eq_ignore_ascii_case(known))
+            .map(|(_, field)| (*field, value.get(1..).unwrap_or_default().trim_ascii().to_vec()));
+    }
+
+    fn end_field(&mut self) {
+        let Some((field, value)) = self.field.take() else { return };
+        let value = value.trim_ascii();
+        let request = &mut self.request;
+        match field {
+            Field::Host => {
+                let host = host_name(value);
+                if request.hosts.len() < 4 && !host.is_empty() && !request.hosts.contains(&host) {
+                    request.hosts.push(host);
+                }
+            }
+            Field::UserAgent if request.user_agent.len() < MAX_LINE => {
+                if !request.user_agent.is_empty() {
+                    request.user_agent.extend_from_slice(b", ");
+                }
+                request.user_agent.extend_from_slice(value);
+            }
+            Field::UserAgent => {}
+            Field::ContentLength => {
+                let number = std::str::from_utf8(value).ok().and_then(|v| v.parse::<u64>().ok());
+                self.unclear |= number.is_none() || self.length.is_some_and(|n| Some(n) != number);
+                self.length = number;
+            }
+            Field::TransferEncoding => {
+                self.chunked = value.to_ascii_lowercase().ends_with(b"chunked");
+                self.unclear |= !self.chunked;
+            }
+        }
+    }
+
+    fn report(&mut self, requests: &mut Vec<Request>) {
+        let state = Some((self.request.hosts.len(), self.request.user_agent.len()));
+        if self.reported != state {
+            self.reported = state;
+            requests.push(self.request.clone());
+        }
+    }
 }
 
 fn blank(byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t')
 }
 
-/// Reads a request head. With `last`, no more bytes will come and what is
-/// there is used.
-///
-/// Servers are more or less strict. This takes what any of them might accept,
-/// since a request that is not recognised here would get past the rules.
-pub fn http_request(data: &[u8], last: bool) -> Http {
-    let limited = data.get(..data.len().min(MAX_HEAD)).unwrap_or_default();
-    let more = !last && data.len() < MAX_HEAD;
-    let front = limited.iter().take_while(|b| b.is_ascii_whitespace()).count();
-    let mut lines = Lines { rest: limited.get(front..).unwrap_or_default() };
-    let (first, complete) = match lines.next_line() {
-        Some(line) => (line, true),
-        None => (lines.rest, false),
-    };
-    let (method, target) = first.split_at(first.iter().position(blank).unwrap_or(first.len()));
-    if method.len() > 32 || !method.iter().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b)) {
-        return Http::NotHttp;
+fn split_method(line: &[u8]) -> (&[u8], &[u8]) {
+    line.split_at(line.iter().position(blank).unwrap_or(line.len()))
+}
+
+fn is_method(text: &[u8]) -> bool {
+    text.len() <= 32 && text.iter().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
+}
+
+/// So that other protocols are recognised at once, before a line is complete.
+fn could_be_request(line: &[u8]) -> bool {
+    let start = line.trim_ascii_start();
+    is_method(split_method(start.get(..33).unwrap_or(start)).0)
+}
+
+/// Reads a line such as "GET /path HTTP/1.1". Also returns whether fields
+/// follow.
+fn first_line(line: &[u8], complete: bool) -> Option<(Request, bool)> {
+    let (method, target) = split_method(line.trim_ascii_start());
+    if !is_method(method) {
+        return None;
     }
-    if !complete && more {
-        return Http::More;
-    }
-    // "GET /path HTTP/1.1". The path itself may hold spaces.
+    // The path itself may hold spaces.
     let target = target.trim_ascii();
     let version = target.windows(6).rposition(|w| {
         w.split_first().is_some_and(|(b, name)| blank(b) && name.eq_ignore_ascii_case(b"http/"))
@@ -196,75 +524,16 @@ pub fn http_request(data: &[u8], last: bool) -> Http {
         None if target.starts_with(b"/") && (!complete || method.eq_ignore_ascii_case(b"GET")) => {
             target
         }
-        None => return Http::NotHttp,
+        None => return None,
     };
     let (host, uri) = split_target(method, target);
-    let mut request = Request {
+    let request = Request {
         method: method.to_vec(),
         uri: plain_uri(uri),
         hosts: host.into_iter().collect(),
-        ..Request::default()
+        user_agent: Vec::new(),
     };
-    if version.is_none() {
-        return Http::Request(request);
-    }
-    let mut fields: Vec<(&[u8], Vec<u8>)> = Vec::new();
-    let whole = loop {
-        let Some(line) = lines.next_line() else {
-            if more {
-                return Http::More;
-            }
-            break false;
-        };
-        if line.is_empty() {
-            break true;
-        }
-        if line.first().is_some_and(blank) {
-            // The line before goes on.
-            if let Some((_, value)) = fields.last_mut() {
-                value.push(b' ');
-                value.extend_from_slice(line.trim_ascii());
-            }
-        } else if let Some(colon) = line.iter().position(|b| *b == b':') {
-            let (name, value) = line.split_at(colon);
-            let value = value.get(1..).unwrap_or_default().trim_ascii();
-            fields.push((name.trim_ascii(), value.to_vec()));
-        }
-    };
-    let (mut body, mut known) = (None, true);
-    for (name, value) in &fields {
-        let value = value.trim_ascii();
-        match name.to_ascii_lowercase().as_slice() {
-            b"host" => {
-                let host = host_name(value);
-                if request.hosts.len() < 4 && !host.is_empty() && !request.hosts.contains(&host) {
-                    request.hosts.push(host);
-                }
-            }
-            b"user-agent" => {
-                if !request.user_agent.is_empty() {
-                    request.user_agent.extend_from_slice(b", ");
-                }
-                request.user_agent.extend_from_slice(value);
-            }
-            b"content-length" => {
-                let number = std::str::from_utf8(value).ok().and_then(|v| v.parse::<u64>().ok());
-                known &= number.is_some() && (body.is_none() || body == number);
-                body = number;
-            }
-            b"transfer-encoding" => {
-                request.chunked = value.to_ascii_lowercase().ends_with(b"chunked");
-                known &= request.chunked;
-            }
-            _ => {}
-        }
-    }
-    if request.chunked {
-        body = None;
-    }
-    let head = (limited.len() - lines.rest.len()) as u64;
-    request.length = (whole && known).then(|| head.saturating_add(body.unwrap_or(0)));
-    Http::Request(request)
+    Some((request, version.is_some() || !complete))
 }
 
 /// Takes the host out of `http://user@host:port/path`. A `CONNECT` is only about
@@ -283,58 +552,24 @@ fn split_target<'a>(method: &[u8], target: &'a [u8]) -> (Option<Vec<u8>>, &'a [u
     (Some(host_name(host)).filter(|h| !h.is_empty()), path)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Chunk {
-    Broken,
-    More,
-    /// The bytes up to the next chunk.
-    Next(u64),
-    /// The bytes up to the next request.
-    Last(u64),
-}
-
-/// Reads the start of a chunk of a request's body: the line with its size and,
-/// after the last one, the lines up to an empty one.
-pub fn chunk(data: &[u8]) -> Chunk {
-    let missing = if data.len() < MAX_HEAD { Chunk::More } else { Chunk::Broken };
-    // The line end of the chunk before.
-    let end = data.strip_prefix(b"\r").unwrap_or(data);
-    let mut lines = Lines { rest: end.strip_prefix(b"\n").unwrap_or(end) };
-    let Some(line) = lines.next_line() else { return missing };
-    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-    let size = std::str::from_utf8(line.get(..digits).unwrap_or_default())
-        .ok()
-        .and_then(|text| u64::from_str_radix(text, 16).ok());
-    let used = |lines: &Lines<'_>| (data.len() - lines.rest.len()) as u64;
-    match size {
-        None => Chunk::Broken,
-        Some(0) => loop {
-            match lines.next_line() {
-                None => return missing,
-                Some([]) => return Chunk::Last(used(&lines)),
-                Some(_) => {}
-            }
-        },
-        Some(size) => Chunk::Next(used(&lines).saturating_add(size)),
-    }
-}
-
 /// Undoes the ways to write the same path differently: `%41` for `A`, `\\` for
 /// `/`, doubled slashes, and `/./` and `/../`.
 fn plain_uri(uri: &[u8]) -> Vec<u8> {
-    let decoded = percent_decode(uri);
-    let path_end = decoded.iter().position(|b| *b == b'?').unwrap_or(decoded.len());
-    let (path, query) = decoded.split_at_checked(path_end).unwrap_or_default();
-    let mut out: Vec<u8> = Vec::with_capacity(decoded.len());
+    // A question mark that is written as `%3f` belongs to the path.
+    let path_end = uri.iter().position(|b| *b == b'?').unwrap_or(uri.len());
+    let (path, query) = uri.split_at(path_end);
+    let path = percent_decode(path);
+    let mut out: Vec<u8> = Vec::with_capacity(uri.len());
     let mut parts = path.split(|b| matches!(b, b'/' | b'\\')).peekable();
     // Whatever comes before the first slash, usually nothing.
     out.extend_from_slice(parts.next().unwrap_or_default());
+    let root = out.len();
     while let Some(part) = parts.next() {
         let last = parts.peek().is_none();
         match part {
             b".." => {
-                let up = out.iter().rposition(|b| *b == b'/').unwrap_or(out.len());
-                out.truncate(up);
+                let up = out.get(root..).and_then(|o| o.iter().rposition(|b| *b == b'/'));
+                out.truncate(root + up.unwrap_or(0));
             }
             b"." => {}
             b"" if !last => {}
@@ -348,7 +583,7 @@ fn plain_uri(uri: &[u8]) -> Vec<u8> {
             out.push(b'/');
         }
     }
-    out.extend_from_slice(query);
+    out.extend_from_slice(&percent_decode(query));
     out
 }
 
@@ -407,20 +642,6 @@ fn host_name(value: &[u8]) -> Vec<u8> {
         _ => value.len(),
     };
     value.get(..end).unwrap_or_default().to_ascii_lowercase()
-}
-
-struct Lines<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Lines<'a> {
-    /// The next complete line, without its line end.
-    fn next_line(&mut self) -> Option<&'a [u8]> {
-        let end = self.rest.iter().position(|b| *b == b'\n')?;
-        let line = self.rest.get(..end)?;
-        self.rest = self.rest.get(end + 1..)?;
-        Some(line.strip_suffix(b"\r").unwrap_or(line))
-    }
 }
 
 #[cfg(test)]
@@ -490,41 +711,90 @@ pub(crate) mod tests {
         assert_eq!(dns(&m).unwrap().names, [b"ok"]);
     }
 
-    #[test]
-    fn tls_server_name() {
-        let name = Some(b"mail.example.org".to_vec());
-        for (padding, record) in [(0, 9999), (1500, 9999), (1500, 100), (0, 1)] {
-            let bytes = hello(Some("mail.example.org"), padding, record);
-            assert_eq!(client_hello(&bytes, false), Hello::Done(name.clone()));
-            for cut in 0..bytes.len() {
-                assert_eq!(client_hello(&bytes[..cut], false), Hello::More, "{cut}");
+    /// Reads a ClientHello in pieces, up to the first one that decides.
+    fn read_hello(bytes: &[u8], piece: usize) -> Hello {
+        let (mut records, mut message) = (Records::default(), Vec::new());
+        let mut result = Hello::More;
+        for part in bytes.chunks(piece) {
+            result = client_hello(&mut records, &mut message, part);
+            if result != Hello::More {
+                break;
             }
         }
-        assert_eq!(client_hello(&hello(None, 0, 9999), false), Hello::Done(None));
-        assert_eq!(client_hello(b"GET / HTTP/1.1", false), Hello::NotTls);
-        assert_eq!(client_hello(b"\x16\x05", false), Hello::NotTls);
-        assert_eq!(client_hello(b"\x16\x03\x01", true), Hello::NotTls);
-        // Empty records in front, which common servers accept.
-        let mut bytes = [22, 3, 1, 0, 0].repeat(9);
-        assert_eq!(client_hello(&bytes, false), Hello::More);
-        bytes.extend_from_slice(&hello(None, 0, 9999));
-        assert_eq!(client_hello(&bytes, false), Hello::Done(None));
+        result
     }
 
     #[test]
-    fn tls_message_that_is_too_long() {
-        // The name comes after the padding here, so it is out of reach.
-        let long = hello(Some("mail.example.org"), 60_000, 16_000);
-        assert_eq!(client_hello(&long[..MAX_HEAD], false), Hello::Done(None));
-        // A name near the start is found although the message is not complete.
-        let bytes = hello(Some("mail.example.org"), 10, 9999);
-        let mut cut = bytes[..bytes.len() - 1].to_vec();
-        assert_eq!(client_hello(&cut, true), Hello::Done(None));
-        cut.push(b'g');
-        cut[3] = 0x3f;
-        cut[7] = 0x3f;
-        assert_eq!(client_hello(&cut, false), Hello::More);
-        assert_eq!(client_hello(&cut, true), Hello::Done(Some(b"mail.example.org".to_vec())));
+    fn tls_server_name() {
+        let name = Hello::Done(Some(b"mail.example.org".to_vec()));
+        for (padding, record) in [(0, 9999), (1500, 9999), (1500, 100), (0, 1), (60_000, 16_000)] {
+            let bytes = hello(Some("mail.example.org"), padding, record);
+            for piece in [1, 2, 5, 7, 1400, bytes.len()] {
+                assert_eq!(read_hello(&bytes, piece), name);
+                assert_eq!(read_hello(&bytes[..bytes.len() - 1], piece), Hello::More);
+            }
+        }
+        assert_eq!(read_hello(&hello(None, 0, 9999), 9999), Hello::Done(None));
+        assert_eq!(read_hello(b"GET / HTTP/1.1", 1), Hello::NotTls);
+        assert_eq!(read_hello(b"\x16\x05", 1), Hello::NotTls);
+        // A ServerHello.
+        assert_eq!(read_hello(b"\x16\x03\x01\x00\x04\x02\x00\x00\x00", 1), Hello::NotTls);
+        // Data where the hello should go on.
+        let mut bytes = hello(Some("mail.example.org"), 100, 50);
+        bytes[55] = 23;
+        assert_eq!(read_hello(&bytes, 9999), Hello::NotTls);
+        // Empty records in front, which common servers accept.
+        let mut bytes = [22, 3, 1, 0, 0].repeat(32);
+        assert_eq!(read_hello(&bytes, 3), Hello::More);
+        bytes.extend_from_slice(&hello(None, 0, 9999));
+        assert_eq!(read_hello(&bytes, 3), Hello::Done(None));
+        assert_eq!(read_hello(&[22, 3, 1, 0, 0].repeat(99), 3), Hello::NotTls);
+    }
+
+    #[test]
+    fn tls_message_that_never_ends() {
+        let mut bytes = hello(Some("mail.example.org"), 10, 9999);
+        // It announces 16 MiB, and goes on for ever.
+        bytes[6] = 0xff;
+        assert_eq!(read_hello(&bytes, 9999), Hello::More);
+        let (mut records, mut message) = (Records::default(), Vec::new());
+        client_hello(&mut records, &mut message, &bytes);
+        let more = [&[22, 3, 1, 0x40, 0][..], &[0; 0x4000]].concat();
+        let rounds =
+            (0..99).take_while(|_| client_hello(&mut records, &mut message, &more) == Hello::More);
+        assert_eq!(rounds.count(), MAX_HELLO / 0x4000);
+        assert_eq!(server_name(&message), Some(b"mail.example.org".to_vec()));
+    }
+
+    #[test]
+    fn way_through_tls_records() {
+        let mut stream = Vec::new();
+        for length in [5, 0, 18_432, 1] {
+            stream.extend_from_slice(&[23, 3, 3]);
+            stream.extend_from_slice(&(length as u16).to_be_bytes());
+            stream.resize(stream.len() + length, 7);
+        }
+        for piece in [1, 4, 1400, 99_999] {
+            let (mut records, mut inside) = (Records::default(), 0);
+            for part in stream.chunks(piece) {
+                assert!(records.read(part, |kind, part| {
+                    assert!(kind == 23 && part.iter().all(|b| *b == 7));
+                    inside += part.len();
+                }));
+            }
+            assert_eq!(inside, 5 + 18_432 + 1);
+        }
+        for bad in [&[23, 3, 3, 0x48, 1][..], b"\x17\x02", b"\x19", b"\x17\x03\x03\0\x01xid=0"] {
+            assert!(!Records::default().read(bad, |_, _| {}), "{bad:?}");
+        }
+        // Some bytes are missing, and the next record starts where it should.
+        let mut records = Records::default();
+        assert!(records.read(&stream[..7], |_, _| {}));
+        records.skip(3);
+        assert!(records.read(&stream[10..99], |_, _| {}));
+        // A header is among the missing bytes.
+        records.skip(99_999);
+        assert!(!records.read(&[7; 9], |_, _| {}));
     }
 
     #[test]
@@ -552,44 +822,122 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn http_requests() {
-        let get =
-            b"GET /a b?c=1 HTTP/1.1\r\nHOST: Example.com:8080\r\nUser-Agent:  curl/8 \r\n\r\nrest";
-        let Http::Request(r) = http_request(get, false) else { panic!() };
-        assert_eq!(r.method, b"GET");
-        assert_eq!(r.uri, b"/a b?c=1");
-        assert_eq!(r.hosts, [b"example.com"]);
-        assert_eq!(r.user_agent, b"curl/8");
-        assert_eq!(r.length, Some(get.len() as u64 - 4));
-        for cut in 0..get.len() - 4 {
-            assert_eq!(http_request(&get[..cut], false), Http::More, "{cut}");
+    fn long_paths_do_not_take_long() {
+        let start = std::time::Instant::now();
+        let mut path = vec![b'a'; 30_000];
+        path.extend(b"/..".repeat(10_000));
+        assert_eq!(plain_uri(&path).len(), 30_001);
+        path.extend(b"/b/..".repeat(10_000));
+        assert_eq!(plain_uri(&path).len(), 30_001);
+        assert!(start.elapsed().as_secs() < 1);
+    }
+
+    /// Reads requests that come in pieces, up to the end of the connection.
+    fn read_pieces(text: &[u8], piece: usize) -> Vec<Request> {
+        let (mut http, mut requests) = (Http::default(), Vec::new());
+        for part in text.chunks(piece) {
+            http.read(part, &mut requests);
         }
-        let post = b"POST /x HTTP/1.0\nHost: [2001:db8::1]\nContent-Length: 12\n\n";
-        let Http::Request(r) = http_request(post, false) else { panic!() };
-        assert_eq!(r.hosts, [b"[2001:db8::1]"]);
-        assert_eq!(r.length, Some(post.len() as u64 + 12));
+        http.end(&mut requests);
+        requests
+    }
+
+    /// The same, however they are split.
+    fn read_all(text: &[u8]) -> Vec<Request> {
+        let all = read_pieces(text, text.len().max(1));
+        for piece in 1..text.len().min(50) {
+            assert_eq!(read_pieces(text, piece), all, "{piece}");
+        }
+        all
+    }
+
+    fn uris(requests: &[Request]) -> Vec<String> {
+        requests.iter().map(|r| String::from_utf8_lossy(&r.uri).into_owned()).collect()
+    }
+
+    #[test]
+    fn http_requests() {
+        let text =
+            b"GET /a b?c=1 HTTP/1.1\r\nHOST: Example.com:8080\r\nUser-Agent:  curl/8 \r\n\r\n\
+            POST /x HTTP/1.0\nHost: [2001:db8::1]\nContent-Length: 12\n\nhello world!\
+            PUT /y HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+            1f;x=y\r\n0123456789\n\n0123456789012345678\r\n3\r\nabc\r\n0\r\nA: b\r\n\r\n\
+            GET /z HTTP/1.1\r\nUser-Agent: a\r\nUser-Agent: b\r\n\r\n";
+        let requests = read_all(text);
+        assert_eq!(uris(&requests), ["/a b?c=1", "/x", "/y", "/z"]);
+        assert_eq!(requests[0].method, b"GET");
+        assert_eq!(requests[0].hosts, [b"example.com"]);
+        assert_eq!(requests[0].user_agent, b"curl/8");
+        assert_eq!(requests[1].hosts, [b"[2001:db8::1]"]);
+        assert_eq!(requests[3].user_agent, b"a, b");
+        // Nothing is reported before the head is complete.
+        let end = text.iter().zip(1..).filter(|(b, _)| **b == b'\n').nth(3).unwrap().1;
+        let (mut http, mut requests) = (Http::default(), Vec::new());
+        http.read(&text[..end - 1], &mut requests);
+        assert_eq!(requests, []);
+        http.read(&text[end - 1..end], &mut requests);
+        assert_eq!(requests.len(), 1);
     }
 
     #[test]
     fn http_that_never_finishes() {
-        let slow = b"GET /evil HTTP/1.1\r\nHost: a.example\r\nX: ";
-        assert_eq!(http_request(slow, false), Http::More);
-        let Http::Request(r) = http_request(slow, true) else { panic!() };
-        assert_eq!((r.uri.as_slice(), r.length), (&b"/evil"[..], None));
-        assert_eq!(r.hosts, [b"a.example"]);
-        let mut long = b"GET /".to_vec();
-        long.resize(MAX_HEAD, b'a');
-        assert!(matches!(http_request(&long, false), Http::Request(_)));
+        let requests = read_all(b"GET /evil HTTP/1.1\r\nHost: a.example\r\nX: ");
+        assert_eq!(
+            (uris(&requests), &requests[0].hosts),
+            (vec!["/evil".into()], &vec![b"a.example".to_vec()])
+        );
+        assert_eq!(uris(&read_all(b"GET /ev")), ["/ev"]);
+        assert_eq!(uris(&read_all(b"POST /evil HTT")), ["/evil HTT"]);
+        assert_eq!(read_all(b"GET "), []);
+    }
+
+    #[test]
+    fn long_http_heads() {
+        let filler = |n| [b"X: ", vec![b'x'; n].as_slice(), b"\r\n"].concat();
+        let after = b"\r\nGET /next HTTP/1.1\r\n\r\n";
+        // The host is reported even if it comes late.
+        let text = [b"GET /a HTTP/1.1\r\n", &filler(3000).repeat(50)[..], b"Host: b\r\n", after];
+        let requests = read_pieces(&text.concat(), 1400);
+        assert_eq!(uris(&requests), ["/a", "/a", "/next"]);
+        assert_eq!((requests[0].hosts.len(), requests[1].hosts.len()), (0, 1));
+        // What comes after 64 KiB of a line does not count as a line.
+        let long = [vec![b'x'; MAX_LINE - 3].as_slice(), b"Content-Length: 99\r\n"].concat();
+        let text = [b"GET /a HTTP/1.1\r\nX: ", long.as_slice(), after].concat();
+        assert_eq!(uris(&read_pieces(&text, 1400)), ["/a", "/next"]);
+        // The same for a very long first line, of which the start is reported.
+        let text = [b"POST /a?", long.as_slice(), after].concat();
+        let requests = read_pieces(&text, 1400);
+        assert_eq!((requests.len(), &requests[0].uri[..4]), (2, &b"/a?x"[..]));
+        // Memory is limited, also when nothing ever ends.
+        for text in ["GET /", "GET / HTTP/1.1\r\nHost:", "GET / HTTP/1.1\r\nHost: a\r\n "] {
+            let (mut http, mut requests) = (Http::default(), Vec::new());
+            http.read(text.as_bytes(), &mut requests);
+            for i in 0..2000 {
+                http.read(&[b'a' + (i % 7) as u8; 1400], &mut requests);
+                http.read(if text.ends_with(' ') { b"\r\n " } else { b"" }, &mut requests);
+            }
+            assert!(http.memory() < 5 * MAX_LINE && requests.len() < 3, "{}", http.memory());
+        }
     }
 
     #[test]
     fn other_protocols_are_not_http() {
-        for data in
-            [&b"SSH-2.0-x\r\n"[..], b"HELO /there\r\n", b"\x16\x03\x01", b"MAIL FROM:<a>\r\n"]
-        {
-            assert_eq!(http_request(data, false), Http::NotHttp, "{data:?}");
+        for data in [
+            &b"SSH-2.0-x\r\n"[..],
+            b"HELO /there\r\n",
+            b"\x16\x03\x01",
+            b"MAIL FROM:<a>\r\n",
+            b"login root",
+        ] {
+            let text = [data, b"\r\nGET /a HTTP/1.1\r\n\r\n"].concat();
+            assert_eq!(read_all(&text), [], "{data:?}");
         }
-        assert_eq!(http_request(b"login root", true), Http::NotHttp);
+        // Known at once.
+        for data in [&b"\x00"[..], b"SSH-2.0", b" (", &[b'a'; 40]] {
+            let mut http = Http::default();
+            http.read(data, &mut Vec::new());
+            assert_eq!(http.step, Step::Lost, "{data:?}");
+        }
     }
 
     /// What Suricata reads from the same requests, unless noted otherwise.
@@ -610,35 +958,82 @@ pub(crate) mod tests {
             ("GET /a\r\n", "/a", ""),
         ];
         for (text, uri, hosts) in table {
-            let Http::Request(r) = http_request(text.as_bytes(), false) else { panic!("{text}") };
-            assert_eq!(String::from_utf8_lossy(&r.uri), uri, "{text}");
-            assert_eq!(String::from_utf8_lossy(&r.hosts.join(&b' ')), hosts, "{text}");
+            let requests = read_all(text.as_bytes());
+            assert_eq!(uris(&requests), [uri], "{text}");
+            assert_eq!(String::from_utf8_lossy(&requests[0].hosts.join(&b' ')), hosts, "{text}");
         }
     }
 
     #[test]
     fn where_the_next_request_starts() {
-        let head = "POST /a HTTP/1.1\r\n";
-        for (fields, body, chunked) in [
-            ("", Some(0), false),
-            ("Content-Length: 5\r\ncontent-length: 5\r\n", Some(5), false),
-            ("Content-Length: 5\r\nContent-Length: 6\r\n", None, false),
-            ("Content-Length: five\r\n", None, false),
-            ("Transfer-Encoding: gzip\r\n", None, false),
-            ("Transfer-Encoding: gzip, Chunked\r\nContent-Length: 5\r\n", Some(0), true),
+        for (fields, found) in [
+            ("\r\n", true),
+            ("Content-Length: 5\r\ncontent-length: 5\r\n\r\nGET /", true),
+            ("Content-Length:\r\n 5\r\n\r\nGET /", true),
+            ("Transfer-Encoding: gzip, Chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", true),
+            ("Content-Length: 6\r\n\r\nGET /", false),
+            ("Content-Length: 5\r\nContent-Length: 6\r\n\r\nGET /", false),
+            ("Content-Length: five\r\n\r\n", false),
+            ("Transfer-Encoding: gzip\r\n\r\n", false),
+            ("Transfer-Encoding: chunked\r\n\r\nx\r\n", false),
+            ("Transfer-Encoding: chunked\r\n\r\n11112222333344445\r\n", false),
+            ("Transfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n", false),
         ] {
-            let text = format!("{head}{fields}\r\n");
-            let Http::Request(r) = http_request(text.as_bytes(), false) else { panic!("{text}") };
-            assert_eq!(r.length, body.map(|n| n + text.len() as u64), "{text}");
-            assert_eq!(r.chunked, chunked, "{text}");
+            let text = format!("POST /a HTTP/1.1\r\n{fields}GET /b HTTP/1.1\r\n\r\n");
+            let requests = read_all(text.as_bytes());
+            let next = requests.get(1).is_some_and(|r| r.method == b"GET" && r.uri == b"/b");
+            assert_eq!(next, found, "{text}");
         }
-        assert_eq!(chunk(b"1f;x=y\r\nabc"), Chunk::Next(8 + 31));
-        assert_eq!(chunk(b"\r\n5\n"), Chunk::Next(4 + 5));
-        assert_eq!(chunk(b"\r\n0\r\nA: b\r\n\r\nGET"), Chunk::Last(13));
-        assert_eq!(chunk(b"0\r\nA: b\r\n"), Chunk::More);
-        assert_eq!(chunk(b"\r\n5"), Chunk::More);
-        assert_eq!(chunk(b"x\r\n"), Chunk::Broken);
-        assert_eq!(chunk(b"11112222333344445\r\n"), Chunk::Broken);
-        assert_eq!(chunk(b"ffffffffffffffff\r\n"), Chunk::Next(u64::MAX));
+    }
+
+    #[test]
+    fn answers_and_missing_bytes() {
+        let next = b"GET /b HTTP/1.1\r\n\r\n";
+        let upload = b"PUT /a HTTP/1.1\r\nContent-Length: 50\r\n\r\n";
+        let play = |steps: &dyn Fn(&mut Http, &mut Vec<Request>)| {
+            let (mut http, mut requests) = (Http::default(), Vec::new());
+            steps(&mut http, &mut requests);
+            uris(&requests)
+        };
+        // The body looks like a request.
+        for answer in [&b"HTTP/1.1 100 Continue"[..], b"HTTP/1.1 400 Bad Request"] {
+            let found = play(&|http, requests| {
+                http.read(upload, requests);
+                http.answer(answer);
+                http.read(next, requests);
+            });
+            assert_eq!(found.len(), if answer.contains(&b'4') { 2 } else { 1 });
+        }
+        // It is not known where the next request starts, until there is an
+        // answer.
+        let found = play(&|http, requests| {
+            http.read(b"SSH-2.0\r\n", requests);
+            http.read(next, requests);
+            assert_eq!(uris(requests).len(), 0);
+            http.answer(b"what?");
+            http.read(&next[..9], requests);
+            http.answer(b"what?");
+            http.read(&next[9..], requests);
+        });
+        assert_eq!(found, ["/b"]);
+        let found = play(&|http, requests| {
+            http.read(upload, requests);
+            http.miss(50, requests);
+            http.read(next, requests);
+            http.read(&next[..18], requests);
+            http.miss(1, requests);
+            http.read(next, requests);
+        });
+        assert_eq!(found, ["/a", "/b", "/b"]);
+    }
+
+    #[test]
+    fn the_first_words_of_a_client() {
+        for text in ["GET /", "POST http://a", "PROPFIND  /x HTTP/1.1", "\x16\x03\x01\x02\0\x01"] {
+            assert!(is_from_client(text.as_bytes()), "{text}");
+        }
+        for text in ["", "GET", "HTTP/1.1 200 OK", "SSH-2.0", "220 /", "\x16\x03\x01\x02\0\x02"] {
+            assert!(!is_from_client(text.as_bytes()), "{text}");
+        }
     }
 }

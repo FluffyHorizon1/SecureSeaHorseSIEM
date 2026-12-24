@@ -270,7 +270,7 @@ const MAX_NESTING: usize = 8;
 fn parse_set<T>(
     text: &str,
     names: &HashMap<String, String>,
-    item: &dyn Fn(&str) -> Parsed<T>,
+    item: &dyn Fn(&str) -> Parsed<Set<T>>,
     depth: usize,
 ) -> Parsed<Set<T>> {
     let text = text.trim();
@@ -297,7 +297,7 @@ fn parse_set<T>(
         Some(rest) => rest.strip_suffix(']').ok_or_else(|| format!("cannot read `{text}`"))?,
         // Values from the configuration may leave out the brackets.
         None if text.contains(',') => text,
-        None => return item(text).map(Set::One),
+        None => return item(text),
     };
     let (mut include, mut exclude) = (Vec::new(), Vec::new());
     for entry in split_outside_brackets(list, |c| c == ',') {
@@ -337,7 +337,26 @@ pub fn parse_addresses(text: &str, names: &Names) -> Parsed<Set<Range<u128>>> {
     parse_set(text, &names.addresses, &address, 0)
 }
 
-fn address(text: &str) -> Parsed<Range<u128>> {
+pub fn parse_ports(text: &str, names: &Names) -> Parsed<Set<Range<u16>>> {
+    parse_set(text, &names.ports, &|text| port_range(text).map(Set::One), 0)
+}
+
+/// Where `number` puts the IPv4 addresses.
+const IPV4: Range<u128> = Range { low: 0xffff << 32, high: (0xffff << 32) + u32::MAX as u128 };
+
+fn address(text: &str) -> Parsed<Set<Range<u128>>> {
+    let range = address_range(text)?;
+    if !text.contains(':') || range.high < IPV4.low || range.low > IPV4.high {
+        return Ok(Set::One(range));
+    }
+    if IPV4.low <= range.low && range.high <= IPV4.high {
+        return Err(format!("write `{text}` as an IPv4 address"));
+    }
+    // `::/0` is every IPv6 address, but no IPv4 address.
+    Ok(Set::List { include: vec![Set::One(range)], exclude: vec![Set::One(IPV4)] })
+}
+
+fn address_range(text: &str) -> Parsed<Range<u128>> {
     let wrong = || format!("`{text}` is not an address");
     let one = |t: &str| t.trim().parse::<IpAddr>().map_err(|_| wrong());
     if let Some((low, high)) = text.split_once('-') {
@@ -537,6 +556,15 @@ fn content_bytes(text: &str) -> Parsed<Vec<u8>> {
     Ok(out)
 }
 
+/// Suricata looks at every one of them. Here only one has a place, and to
+/// ignore the others would make the rule match more than it should.
+fn once<T>(place: &mut Option<T>, value: T, name: &str) -> Parsed<()> {
+    match place.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(format!("a second `{name}` is not supported")),
+    }
+}
+
 /// `name:value;` pairs. A `;` inside quotes or after a backslash does not end
 /// an option.
 fn options(text: &str) -> Parsed<Vec<(&str, Option<&str>)>> {
@@ -596,7 +624,6 @@ pub fn parse_rule(line: &str, names: &Names) -> Parsed<Rule> {
         "<>" => true,
         other => return Err(format!("cannot read the direction `{other}`")),
     };
-    let ports = |text: &str| parse_set(text, &names.ports, &port_range, 0);
     let mut rule = Rule {
         sid: 0,
         gid: 1,
@@ -608,9 +635,9 @@ pub fn parse_rule(line: &str, names: &Names) -> Parsed<Rule> {
         proto,
         app,
         src: parse_addresses(src, names)?,
-        src_port: ports(src_port)?,
+        src_port: parse_ports(src_port, names)?,
         dst: parse_addresses(dst, names)?,
-        dst_port: ports(dst_port)?,
+        dst_port: parse_ports(dst_port, names)?,
         both_ways,
         direction: None,
         established: None,
@@ -633,14 +660,14 @@ pub fn parse_rule(line: &str, names: &Names) -> Parsed<Rule> {
 }
 
 fn read_options(rule: &mut Rule, body: &str, names: &Names) -> Parsed<()> {
-    let mut current: Option<usize> = None;
+    let mut parts: Vec<Part> = Vec::new();
     let mut priority = None;
     for (name, value) in options(body)? {
         let text = value.unwrap_or_default();
         let wrong = || format!("cannot read `{name}:{text}`");
         let whole = || text.parse::<u32>().map_err(|_| wrong());
         if let Some(buffer) = Buffer::named(name) {
-            current = Some(rule.part(buffer));
+            parts.push(Part::new(buffer));
             continue;
         }
         match name {
@@ -658,39 +685,30 @@ fn read_options(rule: &mut Rule, body: &str, names: &Names) -> Parsed<()> {
             },
             "reference" | "metadata" | "target" => {}
             "flow" => rule.read_flow(text)?,
-            "flags" => rule.flags = Some(tcp_flags(text)?),
+            "flags" => once(&mut rule.flags, tcp_flags(text)?, name)?,
             "dsize" => {
                 let mut size = number_range(name, text, 65_535)?;
                 // As in Suricata, `dsize:!5` is not about packets without data.
                 size.not_zero = size.negated;
-                rule.payload_size = Some(size);
+                once(&mut rule.payload_size, size, name)?;
             }
-            "itype" => rule.icmp_type = Some(number_range(name, text, 255)?),
-            "icode" => rule.icmp_code = Some(number_range(name, text, 255)?),
+            "itype" => once(&mut rule.icmp_type, number_range(name, text, 255)?, name)?,
+            "icode" => once(&mut rule.icmp_code, number_range(name, text, 255)?, name)?,
             "threshold" | "detection_filter" => {
-                if rule.limit.replace(limit(name, text)?).is_some() {
-                    return Err("more than one `threshold` or `detection_filter`".into());
-                }
+                once(&mut rule.limit, limit(name, text)?, "threshold` or `detection_filter")?;
             }
             "content" | "isdataat" | "bsize" | "dotprefix" | "to_lowercase" => {
-                let index = match current {
-                    Some(index) => index,
-                    None => rule.part(Buffer::Payload),
-                };
-                current = Some(index);
-                let part = rule.parts.get_mut(index).ok_or_else(wrong)?;
-                part.read(name, text)?;
+                if parts.is_empty() {
+                    parts.push(Part::new(Buffer::Payload));
+                }
+                parts.last_mut().ok_or_else(wrong)?.read(name, text)?;
             }
             "nocase" | "offset" | "depth" | "distance" | "within" | "startswith" | "endswith"
             | "fast_pattern" | "rawbytes" => {
-                let content = current
-                    .and_then(|index| rule.parts.get_mut(index))
-                    .and_then(|part| match part.tests.last_mut() {
-                        Some(Test::Content(content)) => Some(content),
-                        _ => None,
-                    })
-                    .ok_or_else(|| format!("`{name}` does not follow a `content`"))?;
-                content.read(name, text)?;
+                match parts.last_mut().and_then(|part| part.tests.last_mut()) {
+                    Some(Test::Content(content)) => content.read(name, text)?,
+                    _ => return Err(format!("`{name}` does not follow a `content`")),
+                }
             }
             other => return Err(format!("`{other}` is not supported")),
         }
@@ -698,42 +716,56 @@ fn read_options(rule: &mut Rule, body: &str, names: &Names) -> Parsed<()> {
     if let Some(priority) = priority {
         rule.severity = priority;
     }
-    Ok(())
+    parts.into_iter().try_for_each(|part| rule.add(part))
 }
 
 impl Rule {
-    /// The conditions on a buffer; they are kept together even if the rule
-    /// goes back and forth.
-    fn part(&mut self, buffer: Buffer) -> usize {
-        if let Some(index) = self.parts.iter().position(|p| p.buffer == buffer) {
-            return index;
+    /// The conditions on a buffer are kept together, even if the rule goes
+    /// back and forth, because a position may count from the content before.
+    fn add(&mut self, part: Part) -> Parsed<()> {
+        let same = |p: &&mut Part| {
+            (p.buffer, p.dot_prefix, p.lower_case)
+                == (part.buffer, part.dot_prefix, part.lower_case)
+        };
+        match self.parts.iter_mut().find(same) {
+            Some(known) => {
+                known.tests.extend(part.tests);
+                part.size.map_or(Ok(()), |size| once(&mut known.size, size, "bsize"))
+            }
+            None => {
+                self.parts.push(part);
+                Ok(())
+            }
         }
-        self.parts.push(Part {
-            buffer,
-            dot_prefix: false,
-            lower_case: false,
-            size: None,
-            tests: Vec::new(),
-        });
-        self.parts.len() - 1
     }
 
     fn read_flow(&mut self, text: &str) -> Parsed<()> {
         for word in text.split(',').map(str::trim) {
-            match word {
-                "to_server" | "from_client" => self.direction = Some(Direction::ToServer),
-                "to_client" | "from_server" => self.direction = Some(Direction::ToClient),
-                "established" => self.established = Some(true),
-                "not_established" => self.established = Some(false),
-                "stateless" => {}
+            let direction = match word {
+                "to_server" | "from_client" => Direction::ToServer,
+                "to_client" | "from_server" => Direction::ToClient,
+                "established" | "not_established" => {
+                    once(&mut self.established, word == "established", "established")?;
+                    continue;
+                }
+                "stateless" => continue,
                 other => return Err(format!("`flow:{other}` is not supported")),
-            }
+            };
+            once(
+                &mut self.direction,
+                direction,
+                "flow` with a direction, `to_server` or `to_client",
+            )?;
         }
         Ok(())
     }
 }
 
 impl Part {
+    fn new(buffer: Buffer) -> Part {
+        Part { buffer, dot_prefix: false, lower_case: false, size: None, tests: Vec::new() }
+    }
+
     fn read(&mut self, name: &str, text: &str) -> Parsed<()> {
         match name {
             "content" => {
@@ -765,12 +797,25 @@ impl Part {
             _ if self.buffer == Buffer::Payload => {
                 return Err(format!("`{name}` needs a field such as `dns.query` before it"));
             }
-            "bsize" => self.size = Some(number_range(name, text, u32::MAX - 1)?),
+            "bsize" => once(&mut self.size, number_range(name, text, u32::MAX - 1)?, name)?,
             _ if !self.tests.is_empty() => {
                 return Err(format!("`{name}` has to come before the `content`"));
             }
             "dotprefix" => self.dot_prefix = true,
             _ => self.lower_case = true,
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Parsed<()> {
+        let small_letters = self.lower_case || self.buffer == Buffer::HttpHost;
+        for test in &self.tests {
+            let Test::Content(content) = test else { continue };
+            content.check()?;
+            let capitals = content.bytes.iter().any(u8::is_ascii_uppercase);
+            if small_letters && capitals && !content.no_case {
+                return Err("capital letters in a `content` for text in small letters".into());
+            }
         }
         Ok(())
     }
@@ -783,19 +828,16 @@ impl Content {
         match name {
             "nocase" => self.no_case = true,
             "fast_pattern" => self.fast = true,
-            "offset" => self.offset = Some(whole()?),
-            "depth" => self.depth = Some(whole()?),
-            "within" => self.within = Some(whole()?),
+            "offset" => once(&mut self.offset, whole()?, "offset` or `startswith")?,
+            "depth" => once(&mut self.depth, whole()?, "depth` or `startswith")?,
+            "within" => once(&mut self.within, whole()?, name)?,
             "distance" => {
                 let n = text.parse::<i32>().ok().filter(|n| n.unsigned_abs() <= 1 << 20);
-                self.distance = Some(n.ok_or_else(wrong)?);
+                once(&mut self.distance, n.ok_or_else(wrong)?, name)?;
             }
             "startswith" => {
-                if self.offset.is_some() || self.depth.is_some() {
-                    return Err("`startswith` together with `offset` or `depth`".into());
-                }
-                self.offset = Some(0);
-                self.depth = Some(self.bytes.len() as u32);
+                once(&mut self.offset, 0, "offset` or `startswith")?;
+                once(&mut self.depth, self.bytes.len() as u32, "depth` or `startswith")?;
             }
             "endswith" => self.at_end = true,
             _ => {}
@@ -830,7 +872,7 @@ fn check(rule: &mut Rule) -> Parsed<()> {
             Test::DataAt { .. } => None,
         })
     };
-    contents().try_for_each(Content::check)?;
+    rule.parts.iter().try_for_each(Part::check)?;
     let has_content = contents().any(|c| !c.negated);
     // A stream is only read once the connection is established.
     let one_packet = rule.flags.is_some()
@@ -853,6 +895,11 @@ fn check(rule: &mut Rule) -> Parsed<()> {
         None => Kind::Connection,
         Some(first) if fields.any(|other| other != first) => {
             return Err("mixes the payload or fields of different protocols".into())
+        }
+        // Suricata looks for such a `content` in connections of that protocol
+        // only.
+        Some(None) if rule.app.is_some() => {
+            return Err("a rule for an application protocol needs a field such as `http.uri`".into())
         }
         Some(_) if !has_content => return Err("has no `content` to look for".into()),
         Some(None) if one_packet => Kind::PacketPayload,
@@ -1009,7 +1056,10 @@ mod tests {
             ("1.2.3.4", "1.2.3.4", "1.2.3.5 ::102:304"),
             ("1.2.3.4/24", "1.2.3.0 1.2.3.255", "1.2.4.0 1.2.2.255"),
             ("0.0.0.0/0", "0.0.0.0 255.255.255.255", "::1 fe80::1"),
-            ("::/0", "::1 1.2.3.4", ""),
+            ("::/0", "::1 ::fffe:ffff:ffff ::1:0:0:0", "1.2.3.4 0.0.0.0 255.255.255.255"),
+            ("!::/0", "1.2.3.4", "::1"),
+            ("[::/0,!fe80::/10]", "::1", "fe80::1 1.2.3.4"),
+            ("::-1::", "::1 1::", "1.2.3.4 1::1"),
             ("fe80::/10", "fe80::1 febf::1", "fec0::1 1.2.3.4"),
             ("1.1.1.1-1.1.1.3", "1.1.1.1 1.1.1.3", "1.1.1.0 1.1.1.4"),
             ("!1.2.3.4", "1.2.3.5 ::1", "1.2.3.4"),
@@ -1045,6 +1095,7 @@ mod tests {
             "$NOBODY",
             "$LOOP",
             "example.com",
+            "::ffff:1.2.3.4",
         ] {
             assert!(parse_addresses(text, &names()).is_err(), "{text}");
         }
@@ -1177,7 +1228,20 @@ mod tests {
             (r#"content:"abc"; depth:2;"#, "longer than its `depth`"),
             (r#"content:"abc"; content:"abc"; within:2;"#, "longer than its `depth`"),
             (r#"content:"a"; offset:1; distance:1;"#, "together with"),
-            (r#"content:"a"; startswith; offset:1; within:4;"#, "together with"),
+            (r#"content:"a"; startswith; within:4;"#, "together with"),
+            (r#"content:"a"; startswith; offset:1;"#, "a second `offset` or `startswith`"),
+            (r#"content:"a"; startswith; depth:9;"#, "a second `depth` or `startswith`"),
+            (r#"content:"a"; depth:9; startswith;"#, "a second `depth` or `startswith`"),
+            (r#"content:"a"; offset:1; offset:2;"#, "a second `offset`"),
+            (r#"content:"a"; within:1; within:2;"#, "a second `within`"),
+            (r#"content:"a"; distance:1; distance:2;"#, "a second `distance`"),
+            ("flags:+S; flags:!A;", "a second `flags`"),
+            ("dsize:>10; dsize:<20;", "a second `dsize`"),
+            ("flow:to_server; flow:to_client;", "a second `flow` with a direction"),
+            ("flow:established,not_established;", "a second `established`"),
+            (r#"dns.query; bsize:>2; content:"a"; dns.query; bsize:<9;"#, "a second `bsize`"),
+            (r#"http.host; content:"A.example";"#, "capital letters"),
+            (r#"dns.query; to_lowercase; content:!"A"; content:"b";"#, "capital letters"),
             (r#"content:"a"; offset:x;"#, "cannot read `offset:x`"),
             (r#"content:"a"; distance:99999999;"#, "cannot read `distance"),
             (r#"content:"a"; bsize:4;"#, "needs a field"),
@@ -1191,6 +1255,8 @@ mod tests {
             ("flags:X;", "cannot read `flags"),
             ("flags:+;", "cannot read `flags"),
             ("itype:8;", "need the protocol `icmp`"),
+            ("itype:>2; itype:<9;", "a second `itype`"),
+            ("icode:1; icode:1;", "a second `icode`"),
             ("sid:x;", "cannot read `sid:x`"),
             ("msg:text;", "cannot read `msg"),
             ("flags:S", "`flags:S sid:7`"),
@@ -1213,12 +1279,30 @@ mod tests {
             ("alert smb any any -> any any (sid:1;)", "the protocol `smb`"),
             ("alert ip any 80 -> any any (sid:1;)", "ports need"),
             ("alert dns any any -> any any (sid:1;)", "needs a `content`"),
+            ("alert http any any -> any any (content:\"a\"; sid:1;)", "needs a field such as"),
             ("alert udp any any -> any any (flags:S; sid:1;)", "`flags` needs"),
             ("alert tcp any any -> any any (dns.query; content:\"a\"; sid:1;)", "does not go with"),
         ] {
             let error = parse_rule(line, &names()).err().unwrap_or_else(|| panic!("{line}"));
             assert!(error.contains(reason), "{line}: {error}");
         }
+    }
+
+    #[test]
+    fn fields_that_come_again() {
+        let options = r#"dns.query; dotprefix; content:".evil.example"; endswith;
+            dns.query; content:!"good.evil.example"; startswith; endswith;
+            dns.query; dotprefix; to_lowercase; content:"x";
+            dns.query; bsize:>4;
+            dns.query; dotprefix; content:".a."; distance:0;
+            dns.query; to_lowercase; content:"E"; nocase;"#;
+        let rule = parse("dns any any -> any any", options).unwrap();
+        let parts: Vec<_> = rule.parts.iter().map(|p| (p.dot_prefix, p.lower_case)).collect();
+        assert_eq!(parts, [(true, false), (false, false), (true, true), (false, true)]);
+        let tests: Vec<_> = rule.parts.iter().map(|p| p.tests.len()).collect();
+        assert_eq!(tests, [2, 1, 1, 1]);
+        assert!(rule.parts[1].size.is_some());
+        assert!(matches!(&rule.parts[0].tests[1], Test::Content(c) if c.distance == Some(0)));
     }
 
     #[test]

@@ -16,49 +16,44 @@ pub struct Input<'a> {
     pub before: u64,
     /// Nothing will follow `data`.
     pub complete: bool,
-    /// The test that made the rule a candidate, and the position its match has
-    /// to reach past, so that old bytes do not match again and again.
+    /// The test that made the rule a candidate, and the first position where it
+    /// can match, so that old bytes do not match again and again.
     pub fast: Option<(usize, u64)>,
 }
 
-/// Work that one packet may cause, counted in bytes compared. It keeps a sender
-/// from slowing the sensor down with bytes that almost match.
+/// The most that a single check may cost.
+const MAX_CHECK: usize = 1 << 16;
+/// What every check may cost, even if a sender has used up everything. It is
+/// enough for a rule whose contents are close to each other.
+const MIN_CHECK: usize = 1 << 10;
+const BLOCK: usize = 32;
+
+/// Work that is allowed, counted in bytes compared. It keeps a sender from
+/// slowing the sensor down with bytes that almost match.
+#[derive(Default)]
 pub struct Effort {
-    left: usize,
+    pub left: usize,
+    /// The part of it that the current check may use.
+    check: usize,
     /// Checks that were given up.
     pub given_up: u64,
 }
 
 impl Effort {
-    pub fn new() -> Self {
-        Effort { left: 0, given_up: 0 }
-    }
-
-    pub fn refill(&mut self) {
-        self.left = 1 << 20;
+    fn begin(&mut self) {
+        self.check = self.left.clamp(MIN_CHECK, MAX_CHECK);
     }
 
     fn spend(&mut self, bytes: usize) -> bool {
-        match self.left.checked_sub(bytes) {
-            Some(left) => {
-                self.left = left;
-                true
-            }
-            None => {
-                self.left = 0;
-                false
-            }
-        }
-    }
-}
-
-impl Default for Effort {
-    fn default() -> Self {
-        Self::new()
+        self.left = self.left.saturating_sub(bytes);
+        let enough = bytes <= self.check;
+        self.check = self.check.saturating_sub(bytes);
+        enough
     }
 }
 
 pub fn check(part: &Part, input: &Input<'_>, effort: &mut Effort) -> Verdict {
+    effort.begin();
     if part.dot_prefix || part.lower_case {
         let mut data = Vec::with_capacity(input.data.len() + 1);
         if part.dot_prefix {
@@ -100,7 +95,8 @@ fn check_bytes(part: &Part, input: &Input<'_>, effort: &mut Effort) -> Verdict {
             Outcome::Yes => {}
             _ if search.gave_up => {
                 search.effort.given_up += 1;
-                return Verdict::NoMatch;
+                // There may be more to spend later.
+                return if input.complete { Verdict::NoMatch } else { Verdict::Unsure };
             }
             _ if search.short => verdict = Verdict::Unsure,
             _ => return Verdict::NoMatch,
@@ -184,7 +180,7 @@ impl Search<'_> {
         let mut is_fast = false;
         if let Some((_, from)) = self.input.fast.filter(|(i, _)| *i == index) {
             is_fast = true;
-            low = low.max(from as i64 - length + 1);
+            low = low.max(from as i64);
         }
         let last = high.map_or(data_end, |h| h.min(data_end)) - length - before;
         let mut low = (low - before).max(0);
@@ -286,12 +282,21 @@ fn position(data: &[u8], content: &Content) -> Option<usize> {
     };
     let mut at = 0;
     loop {
-        at += data.get(at..)?.iter().position(|b| *b == one || *b == other)?;
+        at += either(data.get(at..)?, one, other)?;
         if same(data.get(at..at + wanted.len())?, wanted, content.no_case) {
             return Some(at);
         }
         at += 1;
     }
+}
+
+/// First place of one of two bytes.
+fn either(data: &[u8], one: u8, other: u8) -> Option<usize> {
+    let is = |b: &u8| *b == one || *b == other;
+    // Looking at all bytes of a block at once is much faster than one by one.
+    let without = |block: &&[u8]| !block.iter().fold(false, |any, b| any | is(b));
+    let skip = BLOCK * data.chunks_exact(BLOCK).take_while(without).count();
+    data.get(skip..)?.iter().position(is).map(|at| skip + at)
 }
 
 #[cfg(test)]
@@ -304,8 +309,7 @@ mod tests {
     fn verdict(options: &str, input: &Input<'_>) -> Verdict {
         let text = format!("alert tcp any any -> any any ({options} sid:1;)");
         let rule = parse_rule(&text, &Names::default()).unwrap();
-        let mut effort = Effort::new();
-        effort.refill();
+        let mut effort = Effort { left: MAX_CHECK, ..Effort::default() };
         let verdict = check(rule.parts.first().unwrap(), input, &mut effort);
         assert_eq!(effort.given_up, 0);
         verdict
@@ -402,14 +406,13 @@ mod tests {
     }
 
     #[test]
-    fn the_fast_content_has_to_reach_new_bytes() {
+    fn the_fast_content_is_not_searched_in_old_bytes() {
         let at = |data, before, from| {
             let input = Input { data, before, complete: false, fast: Some((0, from)) };
             verdict(r#"content:"abcd";"#, &input)
         };
         assert_eq!(at(b"abcd....", 100, 100), Match);
-        assert_eq!(at(b"abcd....", 100, 103), Match);
-        assert_eq!(at(b"abcd....", 100, 104), NoMatch);
+        assert_eq!(at(b"abcd....", 100, 101), NoMatch);
         assert_eq!(at(b"abcd..ab", 100, 104), Unsure);
     }
 
@@ -421,9 +424,15 @@ mod tests {
         let input = Input { data: &data, before: 0, complete: true, fast: None };
         let text = format!("alert tcp any any -> any any ({rule} sid:1;)");
         let parsed = parse_rule(&text, &Names::default()).unwrap();
-        let mut effort = Effort::new();
-        effort.refill();
-        assert_eq!(check(parsed.parts.first().unwrap(), &input, &mut effort), NoMatch);
+        let part = parsed.parts.first().unwrap();
+        let mut effort = Effort { left: 9 << 20, ..Effort::default() };
+        assert_eq!(check(part, &input, &mut effort), NoMatch);
+        assert!(effort.left >= (9 << 20) - 2 * MAX_CHECK);
+        // It may cost less if there is not much left.
+        effort.left = 0;
+        assert_eq!(check(part, &input, &mut effort), NoMatch);
+        assert_eq!(effort.given_up, 2);
+        assert_eq!(check(part, &Input { complete: false, ..input }, &mut effort), Unsure);
         // Without an upper limit there is nothing to try again.
         data.push(b'c');
         assert!(!whole(r#"content:"a"; content:"b"; distance:1; content:"d"; distance:1;"#, &data));
@@ -479,8 +488,7 @@ mod tests {
                 size: None,
                 tests,
             };
-            let mut effort = Effort::new();
-            effort.refill();
+            let mut effort = Effort { left: MAX_CHECK, ..Effort::default() };
             let input = Input { data: &data, before: 0, complete: true, fast: None };
             let got = check(&part, &input, &mut effort) == Match;
             assert_eq!(got, expected, "{part:?} {:?}", String::from_utf8_lossy(&data));

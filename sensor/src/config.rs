@@ -1,6 +1,6 @@
 //! The configuration file: `key = value` lines, `#` starts a comment.
 
-use crate::rules::{parse_addresses, Names, RuleSet};
+use crate::rules::{parse_addresses, parse_ports, Names, RuleSet};
 use std::path::{Path, PathBuf};
 
 pub struct Config {
@@ -68,6 +68,10 @@ impl Config {
         for name in config.names.addresses.keys() {
             let set = parse_addresses(&format!("${name}"), &config.names);
             set.map_err(|e| format!("the address list {name}: {e}"))?;
+        }
+        for name in config.names.ports.keys() {
+            let set = parse_ports(&format!("${name}"), &config.names);
+            set.map_err(|e| format!("the port list {name}: {e}"))?;
         }
         Ok(config)
     }
@@ -170,6 +174,8 @@ mod tests {
             ("home_net = 192.0.2.0/33", "the address list"),
             ("home_net = $HOME_NET", "nested too deeply"),
             ("var.X = $Y", "$Y is not set"),
+            ("port.WEB = 80,99999", "the port list WEB: `99999` is not a port"),
+            ("port.WEB = $HOME_NET", "the port list"),
         ] {
             let error = parse(text).err().unwrap();
             assert!(error.contains(wanted), "{text}: {error}");

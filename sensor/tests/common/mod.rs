@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use seahorse_sensor::config::Config;
+use seahorse_sensor::decode::Frame;
 use seahorse_sensor::engine::Engine;
 use seahorse_sensor::rules::RuleSet;
 use std::net::IpAddr;
@@ -41,6 +42,10 @@ pub fn frame(src: IpAddr, dst: IpAddr, proto: u8, body: &[u8]) -> Vec<u8> {
     }
     f.extend(body);
     f
+}
+
+pub fn captured(link_type: u32, data: &[u8]) -> Frame<'_> {
+    Frame { link_type, wire_len: data.len() as u32, check_sums: true, data }
 }
 
 pub fn tcp(ports: (u16, u16), seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
@@ -95,11 +100,43 @@ pub fn client_hello(name: &str) -> Vec<u8> {
     out
 }
 
+/// The time stamp option and what makes its length a multiple of four.
+pub fn stamp(value: u32) -> Vec<u8> {
+    let mut option = vec![1, 1, 8, 10];
+    option.extend(value.to_be_bytes());
+    option.extend([0; 4]);
+    option
+}
+
+/// Fills in the checksums of a frame with IPv4 and TCP.
+pub fn fill_in_sums(frame: &mut [u8]) {
+    fn sum(data: &[u8]) -> [u8; 2] {
+        let word = |w: &[u8]| u32::from(w[0]) * 256 + w.get(1).map_or(0, |b| u32::from(*b));
+        let mut sum: u32 = data.chunks(2).map(word).sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        (!sum as u16).to_be_bytes()
+    }
+    let header = usize::from(frame[14] & 15) * 4;
+    let (ip, tcp) = frame[14..].split_at_mut(header);
+    ip[10..12].fill(0);
+    let of_ip = sum(ip);
+    ip[10..12].copy_from_slice(&of_ip);
+    tcp[16..18].fill(0);
+    let length = (tcp.len() as u16).to_be_bytes();
+    let of_tcp = sum(&[&ip[12..20], &[0, 6], &length, tcp].concat());
+    tcp[16..18].copy_from_slice(&of_tcp);
+}
+
 /// A sensor with some rules, and what it has said so far.
 pub struct Net {
     pub engine: Engine,
     pub time: i64,
     pub events: Vec<Json>,
+    /// Fill in the checksums. Without them, packets look like those of a
+    /// computer that leaves this to its network card.
+    pub sums: bool,
 }
 
 impl Net {
@@ -113,12 +150,17 @@ impl Net {
         set.add("test.rules", rules.as_bytes(), &config.names);
         let skipped: Vec<_> = set.skipped.iter().map(|s| s.reason.as_str()).collect();
         assert!(skipped.is_empty(), "{skipped:?}");
-        Net { engine: Engine::new(&config, set.rules, 0, 0), time: 0, events: Vec::new() }
+        let engine = Engine::new(&config, set.rules, 0, 0);
+        Net { engine, time: 0, events: Vec::new(), sums: false }
     }
 
     pub fn frame(&mut self, frame: &[u8]) {
         self.time += 1000;
-        self.engine.packet(self.time, 0, 1, frame.len() as u32, frame);
+        let mut frame = frame.to_vec();
+        if self.sums {
+            fill_in_sums(&mut frame);
+        }
+        self.engine.packet(self.time, 0, &captured(1, &frame));
         self.collect();
     }
 
@@ -163,6 +205,10 @@ pub struct Conn {
     pub server: (IpAddr, u16),
     pub client_seq: u32,
     pub server_seq: u32,
+    /// Routers that the client's packets may still pass.
+    pub hops: u8,
+    /// TCP options in all packets.
+    pub options: Vec<u8>,
 }
 
 impl Conn {
@@ -172,6 +218,8 @@ impl Conn {
             server: (ip(server.0), server.1),
             client_seq: 1000,
             server_seq: 5000,
+            hops: 64,
+            options: Vec::new(),
         }
     }
 
@@ -190,13 +238,21 @@ impl Conn {
         let ack = if flags & ACK != 0 { self.server_seq } else { 0 };
         let seq = self.client_seq.wrapping_add(ahead);
         let segment = tcp((self.client.1, self.server.1), seq, ack, flags, data);
-        frame(self.client.0, self.server.0, 6, &segment)
+        let mut frame = frame(self.client.0, self.server.0, 6, &self.with_options(segment));
+        frame[if self.client.0.is_ipv4() { 22 } else { 21 }] = self.hops;
+        frame
+    }
+
+    fn with_options(&self, mut segment: Vec<u8>) -> Vec<u8> {
+        segment[12] += (self.options.len() / 4 * 16) as u8;
+        segment.splice(20..20, self.options.iter().copied());
+        segment
     }
 
     pub fn down(&self, flags: u8, ahead: u32, data: &[u8]) -> Vec<u8> {
         let seq = self.server_seq.wrapping_add(ahead);
         let segment = tcp((self.server.1, self.client.1), seq, self.client_seq, flags, data);
-        frame(self.server.0, self.client.0, 6, &segment)
+        frame(self.server.0, self.client.0, 6, &self.with_options(segment))
     }
 
     pub fn say(&mut self, net: &mut Net, data: &[u8]) {

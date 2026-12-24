@@ -21,3 +21,4 @@ pub mod pcap;
 pub mod reader;
 pub mod rules;
 pub mod stream;
+pub mod tcp;

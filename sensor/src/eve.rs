@@ -32,10 +32,16 @@ pub struct Counts {
     pub evicted: u64,
     /// Bytes held now to put streams together.
     pub stream_memory: usize,
-    /// Directions that were not put together because memory was short.
+    /// Connections whose bytes were dropped early because memory was short.
     pub not_reassembled: u64,
     /// Places where bytes were missing.
     pub gaps: u64,
+    /// Segments that the other side most likely does not take.
+    pub doubtful: u64,
+    /// Segments with bytes that were sent before and were different.
+    pub overlaps: u64,
+    /// Urgent bytes, of which more were sent than there is a reason for.
+    pub urgent: u64,
     pub rules: u64,
     pub rules_skipped: u64,
     pub alerts: u64,
@@ -84,6 +90,25 @@ impl Eve {
             json.text("host", &self.sensor);
         }
         json.out.push_str("}\n");
+    }
+
+    /// Something that no honest sender does, by the names that Suricata has for
+    /// its kind and for itself.
+    pub fn anomaly(
+        &mut self,
+        flow: &Flow,
+        direction: Direction,
+        (kind, event): (&str, &str),
+        now: i64,
+    ) {
+        self.event("anomaly", now, Some(flow), |json, _| {
+            json.ends(flow, direction);
+            json.text("proto", &protocol(flow.proto));
+            json.object("anomaly", |json| {
+                json.text("type", kind);
+                json.text("event", event);
+            });
+        });
     }
 
     /// `name` is the DNS name that matched, if it was one.
@@ -212,6 +237,9 @@ impl Eve {
                     json.number("memuse", counts.stream_memory);
                     json.number("not_reassembled", counts.not_reassembled);
                     json.number("reassembly_gap", counts.gaps);
+                    json.number("not_accepted", counts.doubtful);
+                    json.number("overlap_diff_data", counts.overlaps);
+                    json.number("urgent", counts.urgent);
                 });
                 json.object("detect", |json| {
                     json.number("rules_loaded", counts.rules);
@@ -238,6 +266,11 @@ fn protocol(number: u8) -> String {
         UDP => "UDP".into(),
         ICMP => "ICMP".into(),
         ICMPV6 => "IPv6-ICMP".into(),
+        2 => "IGMP".into(),
+        47 => "GRE".into(),
+        50 => "ESP".into(),
+        51 => "AH".into(),
+        132 => "SCTP".into(),
         other => other.to_string(),
     }
 }

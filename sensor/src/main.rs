@@ -1,5 +1,5 @@
 use seahorse_sensor::config::Config;
-use seahorse_sensor::decode::link_supported;
+use seahorse_sensor::decode::{link_supported, Frame};
 use seahorse_sensor::engine::Engine;
 use seahorse_sensor::output::Output;
 use seahorse_sensor::pcap::PcapReader;
@@ -128,7 +128,8 @@ fn read_capture(mut config: Config, rules: RuleSet, path: &Path) -> Result<(), S
         let engine = engine.get_or_insert_with(|| {
             start(&config, rules.take().unwrap_or_default(), record.time, 0)
         });
-        engine.packet(record.time, 0, link_type, record.wire_len, record.data);
+        let (wire_len, data) = (record.wire_len, record.data);
+        engine.packet(record.time, 0, &Frame { link_type, wire_len, check_sums: true, data });
         output.write(&engine.take_output()).map_err(|e| e.to_string())?;
     }
 }
@@ -182,8 +183,13 @@ fn live(config: Config, rules: RuleSet) -> Result<(), String> {
         let (now, clock) = times();
         match received {
             Some(packet) => {
-                let frame = buffer.get(..packet.length).unwrap_or_default();
-                engine.packet(now, clock, packet.link_type, packet.wire_len, frame);
+                let frame = Frame {
+                    link_type: packet.link_type,
+                    wire_len: packet.wire_len,
+                    check_sums: packet.check_sums,
+                    data: buffer.get(..packet.length).unwrap_or_default(),
+                };
+                engine.packet(now, clock, &frame);
             }
             None => engine.tick(now, clock),
         }

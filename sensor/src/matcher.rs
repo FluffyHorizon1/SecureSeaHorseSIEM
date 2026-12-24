@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 
-const KEPT: usize = 8;
+pub const KEPT: usize = 8;
 const NONE: u32 = u32::MAX;
 
 pub struct Matcher {

@@ -125,7 +125,7 @@ fn packets() {
         let time = net.time + random.below(20_000) as i64;
         // The clock may also jump back.
         net.time = if random.below(1000) == 0 { time - 2 * SECOND } else { time };
-        net.engine.packet(net.time, net.time, link, data.len() as u32, &data);
+        net.engine.packet(net.time, net.time, &captured(link, &data));
         if round % 1000 == 0 {
             for line in net.engine.take_output().lines() {
                 net.events.push(Json::parse(line));
@@ -144,6 +144,79 @@ fn packets() {
     seen.dedup();
     assert_eq!(seen, (1..=12).collect::<Vec<_>>());
     assert!(net.of_type("flow").len() > 100);
+}
+
+/// Whole packets in any order, whose numbers, flags and options do not fit.
+#[test]
+fn segments() {
+    let rules = r#"
+alert tcp any any -> any any (msg:"a"; content:"needle"; content:"abc"; distance:0; within:9; sid:1;)
+alert tcp any any -> any any (msg:"b"; content:"abc"; content:!"zz"; distance:0; within:30; isdataat:!100,relative; sid:2;)
+alert http any any -> any any (msg:"c"; http.uri; content:"/b"; startswith; sid:3;)
+"#;
+    let texts: [&[u8]; 10] = [
+        b"GET /a/../b HTTP/1.1\r\n",
+        b"Host: x\r\n",
+        b"\r\n",
+        b"Transfer-Encoding: chunked\r\n\r\n",
+        b"5\r\nabcde\r\n",
+        b"0\r\n\r\n",
+        b"\x16\x03\x01\x00\x05\x01\x00\x00",
+        b"needle abc",
+        b"zz",
+        b"Content-Length: 18446744073709551615\r\n\r\n",
+    ];
+    let mut net = Net::with("max_flows = 16\nstream_memcap_mb = 1", rules);
+    let mut random = Random::new();
+    for round in 0..60_000 {
+        let mut conn = Conn::new(("10.0.0.1", 4000 + random.below(20) as u16), ("10.0.0.2", 80));
+        let mut data = Vec::new();
+        for _ in 0..random.below(4) {
+            data.extend(texts[random.below(texts.len())]);
+        }
+        if random.below(400) == 0 {
+            data.resize(1 + random.below(60_000), b'a');
+        }
+        // Mostly near each other, so that some of it fits.
+        let mut number = |near: u32| {
+            near.wrapping_add(match random.below(16) {
+                0 => random.below(u32::MAX as usize) as u32,
+                1 => 0u32.wrapping_sub(random.below(300) as u32),
+                2 => (1 << 31) + random.below(5) as u32,
+                3 => (4 << 20) - random.below(3) as u32,
+                _ => [0, 1, 1, 2, 24, 1400][random.below(6)] * random.below(4) as u32,
+            })
+        };
+        (conn.client_seq, conn.server_seq) = (number(1000), number(5000));
+        if random.below(4) == 0 {
+            conn.options = stamp([1, 99, 100, 101, 1 << 31][random.below(5)]);
+        }
+        conn.hops = [64, 64, 64, 63, 3, 255][random.below(6)];
+        let flags = [SYN, SYN | ACK, RST, FIN | ACK, FIN, 0xff, ACK][random.below(24).min(6)];
+        let mut frame = match random.below(2) {
+            0 => conn.up(flags, 0, &data),
+            _ => conn.down(flags, 0, &data),
+        };
+        if random.below(8) > 0 {
+            fill_in_sums(&mut frame);
+        }
+        net.time += if random.below(1000) == 0 { 40 * SECOND } else { random.below(2000) as i64 };
+        net.engine.packet(net.time, 0, &captured(1, &frame));
+        if round % 1000 == 0 {
+            for line in net.engine.take_output().lines() {
+                net.events.push(Json::parse(line));
+            }
+            let counts = net.engine.counts();
+            assert_eq!(counts.failures, 0);
+            assert!(counts.stream_memory <= 1 << 20, "{}", counts.stream_memory);
+        }
+    }
+    net.finish();
+    let mut seen = net.alerts();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, [1, 2, 3]);
+    assert!(net.of_type("anomaly").len() > 100);
 }
 
 #[test]
@@ -173,7 +246,7 @@ fn rules_and_settings() {
         skipped += set.skipped.len();
         let mut engine = Engine::new(&config, set.rules, 0, 0);
         for data in &conversations()[..8] {
-            engine.packet(1, 0, 1, data.len() as u32, data);
+            engine.packet(1, 0, &captured(1, data));
         }
         assert_eq!(engine.counts().failures, 0);
 

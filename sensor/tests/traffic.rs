@@ -280,16 +280,19 @@ fn hiding_in_missing_or_late_bytes() {
     net.frame(&conn.down(RST | ACK, 0, b""));
     conn.say(&mut net, b"xyz");
     assert_eq!(net.alerts(), [1]);
-    // Data in the SYN, as with TCP Fast Open.
-    let mut net = Net::new(&rules);
-    let mut conn = Conn::new((CLIENT, 40000), (SERVER, 21));
-    net.frame(&conn.up(SYN, 0, b"abc xyz"));
-    conn.client_seq += 8;
-    net.frame(&conn.down(SYN | ACK, 0, b""));
-    conn.server_seq += 1;
-    assert_eq!(net.alerts(), []);
-    net.frame(&conn.up(ACK, 0, b""));
-    assert_eq!(net.alerts(), [1]);
+    // Data in the SYN, as with TCP Fast Open. It counts if the server says that
+    // it has taken it.
+    for taken in [true, false] {
+        let mut net = Net::new(&rules);
+        let mut conn = Conn::new((CLIENT, 40000), (SERVER, 21));
+        net.frame(&conn.up(SYN, 0, b"abc x"));
+        conn.client_seq += if taken { 6 } else { 1 };
+        net.frame(&conn.down(SYN | ACK, 0, b""));
+        conn.server_seq += 1;
+        conn.say(&mut net, b"yz");
+        net.finish();
+        assert_eq!(net.alerts().len(), usize::from(taken));
+    }
 }
 
 #[test]
@@ -410,16 +413,28 @@ fn still_looks_at_packets_when_memory_is_short() {
 }
 
 #[test]
-fn encrypted_bytes_take_no_memory() {
-    let mut net = Net::new("");
-    let mut conn = Conn::open(&mut net, (CLIENT, 40000), (SERVER, 443));
-    conn.say(&mut net, &client_hello("a.example"));
-    assert!(net.engine.counts().stream_memory > 0);
-    for _ in 0..20 {
-        conn.answer(&mut net, &[0x17; 1400]);
-        conn.say(&mut net, &[0x17; 1400]);
+fn long_transfers_take_little_memory() {
+    // Records of 16,000 bytes, cut anywhere.
+    let mut record = vec![23, 3, 3, 0x3e, 0x80];
+    record.resize(5 + 16_000, b'?');
+    let web = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+    for (hello, bytes, most, at_the_end) in [
+        (client_hello("a.example"), record.repeat(20), 50_000, 9_000),
+        (web, vec![b'?'; 300_000], 50_000, 50_000),
+        (b"anything".to_vec(), vec![b'?'; 300_000], 50_000, 50_000),
+    ] {
+        let mut net = Net::new(&rule(1, "tcp any any -> any any", "content:\"evil\";"));
+        let mut conn = Conn::open(&mut net, (CLIENT, 40000), (SERVER, 443));
+        conn.say(&mut net, &hello);
+        let (mut now, mut peak) = (0, 0);
+        for piece in bytes.chunks(1400) {
+            conn.answer(&mut net, piece);
+            conn.say(&mut net, piece);
+            now = net.engine.counts().stream_memory;
+            peak = now.max(peak);
+        }
+        assert!(peak < most && now < at_the_end, "{peak} {now}");
     }
-    assert_eq!(net.engine.counts().stream_memory, 0);
 }
 
 /// What is in `config/` works as it is, and every starter rule does its job.
@@ -432,7 +447,7 @@ fn starter_rules() {
         let rules = config.load_rules().unwrap();
         assert!(rules.skipped.is_empty());
         let engine = Engine::new(&config, rules.rules, 0, 0);
-        Net { engine, time: 0, events: Vec::new() }
+        Net { engine, time: 0, events: Vec::new(), sums: false }
     };
     const OUTSIDE: &str = "203.0.113.7";
     const INSIDE: &str = "192.168.1.5";
