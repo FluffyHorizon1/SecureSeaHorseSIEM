@@ -4,10 +4,10 @@
 // Windows Security-channel reader for logon events. Compiled only on _WIN32.
 // Collects Event IDs 4624, 4625, 4634, 4648, 4672, 4740 regardless of Level
 // (the previous scrape used Level<=3 and missed Audit Success / Information
-// logon events). A persisted Evt bookmark is advanced only after a successful
-// send so events are neither re-sent nor dropped on a failed cycle.
+// logon events). The caller keeps the bookmark and saves it once the server has
+// the events.
 //
-// First run (no bookmark file): anchor at the newest matching event and
+// First run (no bookmark): anchor at the newest matching event and
 // return no records -- same baseline behaviour as FIM / log tail.
 
 #ifdef _WIN32
@@ -76,8 +76,7 @@ inline std::string render_xml(EVT_HANDLE handle, EVT_RENDER_FLAGS flags) {
     return wide_to_utf8(buf.data());
 }
 
-inline EVT_HANDLE create_bookmark_from_file(const std::string& path) {
-    std::string xml = load_text_file(path);
+inline EVT_HANDLE create_bookmark(const std::string& xml) {
     if (xml.empty()) return EvtCreateBookmark(nullptr);
     std::wstring w = utf8_to_wide(xml);
     EVT_HANDLE h = EvtCreateBookmark(w.c_str());
@@ -109,15 +108,19 @@ inline std::string baseline_bookmark(const wchar_t* channel, const wchar_t* xpat
 
 struct PollResult {
     std::vector<std::string> events_xml;
-    std::string bookmark_xml;   // persist only after a successful send
+    std::string bookmark_xml;   // position after the last event returned
     bool baseline = false;
     bool ok = true;
 };
 
-// Query the Security channel with kWindowsAuthXPath (or the supplied XPath).
-// max_events is capped at kLogBatchMaxRecords.
-inline PollResult poll_security_logons(const std::string& bookmark_path,
+// Query the Security channel with kWindowsAuthXPath (or the supplied XPath)
+// for events after the bookmark.
+// max_events is capped at kLogBatchMaxRecords. Fetching stops before the text
+// exceeds max_bytes; the bookmark covers only the events that are returned, so
+// the rest comes with the next poll.
+inline PollResult poll_security_logons(const std::string& bookmark_xml,
                                        int max_events,
+                                       size_t max_bytes,
                                        const wchar_t* channel = L"Security",
                                        const wchar_t* xpath = nullptr) {
     PollResult result;
@@ -129,15 +132,14 @@ inline PollResult poll_security_logons(const std::string& bookmark_path,
                 L"EventID=4648 or EventID=4672 or EventID=4740]";
     }
 
-    const bool have_bookmark = !load_text_file(bookmark_path).empty();
-    if (!have_bookmark) {
+    if (bookmark_xml.empty()) {
         result.baseline = true;
         result.bookmark_xml = baseline_bookmark(channel, xpath);
         result.ok = true;
         return result;
     }
 
-    EVT_HANDLE hBookmark = create_bookmark_from_file(bookmark_path);
+    EVT_HANDLE hBookmark = create_bookmark(bookmark_xml);
     if (!hBookmark) {
         result.ok = false;
         return result;
@@ -162,7 +164,9 @@ inline PollResult poll_security_logons(const std::string& bookmark_path,
         return result;
     }
 
-    while (static_cast<int>(result.events_xml.size()) < max_events) {
+    size_t bytes = 0;
+    bool full = false;
+    while (!full && static_cast<int>(result.events_xml.size()) < max_events) {
         DWORD want = static_cast<DWORD>(
             max_events - static_cast<int>(result.events_xml.size()));
         if (want > 8) want = 8;
@@ -173,9 +177,13 @@ inline PollResult poll_security_logons(const std::string& bookmark_path,
             break;
         }
         for (DWORD i = 0; i < returned; ++i) {
-            std::string xml = render_xml(evts[i], EvtRenderEventXml);
-            if (!xml.empty()) result.events_xml.push_back(std::move(xml));
-            EvtUpdateBookmark(hBookmark, evts[i]);
+            std::string xml = full ? std::string() : render_xml(evts[i], EvtRenderEventXml);
+            if (!result.events_xml.empty() && bytes + xml.size() > max_bytes) full = true;
+            if (!full) {
+                bytes += xml.size();
+                if (!xml.empty()) result.events_xml.push_back(std::move(xml));
+                EvtUpdateBookmark(hBookmark, evts[i]);
+            }
             EvtClose(evts[i]);
         }
     }

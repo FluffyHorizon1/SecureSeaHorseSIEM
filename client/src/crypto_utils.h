@@ -331,12 +331,14 @@ inline bool load_crl(SSL_CTX* ctx, const std::string& crl_path) {
 
     auto* watch = new CrlWatch();
     watch->path = crl_path;
+    bool usable = false;
     {
         std::lock_guard<std::mutex> lock(watch->mu);
-        if (!crl_watch_refresh(watch)) {
-            delete watch;
-            return false;
-        }
+        usable = crl_watch_refresh(watch);
+    }
+    if (!usable) {      // deleted only after the lock on watch->mu is gone
+        delete watch;
+        return false;
     }
     const int idx = crl_watch_index();
     CrlWatch* previous = static_cast<CrlWatch*>(SSL_CTX_get_ex_data(ctx, idx));

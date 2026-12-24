@@ -39,6 +39,7 @@
 #pragma comment(lib, "psapi.lib")
 #else
 #include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <fstream>
 #include <cstring>
@@ -119,21 +120,27 @@ struct ProcessMonitorConfig {
 //   ...
 //   PROC_END
 // =============================================================================
+// Names, paths and command lines are chosen by whoever starts the process.
+// The report is one row per line with '|' between fields, so a newline or a
+// '|' in one of them would break or forge a row; other control characters
+// would reach the server's log.
+inline std::string clean_process_field(std::string v) {
+    for (char& c : v) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f || c == '|') c = ' ';
+    }
+    return v;
+}
+
 inline std::string serialize_process_report(const ProcessReport& r) {
     std::ostringstream oss;
     oss << "PROC|" << r.device_id << "|" << r.timestamp_ms << "|" << r.processes.size() << "\n";
 
     for (const auto& p : r.processes) {
-        oss << p.pid << "|" << p.ppid << "|" << p.name << "|" << p.path << "|"
-            << p.user << "|" << p.memory_bytes << "|" << (p.is_elevated ? 1 : 0) << "|";
-        // Base64-like encoding for cmdline (just escape pipes and newlines)
-        std::string safe_cmd = p.cmdline;
-        for (char& c : safe_cmd) {
-            if (c == '|') c = ' ';
-            if (c == '\n') c = ' ';
-            if (c == '\r') c = ' ';
-        }
-        oss << safe_cmd << "\n";
+        oss << p.pid << "|" << p.ppid << "|" << clean_process_field(p.name) << "|"
+            << clean_process_field(p.path) << "|" << clean_process_field(p.user) << "|"
+            << p.memory_bytes << "|" << (p.is_elevated ? 1 : 0) << "|"
+            << clean_process_field(p.cmdline) << "\n";
     }
 
     oss << "PROC_CHANGES|" << r.changes.size() << "\n";
@@ -144,7 +151,8 @@ inline std::string serialize_process_report(const ProcessReport& r) {
             case ProcessChangeType::PROC_TERMINATED: type_str = "terminated"; break;
             case ProcessChangeType::PROC_SUSPICIOUS: type_str = "suspicious"; break;
         }
-        oss << type_str << "|" << c.process.pid << "|" << c.process.name << "|" << c.reason << "\n";
+        oss << type_str << "|" << c.process.pid << "|" << clean_process_field(c.process.name)
+            << "|" << clean_process_field(c.reason) << "\n";
     }
     oss << "PROC_END\n";
     return oss.str();
@@ -214,6 +222,58 @@ inline ProcessReport deserialize_process_report(const std::string& data) {
 
     return r;
 }
+
+#ifndef _WIN32
+// How much of a command line is kept. A process can carry megabytes of
+// arguments, and one of them used to push the whole report over the frame
+// limit. Both ends are kept because padding can hide either one.
+inline constexpr size_t kCmdlineHeadBytes = 3072;
+inline constexpr size_t kCmdlineTailBytes = 1024;
+
+// Up to `want` bytes at `offset`; fewer at the end of the file or on an error.
+inline std::string read_file_at(int fd, size_t offset, size_t want) {
+    std::string out(want, '\0');
+    size_t got = 0;
+    while (got < want) {
+        const ssize_t n = pread(fd, &out[got], want - got, static_cast<off_t>(offset + got));
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    out.resize(got);
+    return out;
+}
+
+// /proc/<pid>/cmdline with spaces for the NULs between arguments. Anything
+// longer than the two limits together is cut in the middle, with a mark that
+// says how much is missing. The same command line always gives the same text.
+inline std::string read_proc_cmdline(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return std::string();
+    std::string out = read_file_at(fd, 0, kCmdlineHeadBytes + kCmdlineTailBytes + 1);
+    if (out.size() > kCmdlineHeadBytes + kCmdlineTailBytes) {
+        // procfs gives no size, so probe single bytes for the end instead of
+        // reading everything a process put there.
+        size_t least = out.size();
+        size_t most = 2 * least;
+        while (most < (size_t{1} << 30) && read_file_at(fd, most, 1).size() == 1) {
+            least = most + 1;
+            most *= 2;
+        }
+        while (least < most) {
+            const size_t mid = least + (most - least) / 2;
+            if (read_file_at(fd, mid, 1).size() == 1) least = mid + 1;
+            else most = mid;
+        }
+        const std::string tail = read_file_at(fd, least - kCmdlineTailBytes, kCmdlineTailBytes);
+        out.resize(kCmdlineHeadBytes);
+        out += " [... " + std::to_string(least - kCmdlineHeadBytes - kCmdlineTailBytes)
+             + " bytes left out ...] " + tail;
+    }
+    close(fd);
+    std::replace(out.begin(), out.end(), '\0', ' ');
+    return out;
+}
+#endif
 
 // =============================================================================
 // PROCESS SCANNER -- Platform-specific enumeration
@@ -329,6 +389,21 @@ public:
         return baseline_.size();
     }
 
+    // Name and parent PID from the text of /proc/<pid>/stat:
+    //   pid (comm) state ppid ...
+    // comm is any text the process chose, ')' and newlines included, so it
+    // ends at the last ')'. False when the text is not a stat line.
+    static bool parse_proc_stat(const std::string& stat, std::string& name, uint32_t& ppid) {
+        const auto lp = stat.find('(');
+        const auto rp = stat.rfind(')');
+        if (lp == std::string::npos || rp == std::string::npos || rp < lp) return false;
+        name = stat.substr(lp + 1, rp - lp - 1);
+        std::istringstream rest(stat.substr(rp + 1));
+        std::string state;
+        rest >> state >> ppid;
+        return true;
+    }
+
 private:
     ProcessMonitorConfig config_;
     mutable std::mutex mutex_;
@@ -416,17 +491,9 @@ private:
             {
                 std::ifstream f(proc_dir + "/stat");
                 if (f.is_open()) {
-                    std::string stat_line;
-                    std::getline(f, stat_line);
-                    // Format: pid (comm) state ppid ...
-                    auto lp = stat_line.find('(');
-                    auto rp = stat_line.rfind(')');
-                    if (lp != std::string::npos && rp != std::string::npos) {
-                        p.name = stat_line.substr(lp + 1, rp - lp - 1);
-                        std::istringstream rest(stat_line.substr(rp + 2));
-                        std::string state;
-                        rest >> state >> p.ppid;
-                    }
+                    std::string stat;
+                    std::getline(f, stat, '\0');  // all of it: the name can hold a newline
+                    parse_proc_stat(stat, p.name, p.ppid);
                 }
             }
 
@@ -441,22 +508,7 @@ private:
             }
 
             // Cmdline from /proc/[pid]/cmdline
-            if (config_.track_cmdline) {
-                std::ifstream f(proc_dir + "/cmdline", std::ios::binary);
-                if (f.is_open()) {
-                    std::string cmd;
-                    std::getline(f, cmd, '\0');
-                    // Replace null bytes with spaces
-                    std::string full;
-                    char c;
-                    f.seekg(0);
-                    while (f.get(c)) {
-                        full += (c == '\0') ? ' ' : c;
-                    }
-                    if (!full.empty()) p.cmdline = full;
-                    else p.cmdline = cmd;
-                }
-            }
+            if (config_.track_cmdline) p.cmdline = read_proc_cmdline(proc_dir + "/cmdline");
 
             // Memory from /proc/[pid]/status (VmRSS)
             {

@@ -15,20 +15,23 @@
 //   - SHA-256 file hashing via OpenSSL (from fim_common.h)
 //   - Snapshot comparison: detects adds, modifies, deletes
 //   - Configurable exclusion patterns (by extension, path prefix)
-//   - Max file size limit to avoid hashing huge files
+//   - Max file size limit: a larger file is reported without a hash
 //   - Thread-safe: snapshot stored with mutex for periodic scan thread
 // =============================================================================
 
 #include <string>
 #include <vector>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <chrono>
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
 
 #include "fim_common.h"
+#include "wire_parse.h"   // the most one message can hold
 
 namespace fs = std::filesystem;
 
@@ -46,8 +49,9 @@ struct FimScannerConfig {
     std::vector<std::string> exclude_prefixes;    // e.g. "/tmp/", "/proc/"
 
     // Limits
-    uint64_t max_file_size    = 100 * 1024 * 1024;  // 100MB -- skip larger files
+    uint64_t max_file_size    = 100 * 1024 * 1024;  // 100MB -- larger files are not hashed
     int      max_files        = 50000;                // Safety limit per scan
+    size_t   max_report_bytes = seahorse::wire::kMaxPayloadBytes;  // a snapshot goes out as one message
     int      max_depth        = 20;                   // Max directory recursion depth
     int      scan_interval_s  = 300;                  // Seconds between full scans
 };
@@ -64,31 +68,78 @@ public:
     // SCAN: Perform a full scan of all watch paths
     // =========================================================================
     // Returns a snapshot of all monitored files with their current hashes.
+    // Setting `stop` from another thread ends the scan between files and
+    // between read blocks; the snapshot is then incomplete and must not be
+    // used.
     // =========================================================================
-    std::vector<FimEntry> scan() {
-        std::vector<FimEntry> snapshot;
-        files_scanned_ = 0;
-        files_hashed_  = 0;
-        scan_errors_   = 0;
+    std::vector<FimEntry> scan(const std::atomic<bool>* stop = nullptr) {
+        stop_ = stop;
+        files_scanned_  = 0;
+        files_hashed_   = 0;
+        scan_errors_    = 0;
+        files_left_out_ = 0;
 
+        // Find the files first, then hash the chosen ones.
+        Selection sel;
+        sel.limit = static_cast<size_t>(std::max(config_.max_files, 0));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& e : baseline_) sel.previous[e.path] = false;
+        }
         for (const auto& watch_path : config_.watch_paths) {
+            if (stopped()) break;
             try {
                 fs::path p(watch_path);
                 if (!fs::exists(p)) continue;
 
                 if (fs::is_regular_file(p)) {
                     // Single file watch
-                    scan_file(p, snapshot);
+                    select_file(p, sel);
                 } else if (fs::is_directory(p)) {
                     // Recursive directory scan
-                    scan_directory(p, snapshot, 0);
+                    select_directory(p, sel, 0);
                 }
             } catch (const std::exception&) {
                 scan_errors_++;
             }
-
-            if (static_cast<int>(snapshot.size()) >= config_.max_files) break;
         }
+        // Dot directories come last and level by level. A cache or .git can hold
+        // more files than everything else together, and must not take the place
+        // of other files, nor of ~/.ssh.
+        while (!sel.dot_dirs.empty() && !stopped()) {
+            const auto next = std::move(sel.dot_dirs.front());
+            sel.dot_dirs.pop_front();
+            select_directory(next.first, sel, next.second, true);
+        }
+
+        // A file that was in the previous snapshot keeps its place. Were the
+        // first max_files of the walk taken instead, new files would push
+        // watched ones out, and those would be reported as deleted.
+        std::vector<std::string> chosen = std::move(sel.known);
+        if (chosen.size() > sel.limit) chosen.resize(sel.limit);
+        const size_t known = chosen.size();
+        for (const auto& path : sel.added) {
+            if (chosen.size() < sel.limit) chosen.push_back(path);
+            else ++sel.left_out;
+        }
+
+        // The message to the server is limited as well. New files leave a little
+        // room, so that known ones keep their place when an entry gets longer.
+        const size_t room = config_.max_report_bytes - std::min(config_.max_report_bytes, kReportFrameBytes);
+        size_t used = 0;
+        std::vector<FimEntry> snapshot;
+        for (size_t i = 0; i < chosen.size() && !stopped(); ++i) {
+            FimEntry entry;
+            if (!scan_file(chosen[i], entry)) continue;
+            const size_t bytes = report_bytes(entry);
+            if (used + bytes > (i < known ? room : room - room / 32)) {
+                sel.left_out += chosen.size() - i;
+                break;
+            }
+            used += bytes;
+            snapshot.push_back(std::move(entry));
+        }
+        files_left_out_ = sel.left_out;
 
         files_scanned_ = static_cast<int>(snapshot.size());
         return snapshot;
@@ -186,10 +237,25 @@ public:
     int files_scanned() const { return files_scanned_; }
     int files_hashed() const  { return files_hashed_; }
     int scan_errors() const   { return scan_errors_; }
+    // Files found but not in the snapshot, because it reached max_files or
+    // max_report_bytes.
+    size_t files_left_out() const { return files_left_out_; }
     const FimScannerConfig& config() const { return config_; }
 
+    // What an entry takes up in FimReport::serialize().
+    static size_t report_bytes(const FimEntry& e) {
+        return e.path.size() + e.sha256.size() + std::to_string(e.size_bytes).size()
+             + std::to_string(e.mtime_epoch).size() + 4;
+    }
+
 private:
+    // More than the first and the last line of a report need.
+    static constexpr size_t kReportFrameBytes = 100;
+
+    bool stopped() const { return stop_ && *stop_; }
+
     FimScannerConfig config_;
+    const std::atomic<bool>* stop_ = nullptr;
     mutable std::mutex mutex_;
     std::vector<FimEntry> baseline_;
     bool has_baseline_ = false;
@@ -197,88 +263,118 @@ private:
     std::atomic<int> files_scanned_{0};
     std::atomic<int> files_hashed_{0};
     std::atomic<int> scan_errors_{0};
+    std::atomic<size_t> files_left_out_{0};
+
+    // Files found by the walk. Paths are absolute, with '/' as separator.
+    struct Selection {
+        size_t limit = 0;
+        std::map<std::string, bool> previous;  // last snapshot; true once found again
+        std::vector<std::string> known;        // found again
+        std::vector<std::string> added;        // new, at most `limit`
+        std::set<std::string> added_paths;     // the same: watch paths can overlap
+        std::deque<std::pair<fs::path, int>> dot_dirs;  // still to walk, with their depth
+        size_t left_out = 0;
+    };
 
     // -------------------------------------------------------------------------
-    // SCAN A SINGLE FILE
+    // SELECT A SINGLE FILE
     // -------------------------------------------------------------------------
-    void scan_file(const fs::path& filepath, std::vector<FimEntry>& snapshot) {
+    void select_file(const fs::path& filepath, Selection& sel) {
+        // Check exclusions
+        std::string ext = filepath.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), seahorse_ascii_tolower);
+        for (const auto& excl : config_.exclude_extensions) {
+            if (ext == excl) return;
+        }
+
+        std::string abs_path = fs::absolute(filepath).string();
+        // Normalize path separators
+        std::replace(abs_path.begin(), abs_path.end(), '\\', '/');
+
+        for (const auto& prefix : config_.exclude_prefixes) {
+            if (abs_path.find(prefix) == 0) return;
+        }
+
+        const auto prev = sel.previous.find(abs_path);
+        if (prev != sel.previous.end()) {
+            if (!prev->second) sel.known.push_back(abs_path);
+            prev->second = true;
+        } else if (sel.added_paths.count(abs_path) == 0) {
+            if (sel.added.size() < sel.limit) {
+                sel.added_paths.insert(abs_path);
+                sel.added.push_back(std::move(abs_path));
+            } else {
+                ++sel.left_out;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // SCAN A SINGLE FILE. False when there is nothing to report.
+    // -------------------------------------------------------------------------
+    bool scan_file(const std::string& path, FimEntry& entry) {
         try {
-            if (!fs::is_regular_file(filepath)) return;
-            if (static_cast<int>(snapshot.size()) >= config_.max_files) return;
-
-            // Check exclusions
-            std::string ext = filepath.extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), seahorse_ascii_tolower);
-            for (const auto& excl : config_.exclude_extensions) {
-                if (ext == excl) return;
-            }
-
-            std::string abs_path = fs::absolute(filepath).string();
-            // Normalize path separators
-            std::replace(abs_path.begin(), abs_path.end(), '\\', '/');
-
-            for (const auto& prefix : config_.exclude_prefixes) {
-                if (abs_path.find(prefix) == 0) return;
-            }
+            const fs::path filepath(path);
+            if (!fs::is_regular_file(filepath)) return false;
 
             // Get modification time (one stat call before hashing)
             auto ftime = fs::last_write_time(filepath);
             auto duration = ftime.time_since_epoch();
             auto seconds = std::chrono::duration_cast<std::chrono::seconds>(duration);
-            int64_t mtime = seconds.count();
 
-            // Pre-flight size check (cheap) -- skip oversized files before opening
-            auto fsize = fs::file_size(filepath);
-            if (fsize > config_.max_file_size) return;
+            entry.path        = path;
+            entry.mtime_epoch = seconds.count();
 
-            // Hash + measure in a single pass. If the file grew beyond
-            // max_file_size between the pre-flight check and the read, hash
-            // returns empty and the entry is dropped.
-            uint64_t actual_size = 0;
-            std::string hash = sha256_file(abs_path, config_.max_file_size, &actual_size);
-            if (hash.empty()) {
-                scan_errors_++;
-                return;
+            // A file above max_file_size is reported without a hash. Left out,
+            // one that has grown past the limit would look deleted.
+            entry.size_bytes = fs::file_size(filepath);
+            if (entry.size_bytes <= config_.max_file_size) {
+                // Hash + measure in a single pass.
+                uint64_t actual_size = 0;
+                entry.sha256 = sha256_file(path, config_.max_file_size, &actual_size, stop_);
+                if (!entry.sha256.empty()) {
+                    files_hashed_++;
+                    entry.size_bytes = actual_size;  // Use actually-read size, not pre-flight
+                } else {
+                    // Unreadable or gone, unless it outgrew the limit meanwhile.
+                    entry.size_bytes = fs::file_size(filepath);
+                    if (entry.size_bytes <= config_.max_file_size) {
+                        scan_errors_++;
+                        return false;
+                    }
+                }
             }
-
-            files_hashed_++;
-
-            FimEntry entry;
-            entry.path        = abs_path;
-            entry.sha256      = hash;
-            entry.size_bytes  = actual_size;  // Use actually-read size, not pre-flight
-            entry.mtime_epoch = mtime;
-            snapshot.push_back(std::move(entry));
+            return true;
 
         } catch (...) {
             scan_errors_++;
+            return false;
         }
     }
 
     // -------------------------------------------------------------------------
-    // SCAN A DIRECTORY RECURSIVELY
+    // WALK A DIRECTORY RECURSIVELY. Dot directories, and everything below one,
+    // are put off.
     // -------------------------------------------------------------------------
-    void scan_directory(const fs::path& dir, std::vector<FimEntry>& snapshot, int depth) {
+    void select_directory(const fs::path& dir, Selection& sel, int depth, bool in_dot_dir = false) {
         if (depth >= config_.max_depth) return;
-        if (static_cast<int>(snapshot.size()) >= config_.max_files) return;
 
         try {
             for (const auto& entry : fs::directory_iterator(dir,
                     fs::directory_options::skip_permission_denied)) {
-                if (static_cast<int>(snapshot.size()) >= config_.max_files) return;
+                if (stopped()) return;
 
                 try {
                     if (entry.is_regular_file()) {
-                        scan_file(entry.path(), snapshot);
+                        select_file(entry.path(), sel);
                     } else if (entry.is_directory()) {
                         // Skip symlinks to prevent infinite loops
                         if (entry.is_symlink()) continue;
 
-                        std::string dir_name = entry.path().filename().string();
-                        // Skip hidden directories
-                        if (!dir_name.empty() && dir_name[0] == '.') continue;
-
-                        scan_directory(entry.path(), snapshot, depth + 1);
+                        if (in_dot_dir || entry.path().filename().string().front() == '.')
+                            sel.dot_dirs.emplace_back(entry.path(), depth + 1);
+                        else
+                            select_directory(entry.path(), sel, depth + 1);
                     }
                 } catch (...) {
                     scan_errors_++;

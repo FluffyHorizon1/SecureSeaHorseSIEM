@@ -20,8 +20,8 @@ agent scrape missed most Windows logons. That is no longer true; see §1 and
 
 | Source | What is collected | Path |
 |---|---|---|
-| Agent auth-log collection (Windows) | Security channel Event IDs 4624 / 4625 / 4634 / 4648 / 4672 / 4740 by EventID XPath (not Level), up to `auth_log_max_events_per_cycle` (default 32) and `auth_log_max_bytes_per_cycle` per cycle, with an Evt bookmark so events are not re-sent. The first run only sets the bookmark; no history is back-filled. Sent as `MSG_LOG_BATCH` (0x0C), **HMAC/v2 only**. The last record is also rendered into the 512-byte `raw_log_chunk` preview. | `client/src/client.cpp` (`scrape_logs`, `send_log_batch`), `client/src/win_event_log.h`, `client/src/log_batch.h` |
-| Agent auth-log collection (Linux) | `/var/log/auth.log` and/or `/var/log/secure` (each if present) plus the first existing of `/var/log/syslog`, `/var/log/messages`, with inode + offset tracking and rotation handling. First run baselines to end-of-file. Same `MSG_LOG_BATCH` path and 512-byte preview. | `client/src/client.cpp` (`scrape_logs`), `client/src/log_tail.h` |
+| Agent auth-log collection (Windows) | Security channel Event IDs 4624 / 4625 / 4634 / 4648 / 4672 / 4740 by EventID XPath (not Level), up to `auth_log_max_events_per_cycle` (default 32) and `auth_log_max_bytes_per_cycle` per cycle (the rest follows in later cycles), with an Evt bookmark that is saved once the server has confirmed the events; after a lost connection some can arrive twice. The first run only sets the bookmark; no history is back-filled. Sent as `MSG_LOG_BATCH` (0x0C), **HMAC/v2 only**. The last record is also rendered into the 512-byte `raw_log_chunk` preview. | `client/src/client.cpp` (`scrape_logs`, `send_log_batches`), `client/src/win_event_log.h`, `client/src/log_batch.h` |
+| Agent auth-log collection (Linux) | `/var/log/auth.log` and/or `/var/log/secure` (each if present) plus the first existing of `/var/log/syslog`, `/var/log/messages`, with inode + offset tracking and rotation handling. Offsets are saved once the server has confirmed the lines; after a lost connection some can arrive twice. First run baselines to end-of-file. Every new line is sent, up to `auth_log_max_bytes_per_cycle` of text per file and cycle and in as many messages as needed; the rest follows in later cycles. Same `MSG_LOG_BATCH` path and 512-byte preview. | `client/src/client.cpp` (`scrape_logs`), `client/src/log_tail.h`, `client/src/log_collect.h` |
 | Agent metrics | CPU, RAM, disk, net counters on the same telemetry report | `client/src/client.cpp` |
 | Process / connection / session / software / FIM reports | Separate wire messages, deserialized on the server | `server/src/process_monitor.h`, `connection_inventory.h`, `session_tracker.h`, `software_inventory.h`, `fim_common.h`; dispatch in `server/src/server.cpp` |
 
@@ -202,7 +202,9 @@ user are accepted by the API but reserved and unused.
 `server/src/fim_monitor.h` (`FimMonitor::process`): compares successive
 agent FIM reports and emits add/modify/delete alerts, with path-based
 severity and MITRE tags in the same file. First report is a baseline, not
-an alert. Data source: agent FIM reports, not the log chunk.
+an alert. Data source: agent FIM reports, not the log chunk. Dot directories
+are included. A file above `fim_max_file_size` has no hash, so changes to it
+are not detected.
 
 ### 2.8 Suspicious processes and connections
 

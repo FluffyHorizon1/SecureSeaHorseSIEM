@@ -24,15 +24,23 @@
 #include <fstream>
 #include <algorithm>
 #include <iomanip>
+#include <atomic>
 
 #include <openssl/evp.h>
+
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 // =============================================================================
 // FIM ENTRY -- Hash record for a single file
 // =============================================================================
 struct FimEntry {
     std::string path;          // Absolute file path
-    std::string sha256;        // Hex-encoded SHA-256 hash (64 chars)
+    std::string sha256;        // Hex-encoded SHA-256 hash (64 chars); empty when too large to hash
     uint64_t    size_bytes  = 0;  // File size in bytes
     int64_t     mtime_epoch = 0;  // Last modification time (Unix epoch seconds)
 
@@ -81,9 +89,9 @@ struct FimChange {
 //   Terminator:   FIM_END
 // =============================================================================
 // Entry limit for FimReport::deserialize(): the agent's default fim_max_files
-// (client.conf). Every entry the agent writes carries a 64-character hash, so
-// a snapshot of that many files does not fit in one frame anyway; a report
-// with more entries is rejected.
+// (client.conf). Nearly every entry carries a 64-character hash (a file above
+// fim_max_file_size has an empty one), so a snapshot of that many files does
+// not fit in one frame anyway; a report with more entries is rejected.
 inline constexpr size_t kFimReportMaxEntries = 50000;
 
 struct FimReport {
@@ -173,12 +181,42 @@ private:
 // the file grew beyond the bound. This eliminates the TOCTOU race where a
 // fs::file_size() check and a subsequent open() could observe different files.
 // On success, actual_size_out receives the exact streamed byte count.
+//
+// Only regular files are hashed. The caller has checked that, but whoever can
+// write to the directory can put a FIFO or a device there before the open, and
+// a plain open of a FIFO waits for a writer that never comes. O_NONBLOCK
+// opens it at once and fstat() then turns it away.
+//
+// Setting `stop` from another thread ends the hash at the next block; the
+// result is "".
 // =============================================================================
 inline std::string sha256_file(const std::string& filepath,
                                uint64_t max_bytes = 0,
-                               uint64_t* actual_size_out = nullptr) {
+                               uint64_t* actual_size_out = nullptr,
+                               const std::atomic<bool>* stop = nullptr) {
+#ifdef _WIN32
     std::ifstream file(filepath, std::ios::binary);
     if (!file.is_open()) return "";
+    // Bytes read, 0 at the end, negative on an error.
+    auto read_block = [&file](char* out, size_t size) -> long long {
+        file.read(out, static_cast<std::streamsize>(size));
+        if (file.bad()) return -1;
+        return static_cast<long long>(file.gcount());
+    };
+#else
+    struct Descriptor {
+        int fd;
+        ~Descriptor() { if (fd >= 0) close(fd); }
+    };
+    const Descriptor file{ open(filepath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC) };
+    struct stat st {};
+    if (file.fd < 0 || fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return "";
+    auto read_block = [&file](char* out, size_t size) -> long long {
+        ssize_t n = 0;
+        do { n = read(file.fd, out, size); } while (n < 0 && errno == EINTR);
+        return static_cast<long long>(n);
+    };
+#endif
 
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     if (!ctx) return "";
@@ -190,8 +228,14 @@ inline std::string sha256_file(const std::string& filepath,
 
     char buf[8192];
     uint64_t total = 0;
-    while (file.read(buf, sizeof(buf)) || file.gcount() > 0) {
-        auto chunk = static_cast<size_t>(file.gcount());
+    for (;;) {
+        const long long got = read_block(buf, sizeof(buf));
+        if (got == 0) break;
+        if (got < 0 || (stop && *stop)) {
+            EVP_MD_CTX_free(ctx);
+            return "";
+        }
+        const size_t chunk = static_cast<size_t>(got);
         total += chunk;
         // Enforce size bound on the fly so we never hash a file that was
         // enlarged between probe and hash.

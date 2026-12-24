@@ -11,9 +11,11 @@ int main() {
 #else
 #include "log_tail.h"
 
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static void write_file(const std::string& path, const std::string& body, bool append = false) {
@@ -78,6 +80,88 @@ int main() {
     auto r6 = t.read_new(log, 65536);
     CHECK(r6.rotated);
     CHECK(r6.data.find("x") != std::string::npos);
+
+    // A line that is still being written waits for its end; what is already
+    // complete goes out.
+    {
+        const std::string p = (dir / "partial.log").string();
+        write_file(p, "");
+        LogTailTracker t3((dir / "partial.state").string());
+        t3.commit(t3.read_new(p, 65536).cursor);
+        write_file(p, "whole\nFailed password for al", true);
+        auto a = t3.read_new(p, 65536);
+        CHECK(a.data == "whole\n");
+        t3.commit(a.cursor);
+        CHECK(t3.read_new(p, 65536).data.empty());
+        write_file(p, "ice from 192.0.2.1\n", true);
+        auto b = t3.read_new(p, 65536);
+        CHECK(b.data == "Failed password for alice from 192.0.2.1\n");
+        t3.commit(b.cursor);
+    }
+
+    // A line longer than one read does not stop the tail, and small reads
+    // lose nothing.
+    {
+        const std::string p = (dir / "long.log").string();
+        write_file(p, "");
+        LogTailTracker t3((dir / "long.state").string());
+        t3.commit(t3.read_new(p, 100).cursor);
+        const std::string body = "before\n" + std::string(450, 'x') + "\nafter 1\nafter 2\n";
+        write_file(p, body, true);
+        std::string seen;
+        for (int i = 0; i < 20; ++i) {
+            auto r = t3.read_new(p, 100);
+            CHECK(r.data.size() <= 100);
+            seen += r.data;
+            t3.commit(r.cursor);
+        }
+        CHECK(seen == body);
+    }
+
+    // More left in the rotated file than one read holds: all of it arrives,
+    // then the new file's lines. The rotated file's last line has no newline.
+    {
+        const std::string p = (dir / "burst.log").string();
+        write_file(p, "");
+        LogTailTracker t3((dir / "burst.state").string());
+        t3.commit(t3.read_new(p, 100).cursor);
+        std::string old_body;
+        for (int i = 0; i < 40; ++i) old_body += "old line " + std::to_string(i) + "\n";
+        write_file(p, old_body + "cut off", true);
+        std::filesystem::rename(p, p + ".1");
+        write_file(p, "new line\n");
+        std::string seen;
+        for (int i = 0; i < 20; ++i) {
+            auto r = t3.read_new(p, 100);
+            seen += r.data;
+            t3.commit(r.cursor);
+        }
+        CHECK(seen == old_body + "cut off\nnew line\n");
+    }
+
+    // The disk is full while a position is saved: the last one that was saved
+    // stays, so a restart repeats a line and loses none.
+    {
+        const std::string p = (dir / "full.log").string();
+        const std::string full_state = (dir / "full.state").string();
+        write_file(p, "");
+        LogTailTracker before(full_state);
+        before.commit(before.read_new(p, 100).cursor);
+        write_file(p, "one line\n", true);
+        const auto r = before.read_new(p, 100);
+        CHECK(r.data == "one line\n");
+        rlimit usual{};
+        CHECK(getrlimit(RLIMIT_FSIZE, &usual) == 0);
+        rlimit none = usual;
+        none.rlim_cur = 0;
+        std::signal(SIGXFSZ, SIG_IGN);
+        CHECK(setrlimit(RLIMIT_FSIZE, &none) == 0);
+        before.commit(r.cursor);
+        CHECK(setrlimit(RLIMIT_FSIZE, &usual) == 0);
+        LogTailTracker after(full_state);
+        CHECK(after.read_new(p, 100).data == "one line\n");
+        CHECK(!std::filesystem::exists(full_state + ".new"));
+    }
 
     auto lines = split_log_lines("a\n\nb\r\nc\n");
     CHECK(lines.size() == 3);
