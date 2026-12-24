@@ -284,7 +284,7 @@ has turned them on and checked them.
   `server/src/sigma_ingest.h` and `process_report`. `server.cpp` reads
   `sigma_enabled` (default false) and `sigma_rules_dir`.
 - When enabled, hits go to `AlertEngine::raise_sigma` (rule id, title, level)
-  and to `security_events` when Postgres is up.
+  and to `security_events`.
 - It evaluates `raw_log_chunk` only (the 512-byte preview). It never sees the
   full `MSG_LOG_BATCH` records.
 - Keyword-style rules can match the raw log line. Field-map rules

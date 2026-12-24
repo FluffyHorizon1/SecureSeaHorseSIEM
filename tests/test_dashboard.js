@@ -147,6 +147,20 @@ async function main() {
     check(p.elements['conn-text'].textContent !== 'Connected', 'db_connected false: says so');
     check(p.elements['stats-row'].innerHTML.includes('<div class="value">4</div>'),
           'db_connected false: the last totals stay');
+    // Rows that waited are being stored: the lists are not up to date yet.
+    p.answers.stats = [200, { ...STATS, db_rows_queued: 1234, db_queue_oldest_s: 95 }];
+    await p.refresh();
+    check(p.elements['conn-dot'].className === 'dot yellow', 'rows waiting: yellow');
+    check(p.elements['conn-text'].textContent.includes('1234 rows waiting'), 'rows waiting: says how many');
+    p.answers.stats = [200, { ...STATS, db_rows_queued: 1, db_queue_oldest_s: 11 }];
+    await p.refresh();
+    check(p.elements['conn-dot'].className === 'dot yellow', 'one row waiting for 11 seconds: yellow');
+    p.answers.stats = [200, { ...STATS, db_rows_queued: 5000, db_queue_oldest_s: 1 }];
+    await p.refresh();
+    check(p.elements['conn-dot'].className === 'dot green', 'rows on their way: green');
+    p.answers.stats = [200, { ...STATS, db_connected: false, db_rows_queued: 1234, db_queue_oldest_s: 95 }];
+    await p.refresh();
+    check(p.elements['conn-dot'].className === 'dot red', 'rows waiting and no database: red');
     // db_enabled = false: the server leaves the field out.
     const { db_connected, ...csvOnly } = STATS;
     check(db_connected === true, 'fixture');

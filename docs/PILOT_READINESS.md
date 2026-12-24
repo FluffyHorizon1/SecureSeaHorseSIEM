@@ -72,7 +72,7 @@ recommended). For a managed pilot also require:
   until stated otherwise.
 - OpenSSL 3.0+ (the build rejects older releases) and CMake 3.15+ if we build from source.
 - **PostgreSQL 14+ (16 recommended), required for a managed pilot** even
-  though the binary can run with the CSV fallback. The CSV path is a
+  though the binary can run without it. Telemetry as CSV is a
   development convenience, not a hosted-service store.
 - A dedicated non-root service user (the Linux installer creates `seahorse`).
 - Config, certificates, and the Postgres password file at mode `600`.

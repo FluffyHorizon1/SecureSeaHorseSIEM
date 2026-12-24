@@ -238,7 +238,7 @@ inline void print_server_usage(const char* prog) {
               << "\nPhase 1 -- Thread Pool:\n"
               << "  pool_min / pool_max / pool_idle_timeout_s\n"
               << "\nPhase 2 -- Data Intelligence:\n"
-              << "  db_enabled / db_host / db_port / db_name / db_user / db_pass\n"
+              << "  db_enabled / db_host / db_port / db_name / db_user / db_pass / db_queue_mb\n"
               << "  rules_file             Path to regex rules (default: rules.conf)\n"
               << "  alert_enabled / alert_log\n"
               << "\nAgent identity:\n"

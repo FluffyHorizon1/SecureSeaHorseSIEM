@@ -228,8 +228,11 @@ async function refresh(){
       eb.innerHTML=events.map(e=>`<tr><td>${esc(fmtTime(e.timestamp_ms))}</td><td>${esc(e.device_id)}</td><td>${esc(e.rule_name)}</td><td class="${sevClass(e.severity)}">${esc(e.severity)}</td><td title="${esc(e.matched_text)}">${esc((e.matched_text||'').substring(0,50))}</td></tr>`).join('');
     } else eb.innerHTML='<tr><td colspan="5" class="empty">No security events</td></tr>';
 
-    document.getElementById('conn-dot').className=dbDown?'dot red':'dot green';
-    document.getElementById('conn-text').textContent=dbDown?'Database not connected':'Connected';
+    // After an outage the lists above end where the database has got to.
+    const behind=!dbDown&&(stats.db_queue_oldest_s||0)>10;
+    document.getElementById('conn-dot').className=dbDown?'dot red':behind?'dot yellow':'dot green';
+    document.getElementById('conn-text').textContent=dbDown?'Database not connected'
+      :behind?`Database behind, ${stats.db_rows_queued||0} rows waiting`:'Connected';
     document.getElementById('refresh-text').textContent='Updated '+new Date().toLocaleTimeString();
   }catch(err){
     // A late answer to a request sent before signing in again.

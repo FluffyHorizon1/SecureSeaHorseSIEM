@@ -1619,13 +1619,23 @@ int main(int argc, char* argv[]) {
         db_cfg.dbname   = conf.get("db_name", "seahorse");
         db_cfg.user     = conf.get("db_user", "seahorse");
         db_cfg.password = conf.get("db_pass", "");
+        const std::string queue_mb = conf.get("db_queue_mb", "64");
+        const bool queue_ok = read_queue_mb(queue_mb, db_cfg.queue_bytes);
+        const std::string queue_text = std::to_string(db_cfg.queue_bytes / (1024 * 1024)) + " MB";
+        if (db_cfg.enabled && !queue_ok)
+            logger->log(AsyncLogger::ERROR_LOG, "db_queue_mb must be a whole number from 1 to 4096 "
+                        "without a unit, not \"" + queue_mb + "\". Using " + queue_text + ".");
         pg_store = std::make_unique<PgStore>(db_cfg, logger.get());
-        if (db_cfg.enabled)
+        if (db_cfg.enabled) {
             logger->log(AsyncLogger::INFO, pg_store->is_connected()
                 ? "PostgreSQL: connected to " + db_cfg.host + ":" + db_cfg.port + "/" + db_cfg.dbname
-                : "PostgreSQL: connection failed -- CSV fallback only.");
-        else
+                : "PostgreSQL: connection failed -- rows wait in memory until it can be reached. "
+                  "Set db_enabled = false if there is none.");
+            logger->log(AsyncLogger::INFO, "PostgreSQL: up to " + queue_text
+                + " of memory for rows that wait (db_queue_mb)");
+        } else {
             logger->log(AsyncLogger::INFO, "PostgreSQL: disabled.");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2086,13 +2096,16 @@ int main(int argc, char* argv[]) {
                 j.kv_int("uptime_hours", uptime_s / 3600);
                 j.kv_int("uptime_seconds", uptime_s);
                 if (pg_store) {
-                    // Asked first: this is also what connects, and creates the tables,
-                    // when the database came up late and no agent reports yet.
-                    const bool connected = pg_store->is_connected();
-                    // After the first count the database did not answer, the rest
-                    // are not asked for: each could take the full time limit.
+                    const PgStore::Backlog waiting = pg_store->backlog();
+                    // Nothing is asked for while the database does not answer, nor
+                    // after the first count it did not answer: each could take the
+                    // full time limit, and a monitor would see no answer at all.
                     int64_t n = 0;
-                    bool counted = pg_store->count_online_devices(n);
+                    bool counted = pg_store->is_connected() && pg_store->count_online_devices(n);
+                    // While rows wait, the telemetry of the last minutes is not in
+                    // the database yet. The fleet manager has seen it.
+                    if ((!counted || waiting.oldest_s > 5) && fleet_mgr)
+                        n = (std::max)(n, static_cast<int64_t>(fleet_mgr->get_summary().online));
                     j.kv_int("devices_online", n);
                     const auto count_rows = [&](const char* key, const char* table) {
                         n = 0;
@@ -2104,8 +2117,11 @@ int main(int argc, char* argv[]) {
                     count_rows("total_ioc_hits", "ioc_matches");
                     count_rows("total_fim_changes", "fim_events");
                     if (pg_store->enabled()) {
-                        j.kv_bool("db_connected", connected && counted);
+                        j.kv_bool("db_connected", counted);
                         j.kv_int("db_rows_lost", static_cast<int64_t>(pg_store->rows_lost()));
+                        j.kv_int("db_rows_queued", static_cast<int64_t>(waiting.rows));
+                        j.kv_int("db_queue_used_pct", waiting.percent);
+                        j.kv_int("db_queue_oldest_s", waiting.oldest_s);
                     }
                 } else {
                     j.kv_int("devices_online", 0);
@@ -2350,7 +2366,8 @@ int main(int argc, char* argv[]) {
             // `id` may also be a JSON number. GET /api/alerts emits id as a
             // number, and echoing that number back still labels the row.
             rest_server->post("/api/alerts/disposition", [](const HttpRequest& req) {
-                if (!pg_store) return HttpResponse::error(503, "DB disabled");
+                if (!pg_store || !pg_store->enabled())
+                    return HttpResponse::error(503, "no database is configured (db_enabled)");
                 // Phase 31: labeling requires analyst+ when RBAC is enabled.
                 if (!rbac_require(req, Role::ANALYST))
                     return HttpResponse::error(403, "analyst role required");
@@ -2363,9 +2380,7 @@ int main(int argc, char* argv[]) {
                 if (!PgStore::is_valid_disposition(disp))
                     return HttpResponse::error(400,
                         "disposition must be one of: unset, true_positive, false_positive, benign");
-                if (!pg_store->set_alert_disposition(id, disp, analyst))
-                    return HttpResponse::error(404, "alert not found or update failed");
-                return HttpResponse::json("{\"ok\":true}");
+                return label_response(pg_store->set_alert_disposition(id, disp, analyst));
             });
 
             // --- Phase 24/34: ML anomalies (filtered threat_detections) ---
@@ -2513,9 +2528,16 @@ int main(int argc, char* argv[]) {
     {
         DynamicThreadPool pool(pool_cfg);
 
-        std::thread diagnostics([&pool]() {
+        // Woken when the server stops: rows that wait for the database are only
+        // in memory, and systemd kills a server that takes too long.
+        std::mutex wake_mutex;
+        std::condition_variable wake;
+        std::thread diagnostics([&]() {
             while (g_running) {
-                std::this_thread::sleep_for(std::chrono::seconds(30));
+                {
+                    std::unique_lock<std::mutex> lock(wake_mutex);
+                    wake.wait_for(lock, std::chrono::seconds(30), [] { return !g_running.load(); });
+                }
                 if (!g_running) break;
 
                 // Phase 5: Check for feed file updates
@@ -2557,7 +2579,12 @@ int main(int argc, char* argv[]) {
                 if (net_inspector) ss << " | NetInsp: " << net_inspector->total_findings() << " findings";
                 if (correlator) ss << " | Corr: " << correlator->active_incidents() << " active, "
                                    << correlator->total_incidents() << " total";
-                if (pg_store) ss << " | DB: " << (pg_store->is_connected() ? "up" : "down");
+                if (pg_store) {
+                    ss << " | DB: " << (pg_store->is_connected() ? "up" : "down");
+                    if (pg_store->enabled())
+                        ss << ", " << pg_store->backlog().rows << " waiting, "
+                           << pg_store->rows_lost() << " lost";
+                }
                 logger->log(AsyncLogger::INFO, ss.str());
             }
         });
@@ -2662,7 +2689,15 @@ int main(int argc, char* argv[]) {
         }
 
         logger->log(AsyncLogger::INFO, "Shutdown signal received.");
-        g_running = false;
+        { std::lock_guard<std::mutex> lock(wake_mutex); g_running = false; }
+        wake.notify_all();
+        if (pg_store) pg_store->hurry();
+        if (pg_store) {
+            const size_t waiting = pg_store->backlog().rows;
+            if (waiting)
+                logger->log(AsyncLogger::WARN, std::to_string(waiting) + " rows are waiting for the "
+                    "database. They are stored now if it takes them, and lost otherwise.");
+        }
         if (g_syslog) g_syslog->stop();
         if (diagnostics.joinable()) diagnostics.join();
     }

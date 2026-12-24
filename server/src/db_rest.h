@@ -25,4 +25,12 @@ inline HttpResponse hunt_response(const DbQueryResult& r) {
     return db_response(r);
 }
 
+// "There is no such alert" and "ask again later" are two things: a script that
+// labels alerts drops a label for the first one only.
+inline HttpResponse label_response(PgStore::LabelResult r) {
+    if (r == PgStore::LabelResult::Done) return HttpResponse::json("{\"ok\":true}");
+    if (r == PgStore::LabelResult::NoSuchAlert) return HttpResponse::error(404, "alert not found");
+    return HttpResponse::error(503, "database unavailable or query failed; see the server log");
+}
+
 #endif

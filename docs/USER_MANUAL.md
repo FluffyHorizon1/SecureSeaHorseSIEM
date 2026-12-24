@@ -475,12 +475,13 @@ contain a `#`.
 
 | Key | Default | Description |
 |---|---|---|
-| `db_enabled` | `true` | Enable PostgreSQL persistence (falls back to CSV) |
+| `db_enabled` | `true` | Enable PostgreSQL persistence (§10) |
 | `db_host` | `127.0.0.1` | Database host |
 | `db_port` | `5432` | Database port |
 | `db_name` | `seahorse` | Database name |
 | `db_user` | `seahorse` | Database user |
 | `db_pass` | _(empty)_ | Database password |
+| `db_queue_mb` | `64` | Memory in megabytes, from 1 to 4096, for rows that wait while the database cannot take them (§10) |
 
 #### Phase 4: Traffic Classification
 
@@ -987,11 +988,11 @@ Authorization: Bearer your-secret-token-here
 |---|---|
 | `400` | The request is not valid |
 | `401`, `403` | Token missing, wrong or expired; role not sufficient |
-| `503` | The endpoint reads from the database (`/api/threats`, `/api/ioc`, `/api/fim`, `/api/events`, `/api/alerts`, `/api/anomalies`, `/api/hunt`) and the database is unreachable or the query failed. The reason is in the server log. An empty list `[]` with `200` means that there is nothing to show |
+| `503` | The endpoint reads from the database (`/api/threats`, `/api/ioc`, `/api/fim`, `/api/events`, `/api/alerts`, `/api/alerts/disposition`, `/api/anomalies`, `/api/hunt`) and the database is unreachable or the query failed. The reason is in the server log. An empty list `[]` with `200` means that there is nothing to show |
 
 The server handles at most 64 API connections at a time and closes further ones without an answer. A request has to arrive completely within 10 seconds, and a client that takes no data for 10 seconds, or needs more than a minute for the answer, is disconnected. These limits are fixed.
 
-Without a configured database (`db_enabled = false`) these endpoints answer `200` with `[]`, and `/api/hunt` with the SQL it would have run.
+Without a configured database (`db_enabled = false`) these endpoints answer `200` with `[]`, `/api/hunt` with the SQL it would have run, and `/api/alerts/disposition` with `503`.
 
 **Example usage with curl:**
 
@@ -1027,6 +1028,8 @@ A hunt starts with `search` and a source, followed by any of these stages, separ
 | `ioc` | `device_id`, `timestamp_ms`, `machine_ip`, `ioc_type`, `ioc_value`, `severity`, `feed_source`, `matched_in`, `mitre_id`, `description`, `tags`, `received_at` |
 | `fim` | `device_id`, `timestamp_ms`, `machine_ip`, `change_type`, `file_path`, `old_hash`, `new_hash`, `severity`, `mitre_id`, `description`, `received_at` |
 
+`received_at` is the time at which the server received the row, on the clock of the database, also when the row had to wait and was stored later (§10).
+
 The comparisons are `=`, `!=`, `>`, `<`, `>=`, `<=` and `~` (contains, text fields only). `device_id` and `timestamp_ms` take whole numbers and `confidence` a number. Within one `where`, `AND` binds more tightly than `OR`; several `where` stages must all hold, so `where A OR B | where C` means (A or B) and C. `stats count by` returns the largest groups first. A result that was cut at the limit is not marked as such. A hunt that does not parse, or that PostgreSQL refuses, is answered with `400`; for the latter the server log has the reason. Correlated incidents are not in the database: use `/api/correlations`. The login audit trail is the file set in `rbac_audit_log`.
 
 **Stats response fields:**
@@ -1051,11 +1054,14 @@ The comparisons are `=`, `!=`, `>`, `<`, `>=`, `<=` and `~` (contains, text fiel
   "corr_active": 1,
   "api_requests": 342,
   "db_connected": true,
-  "db_rows_lost": 0
+  "db_rows_lost": 0,
+  "db_rows_queued": 0,
+  "db_queue_used_pct": 0,
+  "db_queue_oldest_s": 0
 }
 ```
 
-`/api/stats` always answers `200`. `db_connected` is `false` when the database is not reachable or did not answer; the figures that come from it (`devices_online`, `total_threats`, `total_events`, `total_ioc_hits`, `total_fim_changes`) are then `0`. `db_rows_lost` counts the rows it did not take since the server started. Both fields are absent with `db_enabled = false`.
+`/api/stats` always answers `200`. `db_connected` is `false` when the database is not reachable or did not answer; the figures that come from it (`total_threats`, `total_events`, `total_ioc_hits`, `total_fim_changes`) are then `0`, and `devices_online` comes from the fleet manager. `db_rows_queued` counts the rows that wait to be stored, `db_queue_used_pct` says how much of `db_queue_mb` they take up, and `db_queue_oldest_s` how long the oldest has waited; while that is more than a few seconds, the figures and lists that come from the database lag behind. `db_rows_lost` counts the rows that will never be stored, since the server started. The five `db_` fields are absent with `db_enabled = false`.
 
 ---
 
@@ -1074,8 +1080,9 @@ The dashboard displays:
 The dashboard auto-refreshes every 15 seconds. A status indicator in the top-right shows connection health:
 
 - **Green, "Connected"** -- the figures are current.
+- **Yellow, "Database behind"** -- rows wait to be stored: after an outage, or because the database is too slow or one table cannot be written to. The tables end where it has got to (see Section 10).
 - **Red, "Connection lost"** -- the server did not answer. The tables keep what was last received; the time of the last update is next to the indicator.
-- **Red, "Database not connected"** -- the server answers, but could not read from its database, or reports a problem with it: new detections may not be stored (see Section 10). The cards in the top row keep their last figures.
+- **Red, "Database not connected"** -- the server answers, but could not read from its database, or reports a problem with it: new detections wait in the memory of the server (see Section 10). The cards in the top row keep their last figures.
 
 When the token is no longer accepted, for example because an RBAC login token has expired, the login box appears again.
 
@@ -1083,7 +1090,7 @@ When the token is no longer accepted, for example because an RBAC login token ha
 
 ## 10. Database Setup (PostgreSQL)
 
-PostgreSQL is optional but recommended for production. Without it, the server operates in CSV-only mode.
+PostgreSQL is optional but recommended for production. Without it (`db_enabled = false`), telemetry goes to the CSV file (`csv_output`), detections go to the server log and `alerts.log`, and the API lists and the dashboard tables stay empty.
 
 **Setup:**
 
@@ -1106,26 +1113,50 @@ db_pass = your-password
 
 The shipped file already has all of these except the password. Restart the
 server. The log says `PostgreSQL: connected to ...`, or `PostgreSQL: connection
-failed -- CSV fallback only.` To run without a database on purpose, set
-`db_enabled = false`.
+failed -- rows wait in memory until it can be reached. Set db_enabled = false if
+there is none.` Otherwise the memory for waiting rows fills up for nothing.
 
 Each value is passed to PostgreSQL as it is written, so a password may contain spaces, quotes and backslashes. Only a value that is in single quotes as a whole is read without them, with `\'` and `\\` inside for a quote and a backslash; version 5.1.2 and older needed that for a password with a space (`db_pass = 'two words'`). It may not contain `#`, which starts a comment in `server.conf` (§4.1). A further connection setting appended to `db_pass` or `db_name` (for example `sslmode=require`) is not read as a setting any more, and the server logs an error when it sees a TLS setting there. To require TLS to the database, set libpq's own variable in the environment of the server process, for example `Environment=PGSSLMODE=verify-full` in the systemd unit.
 
 Tables and indexes are created automatically on the first successful connection, also when that happens after the server has started. The database stores telemetry, threat detections, IoC matches, FIM events, and security events with full query support via the REST API.
 
-The server opens two connections, one for storing rows and one for API queries; allow for both in `max_connections` and in a pooler. On the first start after an upgrade from 5.1.2 or older it also builds an index on `telemetry(received_at)`. On a large table that takes a while, and the server does not accept agents until it is done. If the database only becomes reachable after the server has started, the tables and indexes are checked then; rows that arrive meanwhile are not stored, and the one agent whose report made the connection waits.
+The server opens two connections, one for storing rows and one for API queries; allow for both in `max_connections`. A pooler in between has to be in session mode, because the server sets time limits for its sessions. If the database only becomes reachable after the server has started, the tables and indexes are checked then.
+
+On the first start after an upgrade from 5.1.2 or older the server also builds an index on `telemetry(received_at)`. On a large table that takes a while. Agents are accepted meanwhile, and their rows wait as described below. For a table with many millions of rows, build the index before the upgrade:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_telemetry_received ON telemetry (received_at);
+```
 
 **When the database is slow, locked or down:**
 
-Detection does not wait for the database for long. A row that cannot be stored is given up: after 5 seconds, after 2 seconds behind a lock on its table, or at once while the server leaves the database alone after such a failure or a failed connection (at least 2 seconds, otherwise twice as long as the failure took). Rows are not kept and stored later. The server log then contains, at most every 30 seconds,
+Rows wait in the memory of the server until PostgreSQL has stored them. Detection, alerts, incident response and the server log go on as usual, and no agent waits for the database, with one exception: an agent that sends faster than the database stores, a first report of thousands of changed files for example, waits for its own rows once they take up more than a quarter of the memory. When the database takes rows again, those that have waited are stored, and detections do not wait behind the rest. A restart of PostgreSQL, a failover or a locked table costs no row as long as the memory lasts.
+
+The memory is limited by `db_queue_mb`. One megabyte holds about 4,500 telemetry rows, and every agent sends one every 2 seconds: the 64 MB of the shipped file last for about an hour and a half with 100 agents and for nine minutes with 1,000, who need about 400 MB for an hour. The memory comes on top of what the server uses otherwise, and the server keeps it afterwards for the next outage. When it is used up, the agent that takes up the most gives up its oldest rows. Mostly that is telemetry: security and FIM events count half as much as telemetry of the same size, and detections and alerts a quarter. So after a long outage every agent has the same share left, and one that floods the server pushes out its own rows and nobody else's. All syslog senders together count as one agent.
+
+**Do not restart the SIEM server to cure a database problem.** What waits is in memory only. A server that is stopped goes on storing for up to 5 seconds if the database takes the rows; the rest is lost, and the log says how many rows that were. `db_rows_queued` in `/api/stats` shows what a restart would put at risk.
+
+While rows wait, the API and the dashboard show what has been stored so far. The server log has these lines, and while the trouble lasts it repeats them every 30 seconds:
 
 ```
-[DB] Rows not stored: 12 since the last report, 340 since the server started. ...
+[DB] PostgreSQL connection lost (inserts): ...
+[DB] PostgreSQL connection failed (inserts): ...
+[DB] Rows waiting for the database: 1003 (0 % of db_queue_mb), the oldest for 20 s. ...
+[DB] No rows are waiting for the database any more.
+[DB] DB INSERT into fim_events has to wait: ERROR: canceling statement due to lock timeout ...
+[DB] PostgreSQL has not answered an INSERT for 15 s (its process is 4711). ...
+[DB] Rows not stored: 12 since the last report (10 for lack of room, 2 refused), 340 since the server started. ...
 ```
 
-Alerts, incident response and the server log are not affected. The server reconnects by itself, and a PostgreSQL restart between two reports costs no row. A single row can be stored twice if the database went down just after it had stored it.
+`Rows waiting` says how many rows PostgreSQL has stored since the line before. When it does store rows and the number of those that wait still grows, it is too slow, and a larger `db_queue_mb` only puts that off. `for lack of room` means that the memory was used up; raise `db_queue_mb` if an outage was the reason. `refused` means that PostgreSQL would not take a row, or that the connection ended every time the row was sent; the log has a line with each reason.
 
-These limits do not apply when PostgreSQL itself hangs while its connection stays open: a stopped server process, storage that does not answer, or `synchronous_standby_names` naming a standby that is not there. Agent reports then wait until PostgreSQL continues.
+A row is given up when PostgreSQL refuses its values, or a constraint or a trigger does (`RAISE EXCEPTION`). When the reason can be the table, such as a missing table, column, partition or right, the rows wait for it to be put right. Only a row that fails three times while its table takes others is given up.
+
+For monitoring, `/api/stats` has four fields. `db_queue_oldest_s` shows every kind of trouble: it stays below a few seconds while all rows are stored, and when it is more than a minute, look into the log. When `db_connected` is `false`, the database is not there or does not answer; when it is `true` and rows wait all the same, the database is too slow, or one table is locked or lacks a right. `db_queue_used_pct` at 100 means that rows are being given up, and `db_rows_lost` counts them; it starts at 0 with every start of the server.
+
+PostgreSQL can also hang while its connection stays open: a stopped server process, storage that does not answer, or `synchronous_standby_names` naming a standby that is not there. The server then waits for the answer for as long as it takes, because a second attempt would wait in the same place and could store the rows twice. It reports `db_connected: false` after 15 seconds. When PostgreSQL answers everyone else and only this session hangs, end it with `SELECT pg_terminate_backend(4711);` and the number from the log, and the server connects again. Do not use `kill -9` for that: PostgreSQL then ends every session it has.
+
+Up to 64 rows can be stored twice if the connection breaks just after PostgreSQL has stored them. A job that copies new rows out of the database should go by `id` and not by `received_at`, which is the time the server received the row: after an outage, rows arrive that were received before the last run of the job.
 
 ---
 
@@ -1170,7 +1201,7 @@ For large deployments (100+ agents):
 - Increase `pool_max` to match expected concurrent connections.
 - Size the server for one telemetry report from each agent about every 2 seconds. The agent has no setting for this interval.
 - Increase `software_scan_interval_s` to 7200 (2 hours) since software changes infrequently.
-- Use PostgreSQL for persistent storage rather than CSV.
+- Use PostgreSQL for persistent storage, and set `db_queue_mb` to what an outage or a maintenance window needs (§10).
 - Open file descriptor limits: `LimitNOFILE=65535` in the systemd service.
 
 ---
@@ -1213,7 +1244,8 @@ For large deployments (100+ agents):
 - Verify PostgreSQL is running: `systemctl status postgresql`
 - Test connection: `psql -h localhost -U seahorse -d seahorse`
 - Check `pg_hba.conf` allows the connection method
-- Look for `[DB]` lines in the server log; `Rows not stored` counts what is missing from the database (see Section 10)
+- Look for `[DB]` lines in the server log (see Section 10): `Rows waiting for the database` are stored later, `Rows not stored` counts what is missing from the database
+- Do not restart the SIEM server while rows wait: they are in its memory only
 
 **FIM generating too many alerts:**
 - Add frequently-changing files to `fim_exclude_ext` (e.g., `.log`, `.tmp`)
@@ -1239,7 +1271,7 @@ For large deployments (100+ agents):
 | `crypto_utils.h` | 321 | 3 | HMAC-SHA256, CRL, OCSP, heartbeat |
 | `regex_engine.h` | 321 | 2 | Regex-based log analysis |
 | `alert_engine.h` | 210 | 2 | Threshold alerting |
-| `db_layer.h` | 703 | 2+ | PostgreSQL persistence layer |
+| `db_layer.h` | 703 | 2+ | PostgreSQL persistence layer, with `db_queue.h` and `db_link.h` |
 | `traffic_classifier.h` | 641 | 4 | ML-style traffic classification |
 | `mitre_map.h` | 204 | 4 | MITRE ATT&CK mappings |
 | `threat_intel.h` | 699 | 5 | IoC feed engine |

@@ -65,6 +65,15 @@ if [[ "$ready" -ne 1 ]]; then
     exit 1
 fi
 
+sql() { psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -tAc "$1"; }
+
+# The telemetry table as an installation from before peer_ip has it.
+sql "CREATE TABLE telemetry (id BIGSERIAL PRIMARY KEY, device_id INTEGER NOT NULL,
+    timestamp_ms BIGINT NOT NULL, machine_name VARCHAR(64), machine_ip VARCHAR(32),
+    os_user VARCHAR(32), cpu_usage_pct DOUBLE PRECISION, ram_total_bytes BIGINT,
+    ram_avail_bytes BIGINT, disk_total_bytes BIGINT, disk_free_bytes BIGINT,
+    net_bytes_in BIGINT, net_bytes_out BIGINT, received_at TIMESTAMPTZ DEFAULT NOW())" >/dev/null
+
 # Throwaway material for this run only. Nothing here is reused.
 openssl rand -hex 32 > "$WORK/jwt.secret"
 openssl rand -base64 24 | tr -d '\n' > "$WORK/admin.password"
@@ -137,6 +146,7 @@ db_port = ${PGPORT}
 db_name = ${PGDATABASE}
 db_user = ${PGUSER}
 db_pass =
+db_queue_mb = 1
 rest_enabled = true
 rest_bind = 127.0.0.1
 rest_port = 8080
@@ -206,6 +216,10 @@ if [[ "$server_ready" -ne 1 ]]; then
     echo "server did not become ready"
     exit 1
 fi
+if ! grep -q "up to 1 MB of memory for rows that wait" server.log; then
+    echo "db_queue_mb has no effect"
+    exit 1
+fi
 
 echo "starting agent"
 "$CLIENT_BIN" --config client.conf > client.console 2>&1 &
@@ -232,8 +246,19 @@ if [[ ! "$rows" =~ ^[0-9]+$ || "$rows" -lt 1 ]]; then
 fi
 echo "telemetry rows for device ${DEVICE_ID}: ${rows}"
 
-psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -tAc \
-    "SELECT device_id || ' ' || machine_name FROM telemetry WHERE device_id = ${DEVICE_ID} ORDER BY timestamp_ms DESC LIMIT 1"
+sql "SELECT device_id || ' ' || machine_name FROM telemetry WHERE device_id = ${DEVICE_ID} ORDER BY timestamp_ms DESC LIMIT 1"
+
+# The unit tests use a stand-in for the database. Only a real one can tell that
+# the statements mean what they should.
+row_ok="$(sql "SELECT received_at BETWEEN now() - interval '5 minutes' AND now() + interval '1 second'
+    AND ram_avail_bytes BETWEEN 1 AND ram_total_bytes AND disk_free_bytes BETWEEN 0 AND disk_total_bytes
+    AND peer_ip = '127.0.0.1' FROM telemetry WHERE device_id = ${DEVICE_ID} ORDER BY id DESC LIMIT 1")"
+indexes="$(sql "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'idx\_%'")"
+if [[ "$row_ok" != "t" || "$indexes" != "15" ]]; then
+    echo "telemetry row plausible: ${row_ok:-no answer}, indexes: ${indexes} of 15"
+    sql "SELECT * FROM telemetry WHERE device_id = ${DEVICE_ID} ORDER BY id DESC LIMIT 1"
+    exit 1
+fi
 
 echo "checking dashboard and REST API on 127.0.0.1:8080"
 dash_code="$(curl -sS -o "$WORK/dashboard.html" -w '%{http_code}' http://127.0.0.1:8080/)"
@@ -263,6 +288,70 @@ fi
 TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$WORK/login-out.json")"
 rm -f "$WORK/login-out.json"
 
+# An analyst's label reaches the row it names, and only that one.
+label() {
+    curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" \
+        -H 'Content-Type: application/json' \
+        --data "{\"id\":\"$1\",\"disposition\":\"benign\",\"analyst\":\"smoke\"}" \
+        http://127.0.0.1:8080/api/alerts/disposition
+}
+sql "INSERT INTO alert_history (device_id, timestamp_ms, source, severity)
+    VALUES (${DEVICE_ID}, 1, 'smoke', 'low'), (${DEVICE_ID}, 2, 'smoke', 'low')" >/dev/null
+label_id="$(sql "SELECT min(id) FROM alert_history WHERE source = 'smoke'")"
+label_codes="$(label "$label_id") $(label 999999999)"
+labels="$(sql "SELECT string_agg(disposition, ',' ORDER BY id) FROM alert_history WHERE source = 'smoke'")"
+if [[ "$label_codes" != "200 404" || "$labels" != "benign,unset" ]]; then
+    echo "label HTTP ${label_codes}, dispositions ${labels}"
+    exit 1
+fi
+
+# Waits until /api/stats says that the database is "down" or "up", and checks what
+# it says besides. The dashboard and the manual use these names.
+wait_for_database() {
+    TOKEN="$TOKEN" python3 - "$1" <<'PY'
+import json, os, sys, time, urllib.request
+want = sys.argv[1]
+get = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+request = urllib.request.Request("http://127.0.0.1:8080/api/stats",
+                                 headers={"Authorization": "Bearer " + os.environ["TOKEN"]})
+names = ("db_connected", "db_rows_lost", "db_rows_queued", "db_queue_used_pct", "db_queue_oldest_s")
+for _ in range(80):
+    stats = json.load(get.open(request, timeout=10))
+    db = {name: stats.get(name) for name in names}
+    if None in db.values():
+        break
+    if want == "down" and db["db_connected"] is False and db["db_queue_oldest_s"] > 6:
+        break
+    if want == "up" and db["db_connected"] is True and db["db_rows_queued"] == 0:
+        break
+    time.sleep(0.5)
+db["devices_online"] = stats.get("devices_online")
+print(f"database {want}: {db}")
+good = (None not in db.values() and db["db_connected"] is (want == "up") and db["db_rows_lost"] == 0
+        and (db["db_rows_queued"] >= 2) is (want == "down")
+        and (db["db_queue_oldest_s"] > 6) is (want == "down")
+        and db["db_queue_used_pct"] <= 1 and db["devices_online"] >= 1)
+sys.exit(0 if good else "/api/stats does not say that")
+PY
+}
+
+echo "an outage: PostgreSQL takes no connections for this database"
+other_db() { psql -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d postgres -tAc "$1"; }
+began="$(sql "SELECT now()")"
+other_db "ALTER DATABASE \"${PGDATABASE}\" ALLOW_CONNECTIONS false" >/dev/null
+other_db "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '${PGDATABASE}'" >/dev/null
+wait_for_database down
+ended="$(other_db "SELECT now()")"
+other_db "ALTER DATABASE \"${PGDATABASE}\" ALLOW_CONNECTIONS true" >/dev/null
+wait_for_database up
+waited="$(sql "SELECT count(*) FROM telemetry WHERE device_id = ${DEVICE_ID}
+    AND received_at BETWEEN '${began}' AND '${ended}'")"
+echo "telemetry rows from the time of the outage: ${waited}"
+if [[ "$waited" -lt 2 ]]; then
+    echo "rows that arrived during the outage are missing, or have a later time"
+    exit 1
+fi
+
 stats_code="$(curl -sS -o "$WORK/stats.json" -w '%{http_code}' \
     -H "Authorization: Bearer ${TOKEN}" \
     http://127.0.0.1:8080/api/stats)"
@@ -288,5 +377,16 @@ if not isinstance(devices, list) or not any(int(d.get("device_id", -1)) == devic
     raise SystemExit(f"REST /api/devices did not return device {device_id}")
 print(f"REST devices_online={online} and /api/devices includes device_id={device_id}")
 PY
+
+echo "stopping the server while the agent is connected"
+stop_at=$SECONDS
+kill "$SERVER_PID"
+wait "$SERVER_PID" || true
+SERVER_PID=""
+if (( SECONDS - stop_at > 10 )) || ! grep -q "Server exiting gracefully" server.log \
+    || grep -q "were still waiting for the database" server.log; then
+    echo "the server took $(( SECONDS - stop_at )) s to stop, or lost rows"
+    exit 1
+fi
 
 echo "smoke ok: telemetry is in PostgreSQL and on the loopback dashboard API"

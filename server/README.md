@@ -27,7 +27,7 @@ listener/forwarder (Phase 22), and WebSocket/React SPA (Phase 25). See
 
 * C++17 compiler (MSVC 2019+, GCC 9+, Clang 7+)
 * OpenSSL 3.0.0+ (CMake rejects anything older)
-* PostgreSQL 14+ client libs (`libpq` 14.0.0+; CMake rejects anything older) — server falls back to CSV if the DB is down
+* PostgreSQL 14+ client libs (`libpq` 14.0.0+; CMake rejects anything older) — rows wait in memory while the database is down
 * CMake 3.15+
 
 ## Build

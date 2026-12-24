@@ -59,6 +59,8 @@ set(SEAHORSE_TESTS
     test_manual_examples
     test_network_inspector
     test_db_layer
+    test_db_link
+    test_db_queue
     test_rest_limits
     test_agent_backoff
     test_process_scan
@@ -72,7 +74,7 @@ set(SEAHORSE_TESTS
 # db_layer.h needs the PostgreSQL client headers, which only a server build
 # requires.
 if(NOT BUILD_SERVER)
-    list(REMOVE_ITEM SEAHORSE_TESTS test_db_layer)
+    list(REMOVE_ITEM SEAHORSE_TESTS test_db_layer test_db_link)
 endif()
 
 foreach(t ${SEAHORSE_TESTS})
@@ -354,7 +356,7 @@ if(TARGET test_correlation_rules)
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
-# test_db_layer compiles db_layer.h against tests/fake_libpq.h: it needs the
+# These compile db_layer.h and db_link.h against tests/fake_libpq.h: they need the
 # libpq header the server build already requires, but neither the library nor a
 # database.
 if(TARGET test_db_layer)
@@ -365,9 +367,13 @@ if(TARGET test_db_layer)
     if(NOT SEAHORSE_LIBPQ_INCLUDE_DIR)
         message(FATAL_ERROR "test_db_layer needs libpq-fe.h (PostgreSQL client headers)")
     endif()
-    target_include_directories(test_db_layer PRIVATE ${SEAHORSE_LIBPQ_INCLUDE_DIR})
     find_package(Threads REQUIRED)
-    target_link_libraries(test_db_layer PRIVATE Threads::Threads)
+    foreach(t test_db_layer test_db_link)
+        target_include_directories(${t} PRIVATE ${SEAHORSE_LIBPQ_INCLUDE_DIR})
+        target_link_libraries(${t} PRIVATE Threads::Threads)
+        # A thread that waits for ever is what these are about.
+        set_tests_properties(${t} PROPERTIES TIMEOUT 180)
+    endforeach()
 endif()
 
 # RestServer answers each request on its own thread.
