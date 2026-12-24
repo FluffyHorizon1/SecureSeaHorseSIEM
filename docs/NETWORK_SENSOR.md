@@ -57,6 +57,10 @@ sudo systemctl enable --now seahorse-sensor
 sensor keep 32 MiB of packets waiting while it is busy; the usual limit is only
 0.2 MiB, which a short burst can fill.
 
+If the network card has several receive queues, let it use one, so that packets
+are captured in the order in which they came: `sudo ethtool -L eth1 combined 1`,
+with the name of your interface. The sensor uses one processor core anyway.
+
 To see that it works, look up a name for which there is a test rule, from a
 computer whose traffic the sensor sees:
 
@@ -172,7 +176,14 @@ not start.
   sensor sees and the receiver does not, or throws away. So the sensor goes by
   what the receiver confirms, and prefers packets that look as if they arrive. If
   two versions of the same bytes look equally good, it can only guess. It then
-  takes the first and writes an `anomaly` event.
+  takes the first and writes an `anomaly` event. It does the same if there were
+  more than ten attempts to open a connection and the bytes came with one of the
+  first packets.
+- **Who really sent a packet.** Somebody who can send packets with the address of
+  your server past the sensor can confirm bytes that the server never got. So let
+  the router drop packets from outside that claim to come from inside.
+- **A lost packet that comes again after more than 1 MiB of others.** The sensor
+  has gone on without it by then, and checks it only by itself.
 - **One half of a connection alone, as well as both.** If a mirror port shows
   only one direction, nobody confirms anything, and the sensor has to believe
   what it sees.
@@ -183,7 +194,8 @@ not start.
 - **HTTP/2 and HTTP/3**, and what comes after 64 KiB in a line of a web request.
 - **What was said before it started.** Connections that it finds in the middle
   count as established, with `"handshake": false`. So do those that go on after
-  ten minutes without a packet.
+  ten minutes without a packet. The sensor may need an answer from the server
+  before it knows where the next web request starts.
 - **That many senders are one.** Rules that count by source count each address.
   Whoever has an IPv6 network can use a new address for every attempt.
 
@@ -223,15 +235,19 @@ costs extra, so expect less. It should do for a home or office network of up to
 1 Gbit/s. `capture.kernel_drops` tells.
 
 With the usual settings, about 200 MiB of memory is the most it takes: 128 MiB
-for TCP data, up to 50 MiB for 65,536 connections, and the rest mostly for
-rules with a threshold. 40,000 rules take a second to load and 100 MiB more.
+for TCP data, 50 MiB for 65,536 connections or up to 75 if somebody tries to use
+up the memory, and the rest mostly for rules with a threshold. 40,000 rules take
+a second to load and 100 MiB more.
 
 ## How it is tested
 
 - `cargo test` checks each part and whole conversations. `tests/evasion.rs` tries
-  to hide an attack from the sensor in about 40 ways, `tests/limits.rs` tries to
-  use up its memory, and `tests/damaged.rs` feeds it 150,000 damaged packets as
-  well as damaged rules, settings and capture files.
+  to hide an attack from the sensor in more than 40 ways, `tests/limits.rs` tries
+  to use up its memory, and `tests/damaged.rs` feeds it 150,000 damaged packets as
+  well as damaged rules, settings and capture files. `tests/honest.rs` does the
+  opposite: 3,000 random conversations that only look odd, for example because
+  packets are late, come twice or take different ways. The sensor has to find the
+  same in them as in ordinary ones, and must not report an anomaly.
 - `tests/compare_with_suricata.py` makes 1,200 conversations and 227 rules, and
   compares the alerts with those of Suricata. Some packets come twice or in the
   wrong order. With version 7.0.10 and nine different random seeds, the sensor
