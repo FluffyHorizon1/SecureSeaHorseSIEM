@@ -215,7 +215,7 @@ int main() {
         srv.stop();
 #ifdef _WIN32
         u_long nonblocking = 1;
-        ioctlsocket(s, FIONBIO, &nonblocking);
+        ioctlsocket(s, static_cast<long>(FIONBIO), &nonblocking);
         char c = 0;
         CHECK(recv(s, &c, 1, 0) == 1);
 #else
