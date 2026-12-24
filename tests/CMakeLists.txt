@@ -41,6 +41,7 @@ set(SEAHORSE_TESTS
     test_ir_guardrails
     test_blocklist_enforcer
     test_feed_rules
+    test_traffic_classifier
 )
 
 foreach(t ${SEAHORSE_TESTS})
