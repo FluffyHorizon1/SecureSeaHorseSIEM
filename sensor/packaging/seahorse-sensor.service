@@ -1,0 +1,46 @@
+[Unit]
+Description=SecureSeaHorse network sensor
+Documentation=https://github.com/FluffyHorizon1/SecureSeaHorseSIEM/blob/main/docs/NETWORK_SENSOR.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/seahorse-sensor --config /etc/seahorse-sensor/sensor.conf
+# Also when the interface goes away; the sensor then waits for it to return.
+Restart=on-failure
+RestartSec=5
+
+# The sensor reads what anybody sends. It runs under an account of its own that
+# only exists meanwhile, may listen on an interface and write its log, and
+# gives up the right to open another interface as soon as it listens.
+DynamicUser=yes
+LogsDirectory=seahorse-sensor
+LogsDirectoryMode=0750
+UMask=0027
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+
+# AF_UNIX is for the C library, which looks up the interface's number with it.
+RestrictAddressFamilies=AF_PACKET AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+MemoryMax=1G
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

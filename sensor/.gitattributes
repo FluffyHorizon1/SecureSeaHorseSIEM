@@ -1,0 +1,2 @@
+# The same line endings everywhere: the format check and the shell script need it.
+* text=auto eol=lf
