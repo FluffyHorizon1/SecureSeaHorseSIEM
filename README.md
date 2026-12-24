@@ -1,12 +1,13 @@
 # 🐴 SecureSeaHorse SIEM v5.1.2 — split layout
 
-Two fully independent programs in one repo. Each folder builds on its own —
+Three fully independent programs in one repo. Each folder builds on its own —
 no shared build, no shared CMake, no cross-folder includes.
 
 ```
 SecureSeaHorse/
 ├── server/          # Central analysis server  → binary: SeaHorseServer
 ├── client/          # Endpoint telemetry agent → binary: SeaHorseClient
+├── sensor/          # Network sensor (Rust, detect-only) → binary: seahorse-sensor
 ├── installer/       # Linux + Windows installers (build both programs)
 ├── docs/            # User manual + phase changelogs
 ├── CHANGELOG.md     # v1.0.1 → v5.1.2 history with rationale
@@ -22,7 +23,8 @@ cmake -S . -B build && cmake --build build -j    # builds server + client
 ```
 
 The two programs are still fully independent -- build either on its own with the
-per-folder steps below.
+per-folder steps below. The sensor is not part of this build; see
+`docs/NETWORK_SENSOR.md`.
 
 ## Build the server
 
