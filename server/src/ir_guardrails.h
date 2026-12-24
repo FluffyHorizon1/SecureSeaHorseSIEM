@@ -158,6 +158,7 @@ public:
     // be protected, so nothing takes effect until it is fixed.
     bool dry_run() const { return cfg_.dry_run || !problems_.empty(); }
     const std::vector<std::string>& problems() const { return problems_; }
+    void add_problem(const std::string& p) { problems_.push_back(p); }
     const IrGuardrailConfig& config() const { return cfg_; }
     size_t allowlist_size() const { return allow_.size(); }
 

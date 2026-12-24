@@ -153,6 +153,10 @@ public:
     void set_guardrails(const seahorse::IrGuardrailConfig& cfg) {
         std::lock_guard<std::mutex> lock(mutex_);
         guard_ = seahorse::IrGuardrails(cfg);
+        // A switch that would be forgotten at the next restart is not one to
+        // go live with.
+        if (!cfg.kill_switch_file.empty() && !kill_switch_dir_writable(cfg.kill_switch_file))
+            guard_.add_problem("ir_kill_switch_file cannot be written: " + cfg.kill_switch_file);
     }
     // Test hook. Call before start().
     void set_clock(std::function<int64_t()> clock) { clock_ = std::move(clock); }
@@ -239,14 +243,15 @@ public:
         seahorse::IpAddr a;
         if (!seahorse::parse_ip(ip, a)) return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (blocklist_.erase(a.str()) == 0) return false;
+        // In dry run the entry is only in shadow_blocks_.
+        if (blocklist_.erase(a.str()) + shadow_blocks_.erase(a.str()) == 0) return false;
         audit_operator_locked(ActionType::ACT_BLOCK_IP, a.str(), "Block released", by);
         return true;
     }
 
     bool release_device(int32_t dev, const std::string& by) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (quarantined_.erase(dev) == 0) return false;
+        if (quarantined_.erase(dev) + shadow_quarantined_.erase(dev) == 0) return false;
         audit_operator_locked(ActionType::ACT_QUARANTINE, std::to_string(dev),
                               "Quarantine released", by);
         return true;
@@ -271,7 +276,7 @@ public:
         }
         kill_in_memory_ = !persisted;
         engage_locked(by);
-        return persisted || path.empty();
+        return persisted;
     }
 
     bool release_kill_switch(const std::string& by) {
@@ -416,6 +421,20 @@ private:
     }
 
     // --- Kill switch internals -------------------------------------------------
+    // Creates the parent directory if needed, then writes and removes a probe.
+    static bool kill_switch_dir_writable(const std::string& path) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(path).parent_path();
+        if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+        const std::string probe = path + ".probe";
+        std::ofstream f(probe, std::ios::trunc);
+        f << "probe\n";
+        f.close();
+        const bool ok = !f.fail();
+        std::filesystem::remove(probe, ec);
+        return ok;
+    }
+
     void poll_kill_switch() {
         std::lock_guard<std::mutex> lock(mutex_);
         const std::string& path = guard_.config().kill_switch_file;

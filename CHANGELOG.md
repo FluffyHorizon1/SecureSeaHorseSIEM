@@ -25,6 +25,9 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
 
 ### Fixed
+- **The kill switch survives a restart on an installed Linux service.** `ir_kill_switch_file` now defaults to `data/ir_kill_switch`; the service cannot write to the old location. If the file cannot be written, the server logs an error at startup and stays in dry run.
+- **The kill switch cannot be released through the API when RBAC is off.** The shared API token has no role, so any holder could release it.
+- **Releasing a block or quarantine works in dry run.** It returned 404.
 - **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
 - **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.

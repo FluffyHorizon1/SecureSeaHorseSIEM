@@ -393,7 +393,7 @@ contain a `#`.
 | `ir_max_actions` | `20` | New blocks + quarantines allowed per window (0 = never act) |
 | `ir_window_s` | `600` | Length of that window in seconds |
 | `ir_max_block_s` | `86400` | Longest lifetime of any block |
-| `ir_kill_switch_file` | `ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused |
+| `ir_kill_switch_file` | `data/ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused. Must be writable by the server, or the engine stays in dry run |
 
 #### Phase 9: Fleet Management
 
@@ -693,6 +693,7 @@ All actions include a cooldown period to prevent action storms. The complete aud
 - *Blast-radius cap.* After `ir_max_actions` new blocks and quarantines in `ir_window_s`, further ones are refused and one error is logged. Extending a live block does not count.
 - *Expiry.* No block lasts longer than `ir_max_block_s`. Quarantines last until an analyst releases them.
 - *Kill switch.* Create the file named by `ir_kill_switch_file`, or call `POST /api/ir/kill-switch`. All blocks and quarantines are dropped within about a second and new ones are refused, across restarts, until the file is removed or the switch is released.
+- *Who may do what.* With RBAC on, release of a block and engaging the switch need an analyst, and releasing the switch needs an admin. With RBAC off, which is the default, the shared API token has no roles: any holder can release a block or engage the switch, and the switch can only be released by deleting the file on the server.
 
 ### 7.7 Agent Fleet Management (Phase 9)
 
@@ -796,7 +797,7 @@ Authorization: Bearer your-secret-token-here
 | `GET` | `/api/ir/quarantined` | Quarantined device IDs |
 | `GET` | `/api/ir/guardrails` | Dry-run, kill switch and cap state, and any config problems |
 | `POST` | `/api/ir/release` | Release `{"ip":"..."}` or `{"device_id":N}` (analyst) |
-| `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin) |
+| `POST` | `/api/ir/kill-switch` | `{"action":"engage"}` (analyst) or `{"action":"release"}` (admin; refused when RBAC is off) |
 | `GET` | `/api/correlations?limit=50` | Correlated incidents |
 
 **Example usage with curl:**

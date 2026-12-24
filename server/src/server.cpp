@@ -1882,7 +1882,7 @@ int main(int argc, char* argv[]) {
             guard.max_actions       = conf.get_int_clamped("ir_max_actions", 20, 0, 1000);
             guard.window_s          = conf.get_int_clamped("ir_window_s", 600, 10, 86400);
             guard.max_block_s       = conf.get_int_clamped("ir_max_block_s", 86400, 60, 604800);
-            guard.kill_switch_file  = conf.get("ir_kill_switch_file", "ir_kill_switch");
+            guard.kill_switch_file  = conf.get("ir_kill_switch_file", "data/ir_kill_switch");
             ir_engine->set_guardrails(guard);
 
             ir_engine->start();
@@ -2308,6 +2308,9 @@ int main(int argc, char* argv[]) {
 
             // Body: {"action":"engage"} or {"action":"release"}. Stopping the
             // automation takes an analyst; letting it act again takes an admin.
+            // rbac_require passes everyone when RBAC is off, and the shared API
+            // token does not say who is calling, so release then needs access to
+            // the server itself: delete the file.
             rest_server->post("/api/ir/kill-switch", [ir_actor](const HttpRequest& req) {
                 if (!ir_engine) return HttpResponse::error(503, "Incident response disabled");
                 const std::string action = json_field(req.body, "action");
@@ -2319,6 +2322,9 @@ int main(int argc, char* argv[]) {
                         + (saved ? "true" : "false") + "}");
                 }
                 if (action == "release") {
+                    if (!rbac)
+                        return HttpResponse::error(403,
+                            "release needs an admin login; with RBAC off, delete ir_kill_switch_file on the server");
                     if (!rbac_require(req, Role::ADMIN))
                         return HttpResponse::error(403, "admin role required");
                     if (!ir_engine->release_kill_switch(ir_actor(req)))
