@@ -139,8 +139,13 @@ function api(path){
   return fetch(API+path,{headers:{'Authorization':'Bearer '+TOKEN}}).then(r=>r.json());
 }
 
-function sevClass(s){return 'sev-'+(s||'low').toLowerCase()}
-function changeClass(c){return 'change-'+(c||'added').toLowerCase()}
+// A severity or change type also chooses the class of its cell. The class is
+// one of these and is never made from the value, which can hold anything. A
+// value that is not listed gets ...-other, which has no style of its own.
+const SEV_CLASS=new Map([['critical','sev-critical'],['high','sev-high'],['medium','sev-medium'],['low','sev-low']]);
+const CHANGE_CLASS=new Map([['added','change-added'],['modified','change-modified'],['deleted','change-deleted']]);
+function sevClass(s){return SEV_CLASS.get(String(s||'low').toLowerCase())||'sev-other'}
+function changeClass(c){return CHANGE_CLASS.get(String(c||'added').toLowerCase())||'change-other'}
 function fmtTime(ms){if(!ms)return'-';const d=new Date(Number(ms));return d.toLocaleTimeString()}
 
 async function refresh(){
@@ -171,6 +176,8 @@ async function refresh(){
     // A compromised endpoint could send <script> tags in a raw log, which
     // would land in matched_text and execute in the admin's browser.
     // esc() strictly escapes HTML-special characters before interpolation.
+    // The class names are not escaped values: sevClass() and changeClass()
+    // choose them from a fixed list.
     const esc=s=>String(s==null?'':s).replace(/[&<>"'`=\/]/g, c=>({
       '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',
       "'":'&#39;','`':'&#96;','=':'&#61;','/':'&#47;'
