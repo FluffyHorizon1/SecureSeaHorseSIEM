@@ -42,7 +42,7 @@ The commit messages say what was wrong in each area. The ones that hit every ins
 ## Invariants touched
 - Wire protocol and database schema: no message and no column changes. One new index, `telemetry(received_at)`. The agent now reads the sequence number a PONG already carried; a connection's protocol can be `udp6`, a FIM entry can have an empty hash.
 - REST, changed on purpose: endpoints that read the database answer 503 while it is unavailable (before: 200 with an empty list). Hunts that cannot work are answered 400; the hunt sources `correlations` and `audit`, which never returned anything, are gone. `/api/stats` gains `db_connected` and `db_rows_lost`.
-- Config keys: `cls_c2_jitter_max` is not read any more. None added.
+- Configuration: `cls_c2_jitter_max` is not read any more. Nothing was added.
 - Log delivery from the agent is at least once instead of at most once.
 - Detection does not wait for the database: at most 5 s for an insert, then the row is counted as lost.
 - Every syslog message comes from a peer with a verified certificate, and that is checked against `crl_path` now.
