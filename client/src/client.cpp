@@ -38,6 +38,7 @@
 #include "session_tracker.h"     // Phase 13: Session & auth tracking
 #include "software_inventory.h"  // Phase 14: Software inventory
 #include "log_batch.h"           // MSG_LOG_BATCH (0x0C)
+#include "blocklist_enforcer.h"  // Phase 37: signed blocklist, dry run
 #ifdef _WIN32
 #include "win_event_log.h"
 #else
@@ -147,6 +148,7 @@ static void preview_into_chunk(RawTelemetry& r, const std::string& text) {
     }
 }
 static std::unique_ptr<SoftwareScanner>   sw_scanner;       // Phase 14
+static std::unique_ptr<seahorse::BlocklistEnforcer> enforcer; // Phase 37
 static std::atomic<bool> proc_initial_done{false};
 static std::atomic<bool> conn_initial_done{false};
 static std::atomic<bool> sw_initial_done{false};
@@ -287,6 +289,43 @@ void get_primary_ip(char* buffer, size_t size) {
     }
     freeifaddrs(ifaddr);
 #endif
+}
+
+// Every address of this host, IPv4 and IPv6. The enforcer must never block one.
+static std::vector<std::string> get_local_addresses() {
+    std::vector<std::string> out;
+    auto add = [&out](const sockaddr* sa) {
+        char buf[INET6_ADDRSTRLEN] = {};
+        if (sa && sa->sa_family == AF_INET)
+            inet_ntop(AF_INET, &reinterpret_cast<const sockaddr_in*>(sa)->sin_addr, buf, sizeof(buf));
+        else if (sa && sa->sa_family == AF_INET6)
+            inet_ntop(AF_INET6, &reinterpret_cast<const sockaddr_in6*>(sa)->sin6_addr, buf, sizeof(buf));
+        if (buf[0]) out.push_back(buf);
+    };
+#ifdef _WIN32
+    ULONG len = 15000;
+    std::vector<uint64_t> buf;   // aligned for the structs inside
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int i = 0; i < 3 && rc == ERROR_BUFFER_OVERFLOW; ++i) {
+        buf.resize(len / sizeof(uint64_t) + 1);
+        rc = GetAdaptersAddresses(AF_UNSPEC, 0, NULL,
+                                  reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()), &len);
+    }
+    if (rc != NO_ERROR) return out;
+    for (auto* p = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data()); p; p = p->Next)
+        for (auto* u = p->FirstUnicastAddress; u; u = u->Next) add(u->Address.lpSockaddr);
+#else
+    struct ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == -1) return out;
+    for (auto* p = list; p; p = p->ifa_next) add(p->ifa_addr);
+    freeifaddrs(list);
+#endif
+    return out;
+}
+
+static int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // =============================================================================
@@ -765,6 +804,15 @@ bool send_heartbeat_ping(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     return true;
 }
 
+// Phase 37: ask for the signed blocklist. The receiver thread gets the answer.
+static bool send_blocklist_request(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
+    const std::string body = enforcer->request(device_id);
+    if (body.empty()) return true;
+    PacketHeaderV2 hdr = build_v2_header(MSG_BLOCKLIST_REQ, static_cast<uint32_t>(body.size()),
+        reinterpret_cast<const uint8_t*>(body.data()), hmac_key);
+    return send_exact_ssl(ssl, &hdr, sizeof(hdr)) && send_exact_ssl(ssl, body.data(), body.size());
+}
+
 // =============================================================================
 // PHASE 3: HEARTBEAT RECEIVER THREAD
 // =============================================================================
@@ -1004,6 +1052,29 @@ int main(int argc, char* argv[]) {
         logger->log(AsyncLogger::INFO, "Software Inventory: ENABLED | scan every " + std::to_string(sw_interval) + "s");
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 37: Blocklist enforcer. Dry run only: it logs, it blocks nothing.
+    // -------------------------------------------------------------------------
+    const int enforcer_poll = conf.get_int_clamped("enforcer_poll_s", 30, 5, 3600);
+    if (conf.get_bool("enforcer_enabled", false)) {
+        enforcer = std::make_unique<seahorse::BlocklistEnforcer>(
+            seahorse::load_ed25519_pem(conf.get("enforcer_pubkey", ""), false),
+            conf.get("enforcer_allowlist", ""),
+            [](bool warn, const std::string& msg) {
+                logger->log(warn ? AsyncLogger::WARN : AsyncLogger::INFO, "Enforcer: " + msg);
+            });
+        std::vector<std::string> problems = enforcer->problems();
+        if (!hmac_enabled || heartbeat_interval <= 0)
+            problems.push_back("it needs hmac_enabled and heartbeat_interval_s above 0");
+        for (const auto& p : problems)
+            logger->log(AsyncLogger::ERROR_LOG, "Enforcer: OFF: " + p);
+        if (problems.empty())
+            logger->log(AsyncLogger::INFO, "Enforcer: DRY RUN (nothing is blocked) | poll every "
+                         + std::to_string(enforcer_poll) + "s");
+        else
+            enforcer.reset();
+    }
+
     if (!is_elevated()) logger->log(AsyncLogger::WARN, "Not running as Admin/Root. Log scraping may fail.");
 
     // -------------------------------------------------------------------------
@@ -1029,6 +1100,7 @@ int main(int argc, char* argv[]) {
     // 3. Primary Connection Loop
     // -------------------------------------------------------------------------
     while (g_running) {
+        if (enforcer) enforcer->expire(steady_ms());
         SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
@@ -1117,6 +1189,12 @@ int main(int argc, char* argv[]) {
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
 #endif
 
+        if (enforcer) {
+            std::vector<std::string> keep = get_local_addresses();
+            keep.push_back(server_ip);
+            enforcer->set_keep_open(keep);
+        }
+
         // Launch heartbeat receiver thread
         pong_received = true;
         heartbeat_seq = 0;
@@ -1150,6 +1228,15 @@ int main(int argc, char* argv[]) {
                         last_pong_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             now.time_since_epoch()).count();
                         logger->log(AsyncLogger::DEBUG, "Heartbeat PONG received");
+                    } else if (version == 2 && msg_type == MSG_BLOCKLIST && enforcer
+                               && plen > 0 && plen <= seahorse::kBlocklistMaxPayload) {
+                        // Trusted for its Ed25519 signature, not the session HMAC.
+                        std::string body(plen, '\0');
+                        if (!recv_exact_ssl(ssl, &body[0], static_cast<int>(plen))) {
+                            session_alive = false;
+                            break;
+                        }
+                        enforcer->on_reply(body, steady_ms());
                     } else if (plen > 0 && plen < 65536) {
                         std::vector<char> buf(plen);
                         recv_exact_ssl(ssl, buf.data(), plen);
@@ -1172,6 +1259,9 @@ int main(int argc, char* argv[]) {
                               std::chrono::seconds(sess_interval);
         auto last_sw_scan   = std::chrono::steady_clock::now() -
                               std::chrono::seconds(sw_interval);  // Trigger immediately on first iteration
+
+        auto last_blocklist = std::chrono::steady_clock::now() -
+                              std::chrono::seconds(enforcer_poll);
 
         while (g_running && session_alive) {
             // --- Gather telemetry ---
@@ -1245,6 +1335,16 @@ int main(int argc, char* argv[]) {
                     logger->log(AsyncLogger::WARN, "Heartbeat timeout -- no pong in "
                                  + std::to_string(heartbeat_timeout) + "s. Reconnecting.");
                     break;
+                }
+            }
+
+            // --- Phase 37: signed blocklist ---
+            if (enforcer) {
+                enforcer->expire(steady_ms());
+                const auto since = std::chrono::steady_clock::now() - last_blocklist;
+                if (hmac_active && since >= std::chrono::seconds(enforcer_poll)) {
+                    if (!send_blocklist_request(ssl, my_id, hmac_key)) break;
+                    last_blocklist = std::chrono::steady_clock::now();
                 }
             }
 

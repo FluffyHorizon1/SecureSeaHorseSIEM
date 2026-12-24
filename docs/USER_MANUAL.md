@@ -394,6 +394,7 @@ contain a `#`.
 | `ir_window_s` | `600` | Length of that window in seconds |
 | `ir_max_block_s` | `86400` | Longest lifetime of any block |
 | `ir_kill_switch_file` | `data/ir_kill_switch` | While this file exists, all blocks are dropped and new ones refused. Must be writable by the server, or the engine stays in dry run |
+| `blocklist_signing_key` | _(empty)_ | Phase 37: Ed25519 private key (PEM, no passphrase) that signs the blocklist for agents. Empty: agents get no list |
 
 #### Phase 9: Fleet Management
 
@@ -459,6 +460,15 @@ Failed logins are counted per username and per client IP. Reaching the limit ins
 |---|---|---|
 | `log_source` | `/var/log/syslog` | Log file to monitor (Linux) |
 | `log_read_lines` | `100` | Lines to read per cycle |
+
+#### Phase 37: Blocklist Enforcer (Client-side, dry run only)
+
+| Key | Default | Description |
+|---|---|---|
+| `enforcer_enabled` | `false` | Fetch the signed blocklist and log what would be blocked. Never changes the firewall |
+| `enforcer_pubkey` | `certs/blocklist.pub` | Public half (PEM) of the server's `blocklist_signing_key` |
+| `enforcer_allowlist` | _(empty)_ | Comma-separated IPs and CIDRs this agent must never block |
+| `enforcer_poll_s` | `30` | Seconds between requests (5 to 3600) |
 
 #### Phase 6: FIM (Client-side)
 
@@ -684,7 +694,7 @@ Seven built-in playbooks map detection events to automated response actions:
 
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 
-**Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet.
+**Blocks and quarantines are records.** The server keeps the lists; no agent or firewall enforces them yet. An agent with `enforcer_enabled` fetches the blocklist and logs what it would block (dry run only, see `docs/BLOCKLIST_PROTOCOL.md`).
 
 **Guardrails (Phase 36).** Every action except log and webhook passes these checks first. The audit trail records the result as `done`, `dry_run`, `refused` or `failed`.
 

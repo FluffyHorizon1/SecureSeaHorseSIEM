@@ -39,6 +39,7 @@ set(SEAHORSE_TESTS
     test_wire_auth_log
     test_syslog_listener
     test_ir_guardrails
+    test_blocklist_enforcer
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -129,6 +130,17 @@ if(TARGET test_ir_guardrails)
     target_link_libraries(test_ir_guardrails PRIVATE Threads::Threads)
     if(WIN32)
         target_link_libraries(test_ir_guardrails PRIVATE ws2_32)
+    endif()
+endif()
+
+if(TARGET test_blocklist_enforcer)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_blocklist_enforcer PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(test_blocklist_enforcer PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+    if(WIN32)
+        target_link_libraries(test_blocklist_enforcer PRIVATE ws2_32)
     endif()
 endif()
 

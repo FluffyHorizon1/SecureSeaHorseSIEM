@@ -74,6 +74,7 @@ using SOCKET = int;
 #include "mtls_peer.h"            // Read the verified peer certificate
 #include "rate_limiter.h"          // Login brute-force throttle
 #include "dashboard_html.h"       // Phase 7: Embedded web dashboard
+#include "blocklist_wire.h"
 #include "incident_response.h"    // Phase 8: Incident response automation
 #include "fleet_manager.h"        // Phase 9: Agent fleet management
 #include "network_inspector.h"    // Phase 10: Network deep inspection
@@ -113,6 +114,7 @@ static std::unique_ptr<ThreatIntelEngine>  threat_intel;     // Phase 5
 static std::unique_ptr<FimMonitor>         fim_monitor;      // Phase 6
 static std::unique_ptr<RestServer>         rest_server;      // Phase 7
 static std::unique_ptr<IncidentResponseEngine> ir_engine;  // Phase 8
+static seahorse::PkeyPtr                   blocklist_key;  // Phase 37, null = off
 static std::unique_ptr<FleetManager>       fleet_mgr;       // Phase 9
 static std::unique_ptr<NetworkInspector>   net_inspector;   // Phase 10
 static std::unique_ptr<CorrelationEngine>  correlator;     // Phase 15
@@ -1181,6 +1183,34 @@ bool send_heartbeat_pong(SSL* ssl, const HeartbeatPayload& ping, const uint8_t* 
     return true;
 }
 
+// Phase 37: answer an agent's request with the live blocks, signed. False only
+// when the connection is gone.
+static bool send_blocklist(SSL* ssl, int32_t device_id, const std::string& nonce,
+                           const uint8_t* hmac_key) {
+    std::vector<seahorse::BlocklistItem> items;
+    bool complete = true;
+    if (ir_engine) {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        for (const auto& b : ir_engine->get_blocklist())
+            complete = seahorse::add_blocklist_item(items, b.ip, b.expires_at_ms, now_ms) && complete;
+    }
+    if (!complete)
+        logger->log(AsyncLogger::ERROR_LOG, "Blocklist: more than "
+            + std::to_string(seahorse::kBlocklistMaxEntries) + " blocks, agents get a partial list");
+
+    const std::string body = seahorse::sign_blocklist(blocklist_key.get(),
+        seahorse::blocklist_text(device_id, nonce, items));
+    if (body.empty()) {
+        logger->log(AsyncLogger::ERROR_LOG, "Blocklist: signing failed, nothing sent");
+        return true;
+    }
+    PacketHeaderV2 hdr = build_v2_header(MSG_BLOCKLIST, static_cast<uint32_t>(body.size()),
+        reinterpret_cast<const uint8_t*>(body.data()), hmac_key);
+    return send_exact_ssl(ssl, &hdr, sizeof(hdr))
+        && send_exact_ssl(ssl, body.data(), body.size());
+}
+
 // =============================================================================
 // CLIENT HANDLER -- v2 HMAC required; v1 only when allow_protocol_v1 is set
 // =============================================================================
@@ -1400,6 +1430,25 @@ void handle_client_ssl(SSL* ssl, SOCKET sock) {
                             + " peer_ip=" + session.peer_ip);
                         if (!send_heartbeat_pong(ssl, *ping, hmac_key)) goto session_end;
                     }
+                    break;
+                }
+                case MSG_BLOCKLIST_REQ: {
+                    int32_t claimed = 0;
+                    std::string nonce;
+                    if (!seahorse::parse_blocklist_request(
+                            std::string(payload.begin(), payload.end()), claimed, nonce)) {
+                        logger->log(AsyncLogger::WARN, "Malformed blocklist request from " + session.peer_ip);
+                        break;
+                    }
+                    if (!gate_claimed_device(session, claimed, "BLOCKLIST")) break;
+                    if (!blocklist_key) {
+                        static std::atomic<bool> told{false};
+                        if (!told.exchange(true))
+                            logger->log(AsyncLogger::WARN, "An agent asked for the blocklist, but "
+                                "blocklist_signing_key is not set. Not answering.");
+                        break;
+                    }
+                    if (!send_blocklist(ssl, claimed, nonce, hmac_key)) goto session_end;
                     break;
                 }
                 case MSG_FIM_REPORT: {
@@ -1897,6 +1946,17 @@ int main(int argc, char* argv[]) {
                 logger->log(AsyncLogger::ERROR_LOG, "Incident Response: forced to dry run: " + p);
         } else {
             logger->log(AsyncLogger::INFO, "Incident Response: disabled.");
+        }
+
+        // Phase 37: without a key the list is not handed out at all.
+        const std::string key_path = conf.get("blocklist_signing_key", "");
+        if (!key_path.empty()) {
+            blocklist_key = seahorse::load_ed25519_pem(key_path, true);
+            if (blocklist_key)
+                logger->log(AsyncLogger::INFO, "Agent blocklist: ENABLED | signed with " + key_path);
+            else
+                logger->log(AsyncLogger::ERROR_LOG, "Agent blocklist: OFF, blocklist_signing_key is "
+                    "not a readable, unencrypted Ed25519 private key: " + key_path);
         }
     }
 

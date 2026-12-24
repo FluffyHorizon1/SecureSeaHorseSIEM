@@ -79,6 +79,8 @@ enum MsgType : uint8_t {
     MSG_TAMPER_EVENT   = 0x0B,  // Phase 17 (v3.5.0): client self-protection alert
     MSG_LOG_BATCH      = 0x0C,  // Auth / syslog batch (variable-length records)
     MSG_DECEPTION      = 0x0D,  // Chimera deception batch (CHIMERA-DECEPTION/1)
+    MSG_BLOCKLIST_REQ  = 0x0E,  // Phase 37: client asks for the signed blocklist
+    MSG_BLOCKLIST      = 0x0F,  // Phase 37: server -> client, SSH-BLOCKLIST/1
 };
 
 // =============================================================================
