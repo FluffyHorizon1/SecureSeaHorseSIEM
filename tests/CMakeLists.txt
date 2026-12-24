@@ -24,6 +24,8 @@ set(SEAHORSE_TESTS
     test_ml
     test_auth_parsers
     test_auth_log_ingest
+    test_auth_long_records
+    test_fim_severity
     test_log_tail
     test_parsers
     test_conf_honest
@@ -135,6 +137,19 @@ endif()
 
 if(TARGET test_socket_io AND WIN32)
     target_link_libraries(test_socket_io PRIVATE ws2_32)
+endif()
+
+# Runs each ingest case on a std::thread, as a server pool worker does.
+if(TARGET test_auth_long_records)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_auth_long_records PRIVATE Threads::Threads)
+endif()
+
+# FimMonitor pulls in fim_common.h (OpenSSL headers); cases run on a std::thread.
+if(TARGET test_fim_severity)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_fim_severity PRIVATE OpenSSL::Crypto Threads::Threads)
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
