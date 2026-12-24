@@ -674,6 +674,15 @@ int main() {
         CHECK(on.window_size() == 1);
     }
 
+    // ---- a DNS finding keeps the whole name as evidence --------------------
+    {
+        NetworkFinding nf;
+        nf.indicator = std::string(240, 'q') + ".evil.net";
+        CHECK(network_finding_evidence(nf) == nf.indicator);
+        nf.raw_evidence = "snippet";
+        CHECK(network_finding_evidence(nf) == "snippet");
+    }
+
     // ---- server.cpp feeds the correlator and the IR engine through them -----
     {
         const std::string server =
@@ -682,6 +691,7 @@ int main() {
         CHECK(server.find("correlator->ingest(corr_event_from_threat(t))") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_ioc(") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_network_finding(nf))") != std::string::npos);
+        CHECK(server.find("network_finding_evidence(nf));") != std::string::npos);
         CHECK(server.find("corr_events_from_fim_alerts(alerts)) correlator->ingest(ce)") != std::string::npos);
         CHECK(server.find("correlator->ingest(corr_event_from_fim(") == std::string::npos);   // not per file
         CHECK(server.find("correlator->ingest(corr_event_from_suspicious_process(") != std::string::npos);

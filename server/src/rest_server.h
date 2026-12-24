@@ -14,7 +14,7 @@
 //   - JSON response builder (no external dependency)
 //   - Route registration with method + path matching
 //   - Static file serving for embedded dashboard
-//   - Thread-per-request model using the existing thread pool pattern
+//   - One thread per request, up to a fixed number at a time
 // =============================================================================
 
 #ifdef _WIN32
@@ -48,6 +48,8 @@ typedef int socklen_t;
 #include <algorithm>
 #include <thread>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <mutex>
 #include <cstring>
 #include <cstdint>
@@ -160,6 +162,7 @@ struct HttpResponse {
             case 405: return "Method Not Allowed";
             case 429: return "Too Many Requests";
             case 500: return "Internal Server Error";
+            case 503: return "Service Unavailable";
             default:  return "Unknown";
         }
     }
@@ -255,7 +258,11 @@ struct RestConfig {
     std::string api_token     = "";        // Static bearer token. Empty = NO static credential (see rest_authorize)
     std::string cors_origin   = "";        // Access-Control-Allow-Origin; empty = no CORS header (same-origin only)
     int         max_body_size = 1024 * 64; // 64KB max request body
-    int         read_timeout  = 5;         // Seconds
+    int         read_timeout  = 5;         // Seconds without a byte from the client
+    // Limits for clients that are slow or do not mean well. Not in server.conf.
+    int         max_connections  = 64;     // Handled at the same time; further ones are closed
+    int         request_deadline = 10;     // Seconds to receive a whole request
+    int         send_timeout     = 10;     // Seconds without the client taking a byte
     // Direct-peer IPv4 addresses (no CIDR) of reverse proxies whose
     // X-Forwarded-For header may be honoured. Empty (the default) = XFF is
     // always ignored. See effective_client_ip().
@@ -583,6 +590,12 @@ public:
         if (listener_thread_.joinable()) {
             listener_thread_.join();
         }
+        // The request threads are detached and use this object and whatever the
+        // handlers refer to. The longest a handler takes is one database query
+        // that runs into its time limit.
+        const auto give_up = Clock::now() + std::chrono::seconds(40);
+        while (active_ > 0 && Clock::now() < give_up)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     bool is_running() const { return running_; }
@@ -591,12 +604,15 @@ public:
     const RestConfig& config() const { return config_; }
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     RestConfig config_;
     std::vector<Route> routes_;
     SOCKET listen_sock_ = INVALID_SOCKET;
     std::thread listener_thread_;
     std::atomic<bool> running_{false};
     std::atomic<size_t> total_requests_{0};
+    std::atomic<int> active_{0};
 
     // =========================================================================
     // ACCEPT LOOP
@@ -606,16 +622,74 @@ private:
             sockaddr_in client_addr{};
             socklen_t client_len = sizeof(client_addr);
             SOCKET client = accept(listen_sock_, (sockaddr*)&client_addr, &client_len);
-            if (client == INVALID_SOCKET) continue;
+            if (client == INVALID_SOCKET) {
+                // The connection stays pending, so accept() would fail again at
+                // once and this loop would take a whole core.
+                if (out_of_descriptors())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                continue;
+            }
+            // Nobody has authenticated yet. Without a cap anyone who can reach
+            // the port could use up the threads and descriptors the agents need.
+            if (active_ >= config_.max_connections) {
+                closesocket(client);
+                continue;
+            }
 
             char ipbuf[INET_ADDRSTRLEN] = {0};
             std::string peer;
             if (inet_ntop(AF_INET, &client_addr.sin_addr, ipbuf, sizeof(ipbuf))) peer = ipbuf;
 
             // Handle in detached thread (simple model -- sufficient for dashboard)
-            std::thread([this, client, peer]() {
-                handle_request(client, peer);
-            }).detach();
+            ++active_;
+            try {
+                std::thread([this, client, peer]() {
+                    // An exception that leaves a thread ends the whole process.
+                    try { handle_request(client, peer); }
+                    catch (...) { closesocket(client); }
+                    --active_;
+                }).detach();
+            } catch (const std::exception&) {   // no thread to be had
+                closesocket(client);
+                --active_;
+            }
+        }
+    }
+
+    // About the accept() that has just failed.
+    static bool out_of_descriptors() {
+#ifdef _WIN32
+        const int e = WSAGetLastError();
+        return e == WSAEMFILE || e == WSAENOBUFS;
+#else
+        return errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM;
+#endif
+    }
+
+    // `option` is SO_RCVTIMEO or SO_SNDTIMEO.
+    static void set_timeout(SOCKET sock, int option, int ms) {
+#ifdef _WIN32
+        DWORD timeout = static_cast<DWORD>(ms);
+        setsockopt(sock, SOL_SOCKET, option, (const char*)&timeout, sizeof(timeout));
+#else
+        struct timeval tv;
+        tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
+        setsockopt(sock, SOL_SOCKET, option, (const char*)&tv, sizeof(tv));
+#endif
+    }
+
+    // In pieces, so that send_timeout limits a stall and not the transfer of a
+    // large answer. A client that takes a little now and then is cut off after
+    // a minute.
+    void send_response(SOCKET sock, const std::string& wire) const {
+        set_timeout(sock, SO_SNDTIMEO, config_.send_timeout * 1000);
+        const auto give_up = Clock::now() + std::chrono::seconds(60);
+        size_t sent = 0;
+        while (sent < wire.size() && Clock::now() < give_up) {
+            const size_t piece = (std::min)(wire.size() - sent, static_cast<size_t>(65536));
+            const int n = seahorse_send(sock, wire.data() + sent, static_cast<int>(piece));
+            if (n <= 0) return;
+            sent += static_cast<size_t>(n);
         }
     }
 
@@ -625,35 +699,33 @@ private:
     void handle_request(SOCKET sock, const std::string& peer = "") {
         total_requests_++;
 
-        // Set read timeout
-#ifdef _WIN32
-        DWORD timeout = config_.read_timeout * 1000;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
-#else
-        struct timeval tv;
-        tv.tv_sec = config_.read_timeout; tv.tv_usec = 0;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-#endif
-
         // Read request (up to max body size + headers)
         // Defense in depth:
-        //  - SO_RCVTIMEO set above limits individual recv() stalls
-        //  - max_iterations caps slowloris attempts (one-byte-at-a-time)
+        //  - read_timeout limits individual recv() stalls
+        //  - request_deadline limits the whole request, so sending one byte at a
+        //    time does not keep the connection
         //  - Content-Length is parsed defensively with bounds + exception handling
         std::string raw;
         raw.reserve(4096);
         char buf[4096];
         int total_read = 0;
         const int max_total = config_.max_body_size + 16384;  // headers budget
-        int iterations = 0;
-        const int max_iterations = 1024;  // Cap recv() calls to prevent slowloris
+        const auto deadline = Clock::now() + std::chrono::seconds(config_.request_deadline);
 
         bool header_complete = false;
         int declared_content_len = -1;
         size_t headers_end_offset = 0;
 
-        while (total_read < max_total && iterations < max_iterations) {
-            iterations++;
+        while (total_read < max_total) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - Clock::now()).count();
+            if (left <= 0 || !running_) {
+                closesocket(sock);
+                return;
+            }
+            set_timeout(sock, SO_RCVTIMEO, static_cast<int>(
+                (std::min)(static_cast<int64_t>(left),
+                           static_cast<int64_t>(config_.read_timeout) * 1000)));
             int n = recv(sock, buf, sizeof(buf), 0);
             if (n <= 0) break;
             raw.append(buf, n);
@@ -723,8 +795,7 @@ private:
             resp.status_text = "No Content";
             resp.body = "";
             apply_cors(resp);
-            std::string wire = resp.serialize();
-            seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
+            send_response(sock, resp.serialize());
             closesocket(sock);
             return;
         }
@@ -762,8 +833,7 @@ private:
 
         // Send response
         apply_cors(resp);
-        std::string wire = resp.serialize();
-        seahorse_send(sock, wire.c_str(), static_cast<int>(wire.size()));
+        send_response(sock, resp.serialize());
         closesocket(sock);
     }
 

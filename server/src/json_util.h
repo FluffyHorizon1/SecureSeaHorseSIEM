@@ -42,53 +42,80 @@ inline void append_json_u_escape(std::string& out, unsigned int cp) {
     out.push_back(hex[cp & 0xF]);
 }
 
+// The sequence that starts at s[i]: its length in bytes, and whether it is
+// well-formed UTF-8. An ill-formed one stands for a single U+FFFD.
+struct Utf8Sequence {
+    size_t length = 1;
+    bool   well_formed = true;
+};
+
+inline Utf8Sequence utf8_sequence_at(const std::string& s, size_t i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) return {1, true};
+
+    size_t need = 0;
+    uint32_t cp = 0;
+    uint32_t min_cp = 0;
+    if ((c & 0xE0) == 0xC0) {
+        need = 2; cp = c & 0x1Fu; min_cp = 0x80u;
+    } else if ((c & 0xF0) == 0xE0) {
+        need = 3; cp = c & 0x0Fu; min_cp = 0x800u;
+    } else if ((c & 0xF8) == 0xF0) {
+        need = 4; cp = c & 0x07u; min_cp = 0x10000u;
+    } else {
+        return {1, false};
+    }
+    if (i + need > s.size()) return {1, false};
+
+    for (size_t k = 1; k < need; ++k) {
+        const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+        if ((cc & 0xC0) != 0x80) return {1, false};
+        cp = (cp << 6) | (cc & 0x3Fu);
+    }
+    const bool scalar = cp >= min_cp && cp <= 0x10FFFFu &&
+                        !(cp >= 0xD800u && cp <= 0xDFFFu);
+    return {need, scalar};
+}
+
 inline std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    const size_t n = s.size();
     size_t i = 0;
-    while (i < n) {
+    while (i < s.size()) {
         const unsigned char c = static_cast<unsigned char>(s[i]);
         if (c == '"') { out += "\\\""; ++i; continue; }
         if (c == '\\') { out += "\\\\"; ++i; continue; }
         if (c < 0x20) { append_json_u_escape(out, c); ++i; continue; }
-        if (c < 0x80) { out.push_back(static_cast<char>(c)); ++i; continue; }
 
-        size_t need = 0;
-        uint32_t cp = 0;
-        uint32_t min_cp = 0;
-        if ((c & 0xE0) == 0xC0) {
-            need = 2; cp = c & 0x1Fu; min_cp = 0x80u;
-        } else if ((c & 0xF0) == 0xE0) {
-            need = 3; cp = c & 0x0Fu; min_cp = 0x800u;
-        } else if ((c & 0xF8) == 0xF0) {
-            need = 4; cp = c & 0x07u; min_cp = 0x10000u;
-        } else {
-            append_json_u_escape(out, 0xFFFDu);
-            ++i;
-            continue;
-        }
+        const Utf8Sequence seq = utf8_sequence_at(s, i);
+        if (seq.well_formed) out.append(s, i, seq.length);
+        else append_json_u_escape(out, 0xFFFDu);
+        i += seq.length;
+    }
+    return out;
+}
 
-        if (i + need > n) {
-            append_json_u_escape(out, 0xFFFDu);
-            ++i;
-            continue;
-        }
-
-        bool cont_ok = true;
-        for (size_t k = 1; k < need; ++k) {
-            const unsigned char cc = static_cast<unsigned char>(s[i + k]);
-            if ((cc & 0xC0) != 0x80) { cont_ok = false; break; }
-            cp = (cp << 6) | (cc & 0x3Fu);
-        }
-        if (!cont_ok || cp < min_cp || cp > 0x10FFFFu ||
-            (cp >= 0xD800u && cp <= 0xDFFFu)) {
-            append_json_u_escape(out, 0xFFFDu);
-            i += cont_ok ? need : 1;
-            continue;
-        }
-        out.append(s.data() + static_cast<std::ptrdiff_t>(i), need);
-        i += need;
+// `s` as text PostgreSQL accepts: ill-formed UTF-8 becomes U+FFFD, exactly
+// where json_escape would put one, and NUL, which no text column can hold, is
+// dropped. The result is cut after a whole character to at most `max_chars`
+// characters and `max_bytes` bytes.
+inline std::string clean_utf8(const std::string& s,
+                              size_t max_chars = std::string::npos,
+                              size_t max_bytes = std::string::npos) {
+    static const std::string replacement = "\xEF\xBF\xBD";
+    std::string out;
+    size_t chars = 0;
+    size_t i = 0;
+    while (i < s.size() && chars < max_chars) {
+        const Utf8Sequence seq = utf8_sequence_at(s, i);
+        const size_t at = i;
+        i += seq.length;
+        if (s[at] == '\0') continue;
+        const size_t add = seq.well_formed ? seq.length : replacement.size();
+        if (add > max_bytes - out.size()) break;
+        if (seq.well_formed) out.append(s, at, seq.length);
+        else out += replacement;
+        ++chars;
     }
     return out;
 }
@@ -182,6 +209,87 @@ inline std::string json_encode_table(const std::vector<std::vector<JsonCell>>& r
     }
     json.push_back(']');
     return json;
+}
+
+inline void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80u) {
+        out.push_back(static_cast<char>(cp));
+        return;
+    }
+    if (cp < 0x800u) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    } else {
+        if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        }
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    }
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+}
+
+// True when s[i] starts "\uXXXX"; `unit` is then its UTF-16 code unit.
+inline bool json_u_escape_at(const std::string& s, size_t i, uint32_t& unit) {
+    if (s.size() < 6 || i > s.size() - 6 || s[i] != '\\' || s[i + 1] != 'u') return false;
+    unit = 0;
+    for (size_t k = i + 2; k < i + 6; ++k) {
+        const char c = s[k];
+        uint32_t digit = 0;
+        if (c >= '0' && c <= '9') digit = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<uint32_t>(c - 'a') + 10u;
+        else if (c >= 'A' && c <= 'F') digit = static_cast<uint32_t>(c - 'A') + 10u;
+        else return false;
+        unit = (unit << 4) | digit;
+    }
+    return true;
+}
+
+// Phase 30: minimal JSON string-field extractor for REST bodies (no JSON dep).
+// Decodes every JSON escape; half of a surrogate pair becomes U+FFFD. Returns
+// "" if the field is absent, or if it contains a NUL: the value would end there
+// wherever it is used as a C string.
+inline std::string json_field(const std::string& body, const std::string& key) {
+    std::string needle = "\"" + key + "\"";
+    size_t k = body.find(needle);
+    if (k == std::string::npos) return "";
+    size_t colon = body.find(':', k + needle.size());
+    if (colon == std::string::npos) return "";
+    size_t i = colon + 1;
+    while (i < body.size() && (body[i]==' '||body[i]=='\t'||body[i]=='\n'||body[i]=='\r')) i++;
+    if (i >= body.size() || body[i] != '"') return "";
+    i++;
+    std::string out;
+    while (i < body.size() && body[i] != '"') {
+        uint32_t unit = 0;
+        if (json_u_escape_at(body, i, unit)) {
+            i += 6;
+            uint32_t cp = unit;
+            uint32_t low = 0;
+            if (unit >= 0xD800u && unit <= 0xDBFFu && json_u_escape_at(body, i, low)
+                && low >= 0xDC00u && low <= 0xDFFFu) {
+                cp = 0x10000u + ((unit - 0xD800u) << 10) + (low - 0xDC00u);
+                i += 6;
+            } else if (unit >= 0xD800u && unit <= 0xDFFFu) {
+                cp = 0xFFFDu;
+            }
+            append_utf8(out, cp);
+        } else if (body[i] == '\\' && i + 1 < body.size()) {
+            char n = body[i+1];
+            if      (n=='"')  out += '"';
+            else if (n=='\\') out += '\\';
+            else if (n=='/')  out += '/';
+            else if (n=='b')  out += '\b';
+            else if (n=='f')  out += '\f';
+            else if (n=='n')  out += '\n';
+            else if (n=='t')  out += '\t';
+            else if (n=='r')  out += '\r';
+            else              out += n;
+            i += 2;
+        } else { out += body[i++]; }
+    }
+    return out.find('\0') == std::string::npos ? out : std::string();
 }
 
 // Raw JSON number after "key", or empty if that value is not a JSON number.

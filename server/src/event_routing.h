@@ -118,6 +118,13 @@ inline CorrEvent corr_event_from_network_finding(const NetworkFinding& nf) {
     return ce;
 }
 
+// The evidence stored for a finding. DNS findings carry no snippet, and
+// sub_type holds only the first 128 characters of a name, so the whole name is
+// kept here.
+inline const std::string& network_finding_evidence(const NetworkFinding& nf) {
+    return nf.raw_evidence.empty() ? nf.indicator : nf.raw_evidence;
+}
+
 // Process flagged suspicious in a process report (process_process_report).
 inline CorrEvent corr_event_from_suspicious_process(int32_t device_id, int64_t timestamp_ms,
                                                     const std::string& peer_ip,
