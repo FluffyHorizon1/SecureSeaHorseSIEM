@@ -46,6 +46,7 @@ set(SEAHORSE_TESTS
     test_wire_auth_log
     test_syslog_listener
     test_ir_guardrails
+    test_syslog_hits
     test_rbac
     test_traffic_classifier
     test_baseline
@@ -55,6 +56,7 @@ set(SEAHORSE_TESTS
     test_correlation_rules
     test_ir_actions
     test_manual_examples
+    test_network_inspector
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -101,6 +103,19 @@ if(TARGET test_syslog_listener)
     if(WIN32)
         target_link_libraries(test_syslog_listener PRIVATE ws2_32)
     endif()
+endif()
+
+# test_syslog_hits includes syslog_ingestor.h (OpenSSL, sockets) and reads
+# server.cpp.
+if(TARGET test_syslog_hits)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_syslog_hits PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(test_syslog_hits PRIVATE ws2_32)
+    endif()
+    target_compile_definitions(test_syslog_hits PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
 endif()
 
 # test_telemetry_text reads server.cpp.

@@ -4,9 +4,11 @@
 #include "sigma_ingest.h"
 #include "alert_engine.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 static std::filesystem::path temp_dir(const std::string& name) {
@@ -204,6 +206,136 @@ int main() {
         sc.rules_dir = rules;
         CHECK_NOTHROW(pipe.load(sc));
         CHECK(pipe.rule_count() == 2);
+    }
+
+    // The level is stored in lower case; an unknown one becomes medium, the
+    // default, and the warning names the rule.
+    {
+        auto dir = temp_dir("seahorse_sigma_level");
+        const std::pair<const char*, const char*> cases[] = {
+            {"level: Critical\n", "critical"}, {"level: HIGH\n", "high"},
+            {"level: Informational\n", "informational"}, {"", "medium"},
+            {"level: urgent\n", "medium"},
+        };
+        int n = 0;
+        for (const auto& c : cases) {
+            const std::string id = "level-" + std::to_string(n++);
+            write_file(dir / (id + ".yml"), "title: T " + id + "\nid: " + id + "\n" + c.first
+                       + "detection:\n  s:\n    - 'needle'\n  condition: s\n");
+        }
+        seahorse::sigma::SigmaPipeline pipe;
+        seahorse::sigma::SigmaPipeline::Config sc;
+        sc.enabled = true;
+        sc.rules_dir = dir;
+        std::vector<std::string> warnings;
+        CHECK(pipe.load(sc, [&](const std::string& m) {
+            if (m.find("sigma rule warning: ") == 0) warnings.push_back(m);
+        }) == 5);
+        const auto hits = pipe.evaluate_and_alert("a needle", 1, "192.0.2.1", nullptr);
+        CHECK(hits.size() == 5);
+        for (size_t i = 0; i < hits.size() && i < 5; ++i) CHECK(hits[i].level == cases[i].second);
+        CHECK(warnings.size() == 1);
+        CHECK(warnings.size() == 1
+              && warnings[0].find("rule 'T level-4': unknown level 'urgent'") != std::string::npos);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // The server supplies the raw line and no fields. A rule that needs more
+    // is named, and so is one whose exclusion can therefore never apply.
+    {
+        auto dir = temp_dir("seahorse_sigma_support");
+        const auto rule = [&](const char* file, const std::string& detection) {
+            write_file(dir / (std::string(file) + ".yml"), std::string("title: ") + file + "\nid: " + file
+                       + "\nlevel: high\ndetection:\n" + detection);
+        };
+        const std::string evil = "  s:\n    - 'evil.exe'\n";
+        const std::string user = "  filter:\n    User: 'SYSTEM'\n";
+        const std::string quiet = "  filter:\n    - 'quiet'\n";
+        rule("a_keywords", evil + "  condition: s\n");
+        rule("b_raw_field", "  s:\n    _raw|contains: 'evil'\n    message|contains: 'exe'\n  condition: s\n");
+        rule("c_field", "  s:\n    Image|endswith: 'evil.exe'\n  condition: s\n");
+        rule("d_and_field", evil + user + "  condition: s and filter\n");
+        rule("e_not_field", evil + user + "  condition: s and not filter\n");
+        rule("f_not_raw", evil + quiet + "  condition: s and not filter\n");
+        rule("g_not_one_of", evil + "  filter_a:\n    - 'quiet'\n  filter_b:\n    Image: x\n"
+                             "  condition: s and not 1 of filter*\n");
+        rule("h_not_undefined", evil + "  condition: s and not fliter\n");
+        rule("i_or_field", evil + user + "  condition: s or filter\n");
+        rule("j_double_not", evil + user + "  condition: s and not (not filter)\n");
+        rule("k_all_of_them", evil + user + "  condition: all of them\n");
+        rule("l_not_group", evil + user + "  condition: not (filter or s)\n");
+
+        seahorse::sigma::SigmaPipeline pipe;
+        seahorse::sigma::SigmaPipeline::Config sc;
+        sc.enabled = true;
+        sc.rules_dir = dir;
+        std::vector<std::string> logs;
+        CHECK(pipe.load(sc, [&](const std::string& m) { logs.push_back(m); }) == 12);
+        CHECK(pipe.errors().empty());
+
+        const auto warning = [&](const std::string& title) {
+            std::string found;
+            for (const auto& m : logs)
+                if (m.find("sigma rule warning: ") == 0
+                    && m.find("rule '" + title + "': ") != std::string::npos) found += m;
+            return found;
+        };
+        const auto says = [&](const std::string& title, const std::string& what) {
+            const std::string w = warning(title);
+            const bool ok = w.find(what) != std::string::npos;
+            if (!ok) std::printf("    %s: \"%s\"\n", title.c_str(), w.c_str());
+            return ok;
+        };
+        const std::string over = "fires more often than it should, because the exclusion ";
+        CHECK(warning("a_keywords").empty());
+        CHECK(warning("b_raw_field").empty());
+        CHECK(says("c_field", "can never match: the server does not supply the field 'image'"));
+        CHECK(says("d_and_field", "can never match: the server does not supply the field 'user'"));
+        CHECK(says("e_not_field", over + "'filter' is never applied: the server does not supply the field 'user'"));
+        CHECK(warning("f_not_raw").empty());
+        CHECK(says("g_not_one_of", over + "'filter_b' is never applied"));
+        CHECK(says("h_not_undefined", over + "'fliter' is never applied: no selection is named 'fliter'"));
+        CHECK(says("i_or_field", "can match only in part"));
+        CHECK(says("j_double_not", "can never match"));
+        CHECK(says("k_all_of_them", "can never match"));
+        CHECK(says("l_not_group", over + "'filter' is never applied"));
+        CHECK(!logs.empty() && logs.back().find("loaded 12 rule(s)") != std::string::npos);
+        CHECK(!logs.empty() && logs.back().find("; 8 can match the raw log line") != std::string::npos);
+        CHECK(pipe.matchable_count() == 8);
+
+        // The count agrees with what the engine does on lines that satisfy the
+        // raw parts of the rules above.
+        std::vector<std::string> fired;
+        for (const char* line : {"run evil.exe", "nothing"})
+            for (const auto& h : pipe.evaluate_and_alert(line, 1, "192.0.2.1", nullptr))
+                fired.push_back(h.rule_id);
+        std::sort(fired.begin(), fired.end());
+        fired.erase(std::unique(fired.begin(), fired.end()), fired.end());
+        CHECK(fired.size() == 8);
+
+        // `---` between two rules does not separate them here: say so. One at
+        // the top or the end of a file is not worth a warning.
+        write_file(dir / "m_two.yml", "---\ntitle: one\nid: m1\ndetection:\n" + evil
+                   + "---  # next\ntitle: two\nid: m2\ndetection:\n" + quiet);
+        write_file(dir / "n_one.yml", "# header\n---\ntitle: n\nid: n\ndetection:\n" + evil + "---\n");
+        logs.clear();
+        CHECK(pipe.load(sc, [&](const std::string& m) { logs.push_back(m); }) == 14);
+        size_t several = 0;
+        for (const auto& m : logs)
+            if (m.find("holds several rules") != std::string::npos) {
+                ++several;
+                CHECK(m.find("sigma rule warning: ") == 0 && m.find("m_two.yml") != std::string::npos);
+            }
+        CHECK(several == 1);
+        std::filesystem::remove(dir / "m_two.yml");
+        std::filesystem::remove(dir / "n_one.yml");
+
+        // A second load starts from zero.
+        CHECK(pipe.load(sc) == 12);
+        CHECK(pipe.matchable_count() == 8);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
     }
 
     TEST_MAIN_RETURN();

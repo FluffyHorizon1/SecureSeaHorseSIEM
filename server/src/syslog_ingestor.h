@@ -9,7 +9,8 @@
 //
 // TCP 6514 with mTLS is implemented (off unless syslog_listener_enabled).
 // UDP 514 and plain TCP are not. Parsed events are handed to the sink the
-// server wires to the regex engine, the correlator, and security_events.
+// server wires to the regex engine; hits go to security_events, the correlator,
+// the alert engine and the server log (syslog_hits.h).
 // =============================================================================
 #pragma once
 
@@ -25,7 +26,9 @@
 #else
 #include <cerrno>
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -50,6 +53,7 @@ inline void syslog_close_socket(SyslogSocket fd) {
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
+#include "crypto_utils.h"
 #include "mtls_identity.h"
 #include "mtls_peer.h"
 
@@ -98,6 +102,7 @@ struct SyslogCounters {
     uint64_t rate_limited = 0;
     uint64_t parse_failures = 0;
     uint64_t refused_connections = 0;
+    uint64_t idle_closed = 0;
 };
 
 enum class FrameKind { NeedMore, Ok, TooLarge, Bad };
@@ -130,9 +135,14 @@ public:
         int         max_events_per_sec = 500;
         int         device_id = 9000;
         int         handshake_timeout_s = 10;
-        int         idle_timeout_s = 120;
+        int         idle_timeout_s = 120;     // since the last complete message
         SSL_CTX*    tls_ctx = nullptr;   // not owned; required for TcpTls
     };
+
+    // Connections that have not finished the TLS handshake are limited by
+    // this, not by max_connections, so clients without a certificate cannot
+    // use up the collector slots.
+    static constexpr int kMaxHandshakes = 32;
 
     using Runner = std::function<void(std::function<void()>)>;
     using LogFn = std::function<void(const std::string&)>;
@@ -168,9 +178,17 @@ private:
 
     void accept_loop(LiveListener* live);
     void serve_connection(SyslogSocket fd, const ListenerConfig& cfg);
+    // Handshake and certificate check. Returns nullptr (counted and logged)
+    // unless the peer is an accepted collector; device_id is then its id.
+    // The caller closes fd either way.
+    SSL* accept_collector(SyslogSocket fd, const ListenerConfig& cfg,
+                          const std::string& peer, int32_t& device_id);
+    void read_messages(SSL* ssl, const ListenerConfig& cfg,
+                       const std::string& peer, int32_t device_id);
     void log_line(const std::string& line);
-    bool admit(int max_connections);
-    void release_slot();
+    void count(uint64_t SyslogCounters::*field);
+    bool take_slot(int& used, int limit);
+    void release_slot(int& used);
     // Join connection threads whose work has finished and drop them from
     // conn_threads_. Safe to call from the accept loop; stop() joins the rest.
     void reap_finished_connections();
@@ -189,8 +207,9 @@ private:
     std::vector<LiveListener>   live_;
     std::atomic<bool>           running_{false};
     mutable std::mutex          listeners_mu_;
-    std::mutex                  admit_mu_;
-    int                         active_ = 0;
+    std::mutex                  admit_mu_;      // active_ and handshaking_
+    int                         active_ = 0;    // collectors past the handshake
+    int                         handshaking_ = 0;
     mutable std::mutex          conn_mu_;
     std::vector<std::unique_ptr<ConnThread>> conn_threads_;
     mutable std::mutex          counter_mu_;
@@ -462,9 +481,13 @@ inline bool syslog_bind_is_loopback(const std::string& bind_addr) {
     return bind_addr == "127.0.0.1" || bind_addr == "localhost";
 }
 
+// crl_path is the server-wide key: empty skips the check; otherwise the file
+// has to load, and is read again on each handshake as on the agent port.
+// Returns nullptr when anything that was configured cannot be used.
 inline SSL_CTX* create_syslog_tls_context(const std::string& cert_path,
                                           const std::string& key_path,
-                                          const std::string& ca_path) {
+                                          const std::string& ca_path,
+                                          const std::string& crl_path = "") {
     SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return nullptr;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
@@ -472,7 +495,14 @@ inline SSL_CTX* create_syslog_tls_context(const std::string& cert_path,
                           | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1
                           | SSL_OP_NO_COMPRESSION
                           | SSL_OP_CIPHER_SERVER_PREFERENCE
-                          | SSL_OP_NO_RENEGOTIATION);
+                          | SSL_OP_NO_RENEGOTIATION
+                          | SSL_OP_NO_TICKET);
+    // No session resumption. A resumed handshake does not verify the client
+    // certificate again, so a certificate revoked since the first connection
+    // would still be let in. With resumption off, a collector that offers an
+    // old session simply gets a full handshake.
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_num_tickets(ctx, 0);
     SSL_CTX_set_cipher_list(ctx,
         "ECDHE-ECDSA-AES256-GCM-SHA384:"
         "ECDHE-RSA-AES256-GCM-SHA384:"
@@ -483,7 +513,8 @@ inline SSL_CTX* create_syslog_tls_context(const std::string& cert_path,
     if (SSL_CTX_use_certificate_file(ctx, cert_path.c_str(), SSL_FILETYPE_PEM) <= 0
         || SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) <= 0
         || SSL_CTX_check_private_key(ctx) != 1
-        || SSL_CTX_load_verify_locations(ctx, ca_path.c_str(), nullptr) <= 0) {
+        || SSL_CTX_load_verify_locations(ctx, ca_path.c_str(), nullptr) <= 0
+        || (!crl_path.empty() && !load_crl(ctx, crl_path))) {
         SSL_CTX_free(ctx);
         return nullptr;
     }
@@ -506,6 +537,32 @@ inline void syslog_set_timeouts(SyslogSocket fd, int seconds) {
 #endif
 }
 
+inline bool syslog_set_nonblocking(SyslogSocket fd, bool on) {
+#ifdef _WIN32
+    u_long mode = on ? 1ul : 0ul;
+    return ioctlsocket(fd, static_cast<long>(FIONBIO), &mode) == 0;
+#else
+    const int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
+#endif
+}
+
+// Waits until fd is readable (or writable) or timeout_ms has passed.
+inline void syslog_wait_ready(SyslogSocket fd, bool for_write, int timeout_ms) {
+#ifdef _WIN32
+    WSAPOLLFD p{};
+    p.fd = fd;
+    p.events = static_cast<SHORT>(for_write ? POLLOUT : POLLIN);
+    (void)WSAPoll(&p, 1, timeout_ms);
+#else
+    pollfd p{};
+    p.fd = fd;
+    p.events = static_cast<short>(for_write ? POLLOUT : POLLIN);
+    (void)::poll(&p, 1, timeout_ms);
+#endif
+}
+
 inline std::string syslog_peer_ip(SyslogSocket fd) {
     sockaddr_in peer{};
     socklen_t len = sizeof(peer);
@@ -519,17 +576,22 @@ inline void SyslogIngestor::log_line(const std::string& line) {
     if (logger_) logger_(line);
 }
 
-inline bool SyslogIngestor::admit(int max_connections) {
-    if (max_connections < 1) max_connections = 1;
+inline void SyslogIngestor::count(uint64_t SyslogCounters::*field) {
+    std::lock_guard<std::mutex> lock(counter_mu_);
+    counters_.*field += 1;
+}
+
+inline bool SyslogIngestor::take_slot(int& used, int limit) {
+    if (limit < 1) limit = 1;
     std::lock_guard<std::mutex> lock(admit_mu_);
-    if (active_ >= max_connections) return false;
-    ++active_;
+    if (used >= limit) return false;
+    ++used;
     return true;
 }
 
-inline void SyslogIngestor::release_slot() {
+inline void SyslogIngestor::release_slot(int& used) {
     std::lock_guard<std::mutex> lock(admit_mu_);
-    if (active_ > 0) --active_;
+    if (used > 0) --used;
 }
 
 inline SyslogCounters SyslogIngestor::counters() const {
@@ -667,29 +729,27 @@ inline void SyslogIngestor::accept_loop(LiveListener* live) {
         socklen_t plen = sizeof(peer);
         SyslogSocket client = accept(live->fd, reinterpret_cast<sockaddr*>(&peer), &plen);
         if (client == kInvalidSyslogSocket) continue;
-        if (!admit(live->cfg.max_connections)) {
-            {
-                std::lock_guard<std::mutex> lock(counter_mu_);
-                counters_.refused_connections++;
-            }
+        if (!take_slot(handshaking_, kMaxHandshakes)) {
+            count(&SyslogCounters::refused_connections);
             log_line("syslog: refused connection from " + syslog_peer_ip(client)
-                     + " (connection limit)");
+                     + " (" + std::to_string(kMaxHandshakes)
+                     + " unfinished handshakes)");
             syslog_close_socket(client);
             continue;
         }
         if (!running_) {
             syslog_close_socket(client);
-            release_slot();
+            release_slot(handshaking_);
             break;
         }
         ListenerConfig cfg = live->cfg;
         auto task = [this, client, cfg]() {
             serve_connection(client, cfg);
-            release_slot();
         };
-        // Own threads, capped by max_connections. The agent pool is not
-        // used, so a handshake cannot take an agent worker. The slot is
-        // marked finished when the task returns; the accept loop joins it.
+        // Own threads, capped by max_connections plus kMaxHandshakes. The
+        // agent pool is not used, so a handshake cannot take an agent worker.
+        // The slot is marked finished when the task returns; the accept loop
+        // joins it.
         if (runner_) {
             runner_(std::move(task));
         } else {
@@ -707,58 +767,75 @@ inline void SyslogIngestor::accept_loop(LiveListener* live) {
 
 inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConfig& cfg) {
     const std::string peer = syslog_peer_ip(fd);
-    auto bump = [&](uint64_t SyslogCounters::*field) {
-        std::lock_guard<std::mutex> lock(counter_mu_);
-        counters_.*field += 1;
-    };
+    int32_t device_id = cfg.device_id;
+    SSL* ssl = accept_collector(fd, cfg, peer, device_id);
+    // Only a peer with an accepted certificate may use up max_connections.
+    const bool admitted = ssl && take_slot(active_, cfg.max_connections);
+    if (admitted) {
+        release_slot(handshaking_);
+        count(&SyslogCounters::accepted);
+        read_messages(ssl, cfg, peer, device_id);
+    } else if (ssl) {
+        count(&SyslogCounters::refused_connections);
+        log_line("syslog: refused collector from " + peer + " (device "
+                 + std::to_string(device_id) + "): connection limit");
+    }
+    if (ssl) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+    }
+    syslog_close_socket(fd);
+    // Last, because stop() waits for the slots and the object may be gone after
+    // it. A refused connection keeps its handshake slot until here.
+    release_slot(admitted ? active_ : handshaking_);
+}
+
+inline SSL* SyslogIngestor::accept_collector(SyslogSocket fd, const ListenerConfig& cfg,
+                                             const std::string& peer, int32_t& device_id) {
     auto reject = [&]() {
-        bump(&SyslogCounters::rejected_handshake);
+        count(&SyslogCounters::rejected_handshake);
         log_line("syslog: rejected handshake from " + peer);
     };
-    if (!cfg.tls_ctx) {
-        reject();
-        syslog_close_socket(fd);
-        return;
-    }
-    syslog_set_timeouts(fd, cfg.handshake_timeout_s > 0 ? cfg.handshake_timeout_s : 10);
-    SSL* ssl = SSL_new(cfg.tls_ctx);
+    SSL* ssl = cfg.tls_ctx ? SSL_new(cfg.tls_ctx) : nullptr;
     if (!ssl) {
         reject();
-        syslog_close_socket(fd);
-        return;
+        return nullptr;
     }
     SSL_set_fd(ssl, static_cast<int>(fd));
     SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    // Non-blocking, so the deadline covers the whole handshake. A receive
+    // timeout on a blocking socket starts again with every byte, and a client
+    // that sends one byte at a time would never run into it.
     const auto deadline = std::chrono::steady_clock::now()
         + std::chrono::seconds(cfg.handshake_timeout_s > 0 ? cfg.handshake_timeout_s : 10);
     int acc = -1;
-    while (running_ && std::chrono::steady_clock::now() < deadline) {
-        acc = SSL_accept(ssl);
-        if (acc == 1) break;
-        const int err = SSL_get_error(ssl, acc);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            continue;
+    if (syslog_set_nonblocking(fd, true)) {
+        while (running_) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (left <= 0) break;
+            acc = SSL_accept(ssl);
+            if (acc == 1) break;
+            const int err = SSL_get_error(ssl, acc);
+            if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) break;
+            // At most 200 ms at a time, so stop() does not wait for a peer.
+            syslog_wait_ready(fd, err == SSL_ERROR_WANT_WRITE,
+                              left < 200 ? static_cast<int>(left) : 200);
         }
-        break;
     }
     X509* peer_cert = (acc == 1) ? seahorse_get_peer_cert(ssl) : nullptr;
     const bool peer_ok = acc == 1 && peer_cert != nullptr
-        && SSL_get_verify_result(ssl) == X509_V_OK;
+        && SSL_get_verify_result(ssl) == X509_V_OK
+        && syslog_set_nonblocking(fd, false);
     if (peer_cert) X509_free(peer_cert);
     if (!peer_ok) {
         reject();
         SSL_free(ssl);
-        syslog_close_socket(fd);
-        return;
+        return nullptr;
     }
-    bump(&SyslogCounters::accepted);
-    const int idle_s = cfg.idle_timeout_s > 0 ? cfg.idle_timeout_s : 120;
-    const auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(idle_s);
     // Slice the read so stop() returns without waiting out the idle timeout.
     syslog_set_timeouts(fd, 1);
 
-    int32_t device_id = cfg.device_id;
     CertNames names = cert_names_from_ssl(ssl);
     CertIdentity ident = derive_device_identity(names);
     switch (ident.status) {
@@ -770,15 +847,20 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
             break;
         case CertIdentityStatus::Ambiguous:
         case CertIdentityStatus::Invalid:
-            bump(&SyslogCounters::rejected_handshake);
+            count(&SyslogCounters::rejected_handshake);
             log_line("syslog: rejected certificate status="
                      + std::string(cert_identity_status_str(ident.status))
                      + " from " + peer);
             SSL_free(ssl);
-            syslog_close_socket(fd);
-            return;
+            return nullptr;
     }
+    return ssl;
+}
 
+inline void SyslogIngestor::read_messages(SSL* ssl, const ListenerConfig& cfg,
+                                          const std::string& peer, int32_t device_id) {
+    const int idle_s = cfg.idle_timeout_s > 0 ? cfg.idle_timeout_s : 120;
+    auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(idle_s);
     const size_t max_msg = cfg.max_message_bytes > 0
         ? static_cast<size_t>(cfg.max_message_bytes)
         : detail_syslog::kMaxMessage;
@@ -789,19 +871,34 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
     auto window_start = std::chrono::steady_clock::now();
     const int eps = cfg.max_events_per_sec > 0 ? cfg.max_events_per_sec : 500;
     bool drop = false;
-    while (running_ && !drop && std::chrono::steady_clock::now() < idle_deadline) {
+    while (running_ && !drop) {
+        if (std::chrono::steady_clock::now() >= idle_deadline) {
+            uint64_t idle_closes = 0;
+            {
+                std::lock_guard<std::mutex> lock(counter_mu_);
+                idle_closes = ++counters_.idle_closed;
+            }
+            log_line("syslog: closed idle connection from " + peer + " (device "
+                     + std::to_string(device_id) + "): no complete message for "
+                     + std::to_string(idle_s) + " s; "
+                     + std::to_string(idle_closes) + " idle close(s) since start");
+            break;
+        }
         FrameTake frame = take_syslog_frame(buf, max_msg);
         if (frame.kind == FrameKind::NeedMore) {
             if (buf.size() >= buf_cap) {
-                bump(&SyslogCounters::frame_too_large);
+                count(&SyslogCounters::frame_too_large);
                 log_line("syslog: frame too large from " + peer);
                 drop = true;
                 break;
             }
+            // Read no more than there is room for. What follows the message that
+            // is being received stays in the TLS layer until this one is taken.
             char tmp[4096];
-            const int n = SSL_read(ssl, tmp, sizeof(tmp));
+            const size_t room = buf_cap - buf.size();
+            const int n = SSL_read(ssl, tmp, static_cast<int>(room < sizeof(tmp) ? room : sizeof(tmp)));
             if (n <= 0) {
-                if (!running_ || std::chrono::steady_clock::now() >= idle_deadline) break;
+                if (!running_) break;
                 const int err = SSL_get_error(ssl, n);
                 if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) continue;
 #ifdef _WIN32
@@ -811,31 +908,28 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
 #endif
                 break;
             }
-            if (buf.size() + static_cast<size_t>(n) > buf_cap) {
-                bump(&SyslogCounters::frame_too_large);
-                log_line("syslog: frame too large from " + peer);
-                drop = true;
-                break;
-            }
             buf.append(tmp, static_cast<size_t>(n));
             continue;
         }
         if (frame.kind == FrameKind::Bad) {
-            bump(&SyslogCounters::frames_malformed);
+            count(&SyslogCounters::frames_malformed);
             log_line("syslog: malformed frame from " + peer);
             drop = true;
             break;
         }
         if (frame.kind == FrameKind::TooLarge) {
-            bump(&SyslogCounters::frame_too_large);
+            count(&SyslogCounters::frame_too_large);
             log_line("syslog: frame too large from " + peer);
             drop = true;
             break;
         }
         if (frame.consumed > buf.size()) break;
         buf.erase(0, frame.consumed);
+        // Only a complete message counts as activity: a peer that trickles
+        // bytes without ever finishing one is still closed.
+        idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(idle_s);
         if (frame.message.empty() || frame.message[0] != '<') {
-            bump(&SyslogCounters::parse_failures);
+            count(&SyslogCounters::parse_failures);
             continue;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -844,7 +938,7 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
             in_window = 0;
         }
         if (in_window >= eps) {
-            bump(&SyslogCounters::rate_limited);
+            count(&SyslogCounters::rate_limited);
             continue;
         }
         ++in_window;
@@ -852,10 +946,10 @@ inline void SyslogIngestor::serve_connection(SyslogSocket fd, const ListenerConf
         ev.device_id = device_id;
         ev.peer_ip = peer;
         if (sink_) sink_(ev);
+        // The time the sink took, for example on a slow database, is not the
+        // peer's: messages that arrived meanwhile must still be read.
+        idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(idle_s);
     }
-    SSL_shutdown(ssl);
-    SSL_free(ssl);
-    syslog_close_socket(fd);
 }
 
 inline void SyslogIngestor::stop() {
@@ -892,7 +986,7 @@ inline void SyslogIngestor::stop() {
         int active = 0;
         {
             std::lock_guard<std::mutex> lock(admit_mu_);
-            active = active_;
+            active = active_ + handshaking_;
         }
         if (active == 0) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));

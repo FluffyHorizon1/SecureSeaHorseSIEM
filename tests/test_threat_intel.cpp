@@ -293,7 +293,83 @@ int main() {
         CHECK(logged(log, "500 line(s) skipped", "1 indicator(s) loaded"));
     }
 
-    // 11. The sample feeds shipped in server/feeds load without a rejected
+    // 11. Severities are stored as the playbooks compare them: in lower case,
+    //     and one of the four known values.
+    {
+        std::vector<std::string> log;
+        auto ti = load_feed_text("seahorse_ti_severity",
+            "domain | upper.example | Critical | d\n"
+            "domain | shout.example | LOW | d\n"
+            "domain | absent.example\n"
+            "domain | long.example | critical (confirmed) | d\n"
+            "ip | 203.0.113.9 | x\"onclick=1 | d\n"
+            "cidr | 198.51.100.0/24 | Medium | d\n", log);
+        print_log(log);
+        const auto severity_of = [&](const std::string& ip, const std::string& text) {
+            const auto m = ti->match(ip, "", "", text);
+            return m.size() == 1 ? m[0].ioc.severity : std::string("?");
+        };
+        CHECK(ti->total_iocs() == 6);
+        CHECK(severity_of("", "query upper.example") == "critical");
+        CHECK(severity_of("", "query shout.example") == "low");
+        CHECK(severity_of("", "query absent.example") == "high");
+        CHECK(severity_of("", "query long.example") == "high");
+        CHECK(severity_of("203.0.113.9", "") == "high");
+        CHECK(severity_of("198.51.100.7", "") == "medium");
+        CHECK(log.size() == 2);
+        CHECK(logged(log, "feed.csv:4 ", "unknown severity 'critical (confirmed)'"));
+        CHECK(logged(log, "feed.csv:5 ", "Loaded as high"));
+
+        // The warnings are bounded like the ones for skipped lines.
+        std::string body;
+        for (int i = 0; i < 50; ++i) body += "domain | h" + std::to_string(i) + ".example | urgent\n";
+        log.clear();
+        ti = load_feed_text("seahorse_ti_severity", body, log);
+        CHECK(ti->total_iocs() == 50);
+        CHECK(log.size() == 11);
+        CHECK(logged(log, "50 line(s) with an unknown severity", "first 10 listed"));
+    }
+
+    // 12. A feeds_dir that does not exist is reported once and not created.
+    //     Feeds put there later are picked up by the reload check.
+    {
+        auto parent = fresh_dir("seahorse_ti_missing");
+        const auto dir = parent / "feeds";
+        std::vector<std::string> log;
+        ThreatIntelEngine::Config cfg;
+        cfg.feeds_dir = dir.string();
+        cfg.reload_interval_s = 0;
+        ThreatIntelEngine ti(cfg, [&log](const std::string& m) { log.push_back(m); });
+        print_log(log);
+        CHECK(log.size() == 1);
+        CHECK(logged(log, "feeds_dir not found", dir.string()));
+        CHECK(!std::filesystem::exists(dir));
+        CHECK(!ti.check_and_reload());
+        CHECK(log.size() == 1);
+
+        std::filesystem::create_directories(dir);
+        std::ofstream(dir / "late.csv") << "domain | late.example | high\n";
+        CHECK(ti.check_and_reload());
+        CHECK(ti.total_iocs() == 1);
+        CHECK(log.size() == 1);
+
+        // Removing the directory drops its indicators, with one warning.
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        CHECK(ti.check_and_reload());
+        CHECK(ti.total_iocs() == 0);
+        CHECK(!ti.check_and_reload());
+        CHECK(log.size() == 2);
+
+        // Nothing is said when the feature is off.
+        log.clear();
+        cfg.enabled = false;
+        ThreatIntelEngine off(cfg, [&log](const std::string& m) { log.push_back(m); });
+        CHECK(log.empty());
+        std::filesystem::remove_all(parent, ec);
+    }
+
+    // 13. The sample feeds shipped in server/feeds load without a rejected
     //     line: every non-comment line is an indicator.
     {
         auto dir = fresh_dir("seahorse_ti_samples");

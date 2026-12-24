@@ -9,7 +9,8 @@
 // SecureSeaHorse SIEM -- Phase 8: Incident Response Automation
 // =============================================================================
 // Provides:
-//   - Response actions: log, block IP, quarantine device, webhook, script
+//   - Response actions: log, block IP, quarantine device (webhook and script
+//     exist as action types but are not implemented and record a failure)
 //   - Playbook engine: maps severity+category to action chains
 //   - Cooldown/dedup: prevents action storms from repeated triggers
 //   - IP blocklist with expiry, device quarantine set
@@ -46,8 +47,8 @@ enum class ActionType {
     ACT_LOG,           // Log to incident log
     ACT_BLOCK_IP,      // Add IP to blocklist
     ACT_QUARANTINE,    // Mark device as quarantined
-    ACT_WEBHOOK,       // Fire HTTP webhook notification
-    ACT_SCRIPT,        // Execute local response script
+    ACT_WEBHOOK,       // HTTP webhook notification (not implemented)
+    ACT_SCRIPT,        // Local response script (not implemented)
     ACT_RATE_LIMIT,    // Apply rate limiting to source
     ACT_DISABLE_USER,  // Flag user account for disable
 };
@@ -592,13 +593,17 @@ private:
                 r.success = true;
                 r.detail = "Device quarantined: " + std::to_string(qa.incident.device_id);
                 break;
+            // Nothing in the server sends a request or runs a script. The
+            // audit must not claim it did, nor repeat the webhook URL: with
+            // Slack and others the URL is the credential.
             case ActionType::ACT_WEBHOOK:
-                r.success = !qa.action.target.empty();
-                r.detail = r.success ? "Webhook queued: " + qa.action.target : "No webhook URL";
+                r.target.clear();
+                r.success = false;
+                r.detail = "Webhook not sent: not implemented";
                 break;
             case ActionType::ACT_SCRIPT:
-                r.success = !qa.action.target.empty() && qa.action.target.find("..") == std::string::npos;
-                r.detail = r.success ? "Script queued: " + qa.action.target : "Invalid script path";
+                r.success = false;
+                r.detail = "Script not run: not implemented";
                 break;
             case ActionType::ACT_RATE_LIMIT:
                 r.success = true;

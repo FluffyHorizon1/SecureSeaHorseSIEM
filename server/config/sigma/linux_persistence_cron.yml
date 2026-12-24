@@ -10,7 +10,7 @@ logsource:
 detection:
   selection:
     - "crontab -e"
-    - "echo '* * * * *"
+    - "echo '\\* \\* \\* \\* \\*"       # five literal asterisks; an unescaped * is a wildcard
     - "/etc/cron.d/"
     - "/var/spool/cron/crontabs/"
   condition: selection

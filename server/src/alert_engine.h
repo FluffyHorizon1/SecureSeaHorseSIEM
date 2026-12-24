@@ -104,16 +104,18 @@ public:
         std::lock_guard<std::mutex> lock(state_mutex_);
 
         for (const auto& ev : events) {
-            // Record the event timestamp for this device+category
             DeviceCategoryKey key{device_id, ev.category};
-            event_history_[key].push_back(now);
 
             // Check if any threshold is breached
             for (const auto& thresh : config_.thresholds) {
                 if (thresh.category != ev.category) continue;
 
-                // Prune old events outside the window
+                // Record the event and prune old ones outside the window. A
+                // category without a threshold is not recorded: nothing would
+                // ever remove its entries again, and a firewall that sends
+                // block messages all day would use up the memory.
                 auto& history = event_history_[key];
+                history.push_back(now);
                 auto cutoff = now - std::chrono::seconds(thresh.window_sec);
                 while (!history.empty() && history.front() < cutoff) {
                     history.pop_front();
@@ -185,6 +187,13 @@ public:
 
     // --- Diagnostics ---
     size_t total_alerts_fired() const { return total_alerts_fired_.load(); }
+    // Event timestamps held for the threshold windows.
+    size_t tracked_events() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        size_t n = 0;
+        for (const auto& kv : event_history_) n += kv.second.size();
+        return n;
+    }
 
 private:
     AlertConfig config_;

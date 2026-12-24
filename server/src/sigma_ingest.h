@@ -37,6 +37,8 @@ public:
     bool enabled() const { return enabled_; }
     size_t rule_count() const { return engine_.rule_count(); }
     std::vector<LoadError> errors() const { return engine_.errors(); }
+    // Loaded rules that can match on the live path (raw line, no fields).
+    size_t matchable_count() const { return engine_.raw_matchable_count(); }
 
     // Never throws. When disabled, clears any previously loaded rules and
     // returns 0. Load errors (missing dir, malformed YAML, bad |re, caps)
@@ -61,10 +63,14 @@ public:
                 m += ": " + e.message;
                 log(m);
             }
+            for (const auto& w : engine_.warnings())
+                if (log) log("sigma rule warning: " + w.path + ": " + w.message);
             if (log) {
                 log("sigma engine: loaded " + std::to_string(n) + " rule(s) from "
                     + cfg.rules_dir.string() + " ("
-                    + std::to_string(engine_.errors().size()) + " skipped)");
+                    + std::to_string(engine_.errors().size()) + " skipped); "
+                    + std::to_string(engine_.raw_matchable_count())
+                    + " can match the raw log line the server supplies");
             }
             return n;
         } catch (const std::exception& ex) {
