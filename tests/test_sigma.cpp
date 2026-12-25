@@ -218,7 +218,7 @@ int main() {
             "title: bad mod\n"
             "detection:\n"
             "  s:\n"
-            "    Image|cidr: 10.0.0.0/8\n"
+            "    Image|base64offset: QQ==\n"
             "  condition: s\n") == 0);
         CHECK(!eng.errors().empty());
     }
@@ -376,6 +376,269 @@ int main() {
             "    Image|endswith: '\\cmd.exe'\n"
             "  condition: s\n");
         CHECK(eng.evaluate("C:\\Windows\\System32\\cmd.exe ran something", 0).empty());
+    }
+
+    // |endswith / |startswith: case-insensitive, wildcards, literal backslash,
+    // and regex metacharacters stay literal (no std::regex).
+    {
+        SigmaEngine eng;
+        CHECK(eng.load_yaml(
+            "title: suffix case and separator\n"
+            "id: t-end\n"
+            "detection:\n"
+            "  selection:\n"
+            "    Image|endswith: '\\LsAsS.exe'\n"
+            "  condition: selection\n") == 1);
+        SigmaEvent ev;
+        ev.fields["Image"] = "C:\\Windows\\System32\\lsass.exe";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields["Image"] = "C:\\Temp\\mypowershell.exe";
+        CHECK(eng.evaluate(ev, 0).empty());
+        ev.fields["Image"] = "C:\\Temp\\notlsass.exe";
+        CHECK(eng.evaluate(ev, 0).empty());
+
+        SigmaEngine wild;
+        CHECK(wild.load_yaml(
+            "title: wildcard prefix\n"
+            "id: t-wild\n"
+            "detection:\n"
+            "  selection:\n"
+            "    CommandLine|startswith: 'cmd* /c'\n"
+            "  condition: selection\n") == 1);
+        ev = {};
+        ev.fields["CommandLine"] = "CMD.exe /c whoami";
+        CHECK(wild.evaluate(ev, 0).size() == 1);
+        ev.fields["CommandLine"] = "notepad /c whoami";
+        CHECK(wild.evaluate(ev, 0).empty());
+
+        SigmaEngine lit;
+        CHECK(lit.load_yaml(
+            "title: literal star and regex text\n"
+            "id: t-lit\n"
+            "detection:\n"
+            "  star:\n"
+            "    CommandLine|startswith: 'file\\*'\n"
+            "  bomb:\n"
+            "    CommandLine|endswith: '(a+)+$'\n"
+            "  one:\n"
+            "    Image|endswith: '?.exe'\n"
+            "  condition: star or bomb or one\n") == 1);
+        ev = {};
+        ev.fields["CommandLine"] = "file*name.txt";
+        CHECK(lit.evaluate(ev, 0).size() == 1);
+        ev.fields["CommandLine"] = "fileXname.txt";
+        CHECK(lit.evaluate(ev, 0).empty());
+        ev.fields["CommandLine"] = "xx(a+)+$";
+        CHECK(lit.evaluate(ev, 0).size() == 1);
+        ev.fields["CommandLine"] = std::string(64, 'a');
+        CHECK(lit.evaluate(ev, 0).empty());
+        ev = {};
+        ev.fields["Image"] = "C:\\Windows\\notepad.exe";
+        CHECK(lit.evaluate(ev, 0).size() == 1);
+        ev.fields["Image"] = "C:\\Windows\\notepad.EXE";
+        CHECK(lit.evaluate(ev, 0).size() == 1);
+        ev.fields["Image"] = "C:\\Windows\\notepad.exe.bak";
+        CHECK(lit.evaluate(ev, 0).empty());
+
+        // A stack of stars must finish. This is O(n*m), not a regex backtrack.
+        SigmaEngine stars;
+        const std::string many = std::string(30, '*') + "z";
+        CHECK(stars.load_yaml(
+            "title: stars\n"
+            "detection:\n"
+            "  s:\n"
+            "    CommandLine|startswith: '" + many + "'\n"
+            "  condition: s\n") == 1);
+        ev = {};
+        ev.fields["CommandLine"] = std::string(200, 'a');
+        CHECK(stars.evaluate(ev, 0).empty());
+    }
+
+    // |cidr: networks match, non-IPs do not, bad patterns skip the rule.
+    {
+        SigmaEngine eng;
+        CHECK(eng.load_yaml(
+            "title: cidr\n"
+            "id: t-cidr\n"
+            "detection:\n"
+            "  selection:\n"
+            "    SourceIp|CIDR:\n"
+            "      - 10.0.0.0/8\n"
+            "      - 192.168.5.0/24\n"
+            "      - 2001:db8::/32\n"
+            "      - 10.1.2.3\n"
+            "  condition: selection\n") == 1);
+        SigmaEvent ev;
+        ev.fields["SourceIp"] = "10.255.255.255";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields.clear();
+        ev.fields["sourceip"] = "192.168.5.9";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields["SourceIp"] = "11.0.0.1";
+        CHECK(eng.evaluate(ev, 0).empty());
+        ev.fields["SourceIp"] = "2001:DB8::1";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields["SourceIp"] = "2001:db9::1";
+        CHECK(eng.evaluate(ev, 0).empty());
+        ev.fields["SourceIp"] = "10.1.2.3";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields["SourceIp"] = " 10.1.2.3 ";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+        ev.fields["SourceIp"] = "not-an-ip";
+        CHECK(eng.evaluate(ev, 0).empty());
+        ev.fields["SourceIp"] = "10.1.2.3/32";
+        CHECK(eng.evaluate(ev, 0).empty());
+        ev.fields["SourceIp"] = "999.1.1.1";
+        CHECK_NOTHROW(eng.evaluate(ev, 0));
+        CHECK(eng.evaluate(ev, 0).empty());
+
+        SigmaEngine narrow;
+        CHECK(narrow.load_yaml(
+            "title: slash 31\n"
+            "detection:\n"
+            "  s:\n"
+            "    DestinationIp|cidr: 10.0.0.0/31\n"
+            "  condition: s\n") == 1);
+        ev = {};
+        ev.fields["DestinationIp"] = "10.0.0.1";
+        CHECK(narrow.evaluate(ev, 0).size() == 1);
+        ev.fields["DestinationIp"] = "10.0.0.2";
+        CHECK(narrow.evaluate(ev, 0).empty());
+        ev.fields["DestinationIp"] = "::ffff:10.0.0.1";
+        CHECK(narrow.evaluate(ev, 0).size() == 1);
+
+        SigmaEngine bad;
+        CHECK(bad.load_yaml(
+            "title: bad cidr\n"
+            "detection:\n"
+            "  s:\n"
+            "    SourceIp|cidr:\n"
+            "      - 10.0.0.0/8\n"
+            "      - 10.0.0.0/33\n"
+            "  condition: s\n") == 0);
+        bool saw = false;
+        for (const auto& e : bad.errors())
+            if (e.message.find("invalid |cidr") != std::string::npos) saw = true;
+        CHECK(saw);
+        bad.clear();
+        CHECK(bad.load_yaml(
+            "title: junk\n"
+            "detection:\n"
+            "  s:\n"
+            "    SourceIp|cidr: 'not a network'\n"
+            "  condition: s\n") == 0);
+        bad.clear();
+        CHECK(bad.load_yaml(
+            "title: empty\n"
+            "detection:\n"
+            "  s:\n"
+            "    SourceIp|cidr: ''\n"
+            "  condition: s\n") == 0);
+        bad.clear();
+        CHECK(bad.load_yaml(
+            "title: v6 wide\n"
+            "detection:\n"
+            "  s:\n"
+            "    SourceIp|cidr: '2001:db8::/129'\n"
+            "  condition: s\n") == 0);
+        // A rejected rule does not drop a rule that already loaded.
+        CHECK(bad.load_yaml(
+            "title: still here\n"
+            "id: t-keep\n"
+            "detection:\n"
+            "  s:\n"
+            "    - needle\n"
+            "  condition: s\n") == 1);
+        CHECK(bad.evaluate("needle", 0).size() == 1);
+        CHECK(bad.load_yaml(
+            "title: still bad\n"
+            "detection:\n"
+            "  s:\n"
+            "    SourceIp|cidr: '10.0.0.0/'\n"
+            "  condition: s\n") == 0);
+        CHECK(bad.rule_count() == 1);
+        CHECK(bad.evaluate("needle", 0).size() == 1);
+    }
+
+    // logsource filters only the attributes the event actually carries.
+    {
+        SigmaEngine eng;
+        CHECK(eng.load_yaml(
+            "title: windows proc\n"
+            "id: t-ls\n"
+            "logsource:\n"
+            "  product: Windows\n"
+            "  category: process_creation\n"
+            "  service: sysmon\n"
+            "detection:\n"
+            "  selection:\n"
+            "    Image|endswith: '\\cmd.exe'\n"
+            "  condition: selection\n") == 1);
+        CHECK(eng.rules().size() == 1);
+        CHECK(eng.rules()[0].product == "Windows");
+        CHECK(eng.rules()[0].category == "process_creation");
+        CHECK(eng.rules()[0].service == "sysmon");
+
+        SigmaEvent ev;
+        ev.fields["Image"] = "C:\\Windows\\System32\\cmd.exe";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+
+        ev.product = "windows";
+        ev.category = "process_creation";
+        ev.service = "Sysmon";
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+
+        ev.product = "linux";
+        CHECK(eng.evaluate(ev, 0).empty());
+
+        ev.product = "windows";
+        ev.category = "process_access";
+        CHECK(eng.evaluate(ev, 0).empty());
+
+        ev.category = "process_creation";
+        ev.service = "security";
+        CHECK(eng.evaluate(ev, 0).empty());
+
+        ev.service.clear();
+        CHECK(eng.evaluate(ev, 0).size() == 1);
+
+        SigmaEngine any;
+        CHECK(any.load_yaml(
+            "title: no logsource\n"
+            "id: t-nols\n"
+            "detection:\n"
+            "  selection:\n"
+            "    - needle\n"
+            "  condition: selection\n") == 1);
+        SigmaEvent tagged;
+        tagged.raw = "needle";
+        tagged.product = "linux";
+        tagged.service = "sshd";
+        CHECK(any.evaluate(tagged, 0).size() == 1);
+
+        SigmaEngine kw;
+        CHECK(kw.load_yaml(
+            "title: ssh keyword\n"
+            "id: t-ssh-ls\n"
+            "logsource:\n"
+            "  product: linux\n"
+            "  service: sshd\n"
+            "detection:\n"
+            "  selection:\n"
+            "    - 'Failed password'\n"
+            "  condition: selection\n") == 1);
+        CHECK(kw.evaluate("sshd: Failed password for root", 0).size() == 1);
+        SigmaEvent linux_ev;
+        linux_ev.raw = "sshd: Failed password for root";
+        linux_ev.product = "linux";
+        CHECK(kw.evaluate(linux_ev, 0).size() == 1);
+        linux_ev.service = "sshd";
+        CHECK(kw.evaluate(linux_ev, 0).size() == 1);
+        linux_ev.product = "windows";
+        CHECK(kw.evaluate(linux_ev, 0).empty());
+        linux_ev.product = "linux";
+        linux_ev.service = "auth";
+        CHECK(kw.evaluate(linux_ev, 0).empty());
     }
 
     TEST_MAIN_RETURN();

@@ -249,20 +249,24 @@ has turned them on and checked them.
 ### 3.1 Sigma subset (`sigma_enabled = false` by default)
 
 - Header-only Sigma YAML *subset* in `server/src/sigma_engine.h`, wired by
-  `server/src/sigma_ingest.h` and `process_report`. `server.cpp` reads
-  `sigma_enabled` (default false) and `sigma_rules_dir`.
+  `server/src/sigma_ingest.h`. `server.cpp` reads `sigma_enabled` (default
+  false) and `sigma_rules_dir`. `process_report` and the syslog sink both
+  call `evaluate_ingested_line`.
 - When enabled, hits go to `AlertEngine::raise_sigma` (rule id, title, level)
   and to `security_events` when Postgres is up.
-- It evaluates `raw_log_chunk` only (the 512-byte preview). It never sees the
-  full `MSG_LOG_BATCH` records.
+- On the agent path it evaluates `raw_log_chunk` only (the 512-byte preview).
+  It never sees the full `MSG_LOG_BATCH` records. The syslog sink evaluates
+  the parsed message.
 - Keyword-style rules can match the raw log line. Field-map rules
-  (`Image|endswith`, …) need structured fields that `process_report` does not
-  populate today.
-- Unsupported: most community-rule features (`|cidr`, aggregations,
-  auto-reload, logsource filtering, …). `sigma_auto_reload` and
-  `sigma_reload_s` are not read; rules load once at startup. The older
-  `server/config/sigma/README.md` claims (“~90% of community rules”, periodic
-  reload) are not true of this subset.
+  (`Image|endswith`, `SourceIp|cidr`, …) need structured fields that
+  `process_report` and syslog do not populate today.
+- `|contains`, `|startswith`, `|endswith` (case-insensitive, `*` / `?`
+  wildcards, no `std::regex`), `|cidr`, and `|re` are supported. Logsource
+  `product` / `category` / `service` filter only when the event carries that
+  attribute; telemetry and syslog do not set one, so existing rules keep
+  matching. Still unsupported: aggregations, modifier chains, folded
+  scalars, auto-reload. `sigma_auto_reload` and `sigma_reload_s` are not
+  read; rules load once at startup. Periodic reload is not implemented.
 - Sample rules under `rules/sigma/`; the existing `server/config/sigma/*.yml`
   load as keyword lists.
 
@@ -272,7 +276,8 @@ has turned them on and checked them.
 implemented and unit-tested. The TLS listener on TCP 6514 is wired and
 shipped off (`syslog_listener_enabled = false`). It requires mTLS, binds
 loopback unless `syslog_allow_remote` is true, and feeds parsed messages
-through the same regex path as an agent `raw_log`. UDP 514 is not opened.
+through the same regex path as an agent `raw_log`, and through the Sigma
+pipeline when `sigma_enabled` is true. UDP 514 is not opened.
 The CEF/LEEF forwarder `send()` is still a no-op.
 
 The 26 Nov security and CI changes (REST fail-closed, login throttle,
@@ -298,7 +303,7 @@ gitleaks, threat model) do not add detectors.
 | Shipped IoC feed files / JSON feeds | `server/config/feeds/` is empty except a README; the loader is pipe-CSV only | Engine is live, but default install has zero indicators |
 | Cert-to-device binding | Enforced by default (`mtls_device_bind=enforce`): the device id comes from the peer certificate (DNS SAN, URI SAN, or CN), and a payload that claims a different id is dropped. `warn`/`off` exist for migration. The cert still does not carry a tenant id. | See `docs/THREAT_MODEL.md` |
 | Per-tenant ML, complete per-route RBAC | `docs/THREAT_MODEL.md` | Isolation gaps, not missing rules |
-| Community Sigma coverage, `|cidr`, correlation-style Sigma, auto-reload | §3.1 | Not supported |
+| Full community Sigma coverage, correlation-style Sigma, auto-reload | §3.1 | Not supported. `|cidr` and logsource filtering are in the subset |
 
 ---
 

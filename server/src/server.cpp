@@ -495,11 +495,13 @@ void process_report(RawTelemetry& current, AgentSession& session) {
 
         // Sigma subset (off unless sigma_enabled=true). Keyword-style rules
         // match the raw log chunk; field-map rules need structured fields
-        // that this telemetry path does not populate. Bad rules were skipped
-        // at load; evaluate errors are swallowed inside the pipeline.
+        // that this telemetry path does not populate. Logsource is left
+        // empty so rules that name product/category/service still match.
+        // Bad rules were skipped at load; evaluate errors are swallowed.
         if (sigma_pipeline && sigma_pipeline->enabled()) {
-            auto sigma_hits = sigma_pipeline->evaluate_and_alert(
-                raw_log, current.device_id, current.machine_ip, alert_engine.get());
+            auto sigma_hits = seahorse::sigma::evaluate_ingested_line(
+                sigma_pipeline.get(), raw_log, current.device_id,
+                current.machine_ip, alert_engine.get());
             if (pg_store) {
                 for (const auto& h : sigma_hits) {
                     pg_store->insert_security_event(
@@ -2777,30 +2779,47 @@ int main(int argc, char* argv[]) {
                     } else {
                         g_syslog = std::make_unique<seahorse::syslog::SyslogIngestor>(
                             [](const seahorse::syslog::SyslogEvent& ev) {
-                                if (!regex_engine) return;
+                                const bool sigma_on = sigma_pipeline && sigma_pipeline->enabled();
+                                if (!regex_engine && !sigma_on) return;
                                 const std::string& raw = ev.raw.empty() ? ev.message : ev.raw;
-                                auto sec_events = regex_engine->analyze(raw);
                                 const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch()).count();
                                 const char* ip = ev.peer_ip.c_str();
-                                for (const auto& sec : sec_events) {
-                                    if (pg_store) {
-                                        pg_store->insert_security_event(
-                                            ev.device_id, now_ms, ip,
-                                            sec.rule_name, sec.severity,
-                                            sec.category, sec.matched_text);
+                                if (regex_engine) {
+                                    auto sec_events = regex_engine->analyze(raw);
+                                    for (const auto& sec : sec_events) {
+                                        if (pg_store) {
+                                            pg_store->insert_security_event(
+                                                ev.device_id, now_ms, ip,
+                                                sec.rule_name, sec.severity,
+                                                sec.category, sec.matched_text);
+                                        }
+                                        if (correlator) {
+                                            CorrEvent ce;
+                                            ce.device_id = ev.device_id;
+                                            ce.timestamp_ms = now_ms;
+                                            ce.source = "syslog";
+                                            ce.category = sec.category;
+                                            ce.severity = sec.severity;
+                                            ce.machine_ip = ev.peer_ip;
+                                            ce.detail = ev.hostname;
+                                            ce.indicator = ev.appname;
+                                            correlator->ingest(ce);
+                                        }
                                     }
-                                    if (correlator) {
-                                        CorrEvent ce;
-                                        ce.device_id = ev.device_id;
-                                        ce.timestamp_ms = now_ms;
-                                        ce.source = "syslog";
-                                        ce.category = sec.category;
-                                        ce.severity = sec.severity;
-                                        ce.machine_ip = ev.peer_ip;
-                                        ce.detail = ev.hostname;
-                                        ce.indicator = ev.appname;
-                                        correlator->ingest(ce);
+                                }
+                                // Same hook as process_report. No invented logsource:
+                                // appname is not a Sigma service.
+                                if (sigma_on) {
+                                    auto sigma_hits = seahorse::sigma::evaluate_ingested_line(
+                                        sigma_pipeline.get(), raw, ev.device_id, ev.peer_ip,
+                                        alert_engine.get());
+                                    if (pg_store) {
+                                        for (const auto& h : sigma_hits) {
+                                            pg_store->insert_security_event(
+                                                ev.device_id, now_ms, ip,
+                                                h.rule_id, h.level, "sigma", h.title);
+                                        }
                                     }
                                 }
                             });

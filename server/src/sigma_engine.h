@@ -11,7 +11,7 @@
 //   - Maps, lists, plain / single-quoted / double-quoted scalars, `#` comments,
 //     and wrapped plain scalars (common for `description:`)
 //   - Named selections as field maps: `Field: value` or `Field|modifier:`
-//     with modifiers contains / startswith / endswith / re
+//     with modifiers contains / startswith / endswith / cidr / re
 //   - A list of values under one field is OR; fields in one selection are AND
 //   - Keyword-style selections: a list of strings matched as substrings of
 //     the raw line (and of any supplied field values) -- this is the format
@@ -20,21 +20,32 @@
 //     `1-of` / `all-of`) over a name, a prefix glob (`selection*`), or `them`
 //   - Caps: 10 000 rules, 64 KiB per file, 4 KiB per pattern
 //   - Case-insensitive equals / contains / startswith / endswith
+//   - `|startswith` and `|endswith` treat `*` and `?` as wildcards. `\`
+//     escapes only `*`, `?`, and `\`; any other backslash stays a literal
+//     (Windows suffixes such as `\powershell.exe`). Matching is an iterative
+//     glob, not std::regex, so a run of stars cannot backtrack exponentially.
+//   - `|cidr` is an IPv4 or IPv6 network (or a bare address). A bad pattern
+//     skips the rule at load. A field value that is not an IP does not match.
 //   - `|re` is ECMAScript, case-sensitive, compiled at load (bad patterns skip
-//     the rule)
+//     the rule). This is the one modifier that still uses std::regex.
+//   - logsource product / category / service filter the event only when the
+//     event carries that attribute. An empty event attribute does not filter,
+//     so rules keep matching the raw telemetry and syslog paths.
 //
-// Not supported (honest subset -- see the PR draft):
+// Not supported (honest subset):
 //   - Anchors, aliases, merge keys, folded (`>`) / literal (`|`) scalars
-//   - Tabs for indent, modifier chains (`|contains|all`), `|cidr`,
-//     `|base64offset`, `|wide`, `|all`, `|re|i`, fieldref
-//   - Aggregations (count, near, timeframe), correlation, wildcards other
-//     than a trailing `*` on `1 of` / `all of` names
-//   - Logsource filtering at evaluate time (logsource is stored, not applied)
+//   - Tabs for indent, modifier chains (`|contains|all`), `|base64offset`,
+//     `|wide`, `|all`, `|re|i`, fieldref
+//   - Aggregations (count, near, timeframe), correlation
+//   - Wildcards inside `|contains` or plain equality (those stay literal)
 //   - Auto-reload threads (start_auto_reload is a documented no-op)
 // Live wiring: server.cpp loads this via SigmaPipeline when sigma_enabled
-// is true (default false) and raises hits on the existing AlertEngine.
+// is true (default false). process_report and the syslog sink both call
+// evaluate_ingested_line and raise hits on the existing AlertEngine.
 // =============================================================================
 #pragma once
+
+#include "ip_addr.h"
 
 #include <algorithm>
 #include <cctype>
@@ -50,13 +61,20 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#pragma comment(lib, "ws2_32.lib")
+#endif
+
 namespace seahorse::sigma {
 
 struct SigmaRule {
     std::string id;
     std::string title;
     std::string level;
-    std::string logsource;
+    std::string logsource;   // joined product/category/service, for display
+    std::string product;     // empty = rule does not constrain this attribute
+    std::string category;
+    std::string service;
     std::string condition;
     std::vector<std::string> keywords;         // keyword-style selections, if any
     std::vector<std::string> selection_names;
@@ -73,6 +91,11 @@ struct SigmaEvent {
     std::string raw;
     // Keys are matched case-insensitively; store any case, lookup lowercases.
     std::map<std::string, std::string> fields;
+    // Logsource of this event. Empty means the pipeline did not supply that
+    // attribute, and a rule that names it still matches.
+    std::string product;
+    std::string category;
+    std::string service;
 };
 
 struct LoadError {
@@ -135,15 +158,77 @@ inline bool ci_starts(const std::string& hay, const std::string& needle) {
     return true;
 }
 
-inline bool ci_ends(const std::string& hay, const std::string& needle) {
-    if (hay.size() < needle.size()) return false;
-    size_t off = hay.size() - needle.size();
-    for (size_t i = 0; i < needle.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(hay[off + i])) !=
-            std::tolower(static_cast<unsigned char>(needle[i])))
-            return false;
+// Iterative glob for |startswith / |endswith. `*` is any run, `?` is one
+// character, and `\` escapes only `*`, `?`, and `\`. A backslash before any
+// other character stays in the pattern, so `\lsass.exe` still requires the
+// separator. One remembered star makes this O(n*m), not exponential, and it
+// does not call std::regex.
+enum class GKind : unsigned char { Lit, Any, One };
+struct GUnit {
+    GKind kind = GKind::Lit;
+    unsigned char lit = 0;
+};
+
+inline void push_glob(std::vector<GUnit>& out, GUnit u) {
+    if (u.kind == GKind::Any && !out.empty() && out.back().kind == GKind::Any) return;
+    out.push_back(u);
+}
+
+inline std::vector<GUnit> compile_glob(const std::string& pat, bool leading_any, bool trailing_any) {
+    std::vector<GUnit> out;
+    if (leading_any) push_glob(out, GUnit{GKind::Any, 0});
+    for (size_t i = 0; i < pat.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(pat[i]);
+        if (c == '\\') {
+            if (i + 1 < pat.size()) {
+                const unsigned char n = static_cast<unsigned char>(pat[i + 1]);
+                if (n == '*' || n == '?' || n == '\\') {
+                    push_glob(out, GUnit{GKind::Lit, static_cast<unsigned char>(std::tolower(n))});
+                    ++i;
+                    continue;
+                }
+            }
+            push_glob(out, GUnit{GKind::Lit, static_cast<unsigned char>('\\')});
+            continue;
+        }
+        if (c == '*') push_glob(out, GUnit{GKind::Any, 0});
+        else if (c == '?') push_glob(out, GUnit{GKind::One, 0});
+        else push_glob(out, GUnit{GKind::Lit, static_cast<unsigned char>(std::tolower(c))});
     }
-    return true;
+    if (trailing_any) push_glob(out, GUnit{GKind::Any, 0});
+    return out;
+}
+
+inline bool glob_match(const std::string& hay, const std::vector<GUnit>& pat) {
+    const size_t n = hay.size();
+    const size_t m = pat.size();
+    size_t si = 0;
+    size_t pi = 0;
+    bool have_star = false;
+    size_t star_pi = 0;
+    size_t star_si = 0;
+    while (si < n) {
+        if (pi < m && pat[pi].kind == GKind::One) {
+            ++si;
+            ++pi;
+        } else if (pi < m && pat[pi].kind == GKind::Lit &&
+                   std::tolower(static_cast<unsigned char>(hay[si])) == pat[pi].lit) {
+            ++si;
+            ++pi;
+        } else if (pi < m && pat[pi].kind == GKind::Any) {
+            have_star = true;
+            star_pi = pi;
+            star_si = si;
+            ++pi;
+        } else if (have_star) {
+            pi = star_pi + 1;
+            si = ++star_si;
+        } else {
+            return false;
+        }
+    }
+    while (pi < m && pat[pi].kind == GKind::Any) ++pi;
+    return pi == m;
 }
 
 // ---- tiny YAML subset ------------------------------------------------------
@@ -295,8 +380,12 @@ inline YamlVal parse_list(const std::vector<Line>& ls, size_t& i, int base) {
             else if (ch == '"') in_d = true;
             else if (ch == ':') { colon = c; break; }
         }
+        // A colon starts a nested key only when YAML would (`key:` / `key: v`).
+        // `2001:db8::/32` is a plain scalar: the colon is not followed by space.
         bool looks_like_key = false;
-        if (colon != std::string::npos) {
+        const bool colon_ends_key = colon != std::string::npos &&
+            (colon + 1 >= rest.size() || rest[colon + 1] == ' ' || rest[colon + 1] == '\t');
+        if (colon_ends_key) {
             std::string k = trim(rest.substr(0, colon));
             looks_like_key = !k.empty() && k.front() != '\'' && k.front() != '"' &&
                              k.find(' ') == std::string::npos;
@@ -424,13 +513,15 @@ inline std::vector<YamlVal> parse_yaml_docs(const std::string& src) {
 
 // ---- selectors + condition -------------------------------------------------
 
-enum class MatchOp { Equals, Contains, StartsWith, EndsWith, Regex };
+enum class MatchOp { Equals, Contains, StartsWith, EndsWith, Cidr, Regex };
 
 struct FieldMatcher {
     std::string field; // lowercased; empty = raw/keyword
     MatchOp op = MatchOp::Equals;
     std::vector<std::string> values;
     std::vector<std::regex> regexes;
+    std::vector<::seahorse::IpRange> cidrs;
+    std::vector<std::vector<GUnit>> globs;
 };
 
 struct Selection {
@@ -462,6 +553,7 @@ inline bool parse_modifier(const std::string& raw_key, std::string& field, Match
     if (mod == "contains") op = MatchOp::Contains;
     else if (mod == "startswith") op = MatchOp::StartsWith;
     else if (mod == "endswith") op = MatchOp::EndsWith;
+    else if (mod == "cidr") op = MatchOp::Cidr;
     else if (mod == "re") op = MatchOp::Regex;
     else return false;
     return true;
@@ -531,6 +623,25 @@ inline bool compile_selection(const std::string& name, const YamlVal& v,
                         return false;
                     }
                 }
+            } else if (fm.op == MatchOp::Cidr) {
+                if (vals.empty()) {
+                    err = "invalid |cidr pattern";
+                    return false;
+                }
+                for (const auto& pat : vals) {
+                    ::seahorse::IpRange range;
+                    if (!::seahorse::parse_ip_range(trim(pat), range)) {
+                        err = "invalid |cidr pattern: " + pat;
+                        return false;
+                    }
+                    fm.cidrs.push_back(range);
+                }
+            } else if (fm.op == MatchOp::StartsWith || fm.op == MatchOp::EndsWith) {
+                fm.values = vals;
+                const bool leading = fm.op == MatchOp::EndsWith;
+                const bool trailing = fm.op == MatchOp::StartsWith;
+                for (const auto& pat : vals)
+                    fm.globs.push_back(compile_glob(pat, leading, trailing));
             } else {
                 fm.values = std::move(vals);
             }
@@ -729,16 +840,42 @@ inline bool match_one(const FieldMatcher& fm, const std::string& value) {
         }
         return false;
     }
+    if (fm.op == MatchOp::Cidr) {
+        ::seahorse::IpAddr ip;
+        if (!::seahorse::parse_ip(trim(value), ip)) return false;
+        for (const auto& range : fm.cidrs)
+            if (range.contains(ip)) return true;
+        return false;
+    }
+    if (fm.op == MatchOp::StartsWith || fm.op == MatchOp::EndsWith) {
+        for (const auto& g : fm.globs)
+            if (glob_match(value, g)) return true;
+        return false;
+    }
     for (const auto& pat : fm.values) {
         switch (fm.op) {
         case MatchOp::Equals:     if (ci_equals(value, pat)) return true; break;
         case MatchOp::Contains:   if (ci_contains(value, pat)) return true; break;
-        case MatchOp::StartsWith: if (ci_starts(value, pat)) return true; break;
-        case MatchOp::EndsWith:   if (ci_ends(value, pat)) return true; break;
-        default: break;
+        case MatchOp::StartsWith: break;
+        case MatchOp::EndsWith:   break;
+        case MatchOp::Cidr:       break;
+        case MatchOp::Regex:      break;
         }
     }
     return false;
+}
+
+inline bool logsource_allows(const std::string& rule_val, const std::string& event_val) {
+    const std::string rule = trim(rule_val);
+    const std::string event = trim(event_val);
+    if (rule.empty() || event.empty()) return true;
+    return ci_equals(rule, event);
+}
+
+inline bool logsource_allows_event(const SigmaRule& rule, const SigmaEvent& ev) {
+    return logsource_allows(rule.product, ev.product)
+        && logsource_allows(rule.category, ev.category)
+        && logsource_allows(rule.service, ev.service);
 }
 
 inline bool selection_matches(const Selection& sel, const SigmaEvent& ev) {
@@ -831,12 +968,14 @@ inline bool compile_rule_doc(const YamlVal& doc, CompiledRule& out, std::string&
     if (const YamlVal* ls = doc.map_get("logsource")) {
         if (ls->type == YamlVal::kScalar) out.meta.logsource = ls->scalar;
         else if (ls->type == YamlVal::kMap) {
-            std::string p = ls->map_str("product");
-            std::string c = ls->map_str("category");
-            std::string s = ls->map_str("service");
-            if (!p.empty()) out.meta.logsource = p;
-            if (!c.empty()) out.meta.logsource += (out.meta.logsource.empty() ? "" : "/") + c;
-            if (!s.empty()) out.meta.logsource += (out.meta.logsource.empty() ? "" : "/") + s;
+            out.meta.product  = ls->map_str("product");
+            out.meta.category = ls->map_str("category");
+            out.meta.service  = ls->map_str("service");
+            if (!out.meta.product.empty()) out.meta.logsource = out.meta.product;
+            if (!out.meta.category.empty())
+                out.meta.logsource += (out.meta.logsource.empty() ? "" : "/") + out.meta.category;
+            if (!out.meta.service.empty())
+                out.meta.logsource += (out.meta.logsource.empty() ? "" : "/") + out.meta.service;
         }
     }
     const YamlVal* det = doc.map_get("detection");
@@ -929,6 +1068,7 @@ public:
         if (ev_use.raw.size() > detail::kMaxPatternBytes)
             ev_use.raw.resize(detail::kMaxPatternBytes);
         for (const auto& rule : rules_) {
+            if (!detail::logsource_allows_event(rule.meta, ev_use)) continue;
             std::vector<char> hit(rule.selections.size(), 0);
             for (size_t i = 0; i < rule.selections.size(); ++i)
                 hit[i] = detail::selection_matches(rule.selections[i], ev_use) ? 1 : 0;
