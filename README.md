@@ -1,4 +1,4 @@
-# 🐴 SecureSeaHorse SIEM v5.1.2 — split layout
+# 🐴 SecureSeaHorse SIEM v6.0.0 — split layout
 
 Three fully independent programs in one repo. Each folder builds on its own —
 no shared build, no shared CMake, no cross-folder includes.
@@ -10,7 +10,7 @@ SecureSeaHorse/
 ├── sensor/          # Network sensor (Rust, detect-only) → binary: seahorse-sensor
 ├── installer/       # Linux + Windows installers (build both programs)
 ├── docs/            # User manual + phase changelogs
-├── CHANGELOG.md     # v1.0.1 → v5.1.2 history with rationale
+├── CHANGELOG.md     # v1.0.1 → v6.0.0 history with rationale
 ├── ROADMAP.md       # v5.x → v10 plan
 ├── LICENSE
 └── .gitignore

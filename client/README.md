@@ -1,4 +1,4 @@
-# SeaHorseClient v5.1.2
+# SeaHorseClient v6.0.0
 
 Endpoint telemetry agent. Standalone program — builds independently of the
 server, no database dependency.

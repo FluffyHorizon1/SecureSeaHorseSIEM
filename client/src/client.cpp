@@ -26,7 +26,7 @@
 
 // --- Phase 1 + 3 + 6 Headers ---
 #ifndef SEAHORSE_VERSION
-#define SEAHORSE_VERSION "5.1.2"
+#define SEAHORSE_VERSION "6.0.0"
 #endif
 
 #include "client_protocol.h" 

@@ -1,4 +1,4 @@
-# SecureSeaHorse SIEM v5.1.2 -- User Manual
+# SCS SIEM v6.0.0 -- User Manual
 
 ---
 
@@ -571,7 +571,7 @@ rest_api_token = your-secret-token-here
 You should see startup output:
 
 ```
-=== SecureSeaHorse Server v5.1.2 starting ===
+=== SecureSeaHorse Server v6.0.0 starting ===
 [INFO] Traffic Classifier: ENABLED | 6 categories loaded
 [INFO] Threat Intel: ENABLED | 0 IoCs loaded
 [INFO] FIM Monitor: ENABLED
@@ -1054,4 +1054,4 @@ For large deployments (100+ agents):
 
 ---
 
-*SecureSeaHorse SIEM v5.1.2 -- Built with C++17, OpenSSL, PostgreSQL libpq, and CMake.*
+*SCS SIEM v6.0.0 -- Built with C++17, OpenSSL, PostgreSQL libpq, and CMake.*

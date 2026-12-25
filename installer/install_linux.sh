@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# SecureSeaHorse SIEM v5.1.2 -- Linux Installer
+# SecureSeaHorse SIEM v6.0.0 -- Linux Installer
 # =============================================================================
 # Usage:
 #   sudo ./install_linux.sh server    # Install server only
@@ -29,7 +29,7 @@
 
 set -e
 
-VERSION="5.1.2"
+VERSION="6.0.0"
 PREFIX="${SEAHORSE_PREFIX:-/opt/seahorse}"
 SERVICE_USER="seahorse"
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
