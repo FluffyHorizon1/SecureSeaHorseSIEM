@@ -12,3 +12,18 @@ updates:
         update-types:
           - "minor"
           - "patch"
+
+  # The browser test suite for the dashboard. Its one dependency,
+  # @playwright/test, is pinned to an exact version in package.json.
+  - package-ecosystem: "npm"
+    directory: "/tests/dashboard"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      dashboard-tests-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

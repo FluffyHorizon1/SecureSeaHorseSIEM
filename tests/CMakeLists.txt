@@ -22,8 +22,11 @@ set(SEAHORSE_TESTS
     test_hunt
     test_rate_limiter
     test_ml
+    test_ir_playbooks
     test_auth_parsers
     test_auth_log_ingest
+    test_auth_long_records
+    test_fim_severity
     test_log_tail
     test_parsers
     test_conf_honest
@@ -39,6 +42,9 @@ set(SEAHORSE_TESTS
     test_wire_auth_log
     test_syslog_listener
     test_ir_guardrails
+    test_blocklist_enforcer
+    test_feed_rules
+    test_traffic_classifier
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -103,6 +109,14 @@ if(TARGET test_wire_auth_log AND WIN32)
     target_link_libraries(test_wire_auth_log PRIVATE ws2_32)
 endif()
 
+if(TARGET test_ir_playbooks)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_ir_playbooks PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_ir_playbooks PRIVATE ws2_32)
+    endif()
+endif()
+
 # test_conf_honest opens the shipped conf files from the source tree.
 if(TARGET test_conf_honest)
     target_compile_definitions(test_conf_honest PRIVATE
@@ -132,8 +146,36 @@ if(TARGET test_ir_guardrails)
     endif()
 endif()
 
+if(TARGET test_feed_rules AND WIN32)
+    target_link_libraries(test_feed_rules PRIVATE ws2_32)
+endif()
+
+if(TARGET test_blocklist_enforcer)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_blocklist_enforcer PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    target_compile_definitions(test_blocklist_enforcer PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+    if(WIN32)
+        target_link_libraries(test_blocklist_enforcer PRIVATE ws2_32)
+    endif()
+endif()
+
 if(TARGET test_socket_io AND WIN32)
     target_link_libraries(test_socket_io PRIVATE ws2_32)
+endif()
+
+# Runs each ingest case on a std::thread, as a server pool worker does.
+if(TARGET test_auth_long_records)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_auth_long_records PRIVATE Threads::Threads)
+endif()
+
+# FimMonitor pulls in fim_common.h (OpenSSL headers); cases run on a std::thread.
+if(TARGET test_fim_severity)
+    find_package(OpenSSL REQUIRED)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_fim_severity PRIVATE OpenSSL::Crypto Threads::Threads)
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
@@ -171,6 +213,10 @@ endif()
 # Optional: full unread-key audit (lists every shipped key the code never
 # conf.get-s). Skipped if Python is not on PATH or the script is absent.
 find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_feeds.py")
+    add_test(NAME test_fetch_feeds
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_fetch_feeds.py")
+endif()
 if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py")
     add_test(NAME check_conf_keys
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py"

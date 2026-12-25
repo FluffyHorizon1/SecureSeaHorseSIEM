@@ -11,8 +11,8 @@
 // Provides:
 //   - Isolation Forest for multi-dimensional outlier detection on per-device
 //     telemetry vectors (CPU, RAM, net_in, net_out, event_rate, auth_fail_rate)
-//   - Beaconing scorer: Fourier / autocorrelation-lite pass over outbound
-//     connection intervals to flag periodic C2 communication
+//   - Beaconing scorer: autocorrelation-lite pass over per-connection or DNS
+//     intervals. Agent report gaps are not an input (see observe()).
 //   - Pure C++17, no external ML dependencies -- every algorithm is implemented
 //     inline so the server continues to have only OpenSSL + libpq as link deps
 //   - Per-device rolling windows with thread-safe ingestion
@@ -33,7 +33,8 @@
 // Mapped to MITRE ATT&CK:
 //   - Outlier telemetry -> T1078 (Valid Accounts misuse), T1041 (Exfiltration),
 //     or T1496 (Resource Hijacking) depending on which dimension dominates
-//   - Beaconing -> T1071 (Application Layer Protocol)
+//   - Beaconing of real per-connection intervals -> T1071 (Application Layer Protocol)
+//     Agent telemetry cadence is never labeled T1071.
 // =============================================================================
 
 #include <algorithm>
@@ -62,7 +63,8 @@ struct AnomalyFeatures {
     double net_out_rate   = 0.0;   // bytes / interval
     double event_rate     = 0.0;   // security_events / interval
     double auth_fail_rate = 0.0;   // auth_failures / interval
-    double interval_ms    = 0.0;   // time since previous report
+    double interval_ms    = 0.0;   // time since previous agent report.
+                                   // Isolation-forest feature only. Never a C2 interval.
 
     static constexpr int DIM = 7;
 
@@ -313,8 +315,10 @@ private:
 // =============================================================================
 // BEACONING SCORER
 // =============================================================================
-// Given a rolling series of report intervals (or outbound-burst timestamps),
-// detect periodic patterns indicative of C2 beaconing.
+// Given a rolling series of per-connection or DNS intervals, detect periodic
+// patterns indicative of C2 beaconing.
+// Do not pass agent report gaps (AnomalyFeatures::interval_ms). That series
+// is the agent's own fixed sleep, and scoring it labels healthy hosts T1071.
 // Uses a lightweight combination of:
 //   - Coefficient of variation (CoV) -- low CoV = regular heartbeat
 //   - Autocorrelation at the mean lag -- positive = truly periodic rather
@@ -495,21 +499,36 @@ public:
             }
         }
 
-        // Beaconing scoring (fed by inter-report intervals)
-        if (feat.interval_ms > 0.0) {
-            beaconing_.ingest(device_id, feat.interval_ms);
-            AnomalyFinding bf;
-            if (beaconing_.score(device_id, bf)) {
-                bf.device_id    = device_id;
-                bf.timestamp_ms = timestamp_ms;
-                bf.machine_ip   = machine_ip;
-                findings.push_back(std::move(bf));
-                total_findings_++;
-            }
-        }
+        // feat.interval_ms is the agent's telemetry cadence (CLIENT_SLEEP_MS,
+        // about 2 s, plus a longer scan cycle). It stays in the forest vector
+        // and is intentionally not ingested by BeaconingScorer. A regular
+        // report timer must never become a c2_beaconing / T1071 finding.
+        // Real beacon detection belongs on per-destination flow or DNS
+        // intervals via note_flow_interval().
 
         return findings;
     }
+
+    // Score one per-connection or per-DNS gap. This is the only path that
+    // feeds BeaconingScorer. Do not call it with an agent report gap.
+    bool note_flow_interval(int32_t device_id,
+                            int64_t timestamp_ms,
+                            const std::string& machine_ip,
+                            double connection_interval_ms,
+                            AnomalyFinding& out) {
+        if (!config_.enabled || connection_interval_ms <= 0.0) return false;
+        beaconing_.ingest(device_id, connection_interval_ms);
+        if (!beaconing_.score(device_id, out)) return false;
+        out.device_id    = device_id;
+        out.timestamp_ms = timestamp_ms;
+        out.machine_ip   = machine_ip;
+        total_findings_++;
+        return true;
+    }
+
+    // Devices BeaconingScorer has actually ingested. Stays zero when the only
+    // input is observe() (agent reports).
+    size_t beacon_tracked_devices() const { return beaconing_.tracked_devices(); }
 
     // --- Diagnostics ---
     size_t total_observed() const { return total_observed_.load(); }

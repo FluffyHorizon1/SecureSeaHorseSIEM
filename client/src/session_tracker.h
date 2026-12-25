@@ -1,6 +1,7 @@
 #ifndef SESSION_TRACKER_H
 #define SESSION_TRACKER_H
 
+#include "ascii_tolower.h"
 #include "wire_parse.h"
 
 #ifndef NOMINMAX
@@ -27,7 +28,6 @@
 #include <chrono>
 #include <cstdint>
 #include <algorithm>
-#include <regex>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -260,6 +260,11 @@ public:
         return pending_events_.size();
     }
 
+    // Fields taken from an auth record are cut to these lengths, not
+    // dropped, so the event still fires with the start of the value.
+    static constexpr size_t kAuthFieldMaxBytes   = 256;  // user name, address
+    static constexpr size_t kAuthCommandMaxBytes = 512;  // sudo command line
+
 private:
     SessionScannerConfig config_;
     mutable std::mutex mutex_;
@@ -361,38 +366,182 @@ private:
     }
 #endif
 
+    // -------------------------------------------------------------------------
+    // Text scanning for the auth parsers. Records are agent-controlled text
+    // of up to 64 KiB, so the parsers find fixed literals with plain string
+    // searches and cut tokens by hand. They used std::regex before, and
+    // libstdc++'s matcher recurses once per character that \S+, .*, [^<]* or
+    // \s* consumes: one long token overflowed a pool worker's stack. Every
+    // scan below is a loop and each parse is linear in the record length.
+    // -------------------------------------------------------------------------
+    static bool is_space(char c) {  // \s for single-byte text
+        return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+    }
+    static bool is_word(char c) {   // \w, for the word-boundary checks
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+               (c >= 'A' && c <= 'Z') || c == '_';
+    }
+    static size_t skip_space(const std::string& s, size_t i) {
+        while (i < s.size() && is_space(s[i])) ++i;
+        return i;
+    }
+    static size_t token_end(const std::string& s, size_t i) {  // end of a \S+ run
+        while (i < s.size() && !is_space(s[i])) ++i;
+        return i;
+    }
+    // ASCII case-insensitive match of a lower-case literal at s[i].
+    static bool iat(const std::string& s, size_t i, const char* lit) {
+        for (; *lit; ++lit, ++i) {
+            if (i >= s.size() ||
+                seahorse_ascii_tolower(static_cast<unsigned char>(s[i])) != *lit)
+                return false;
+        }
+        return true;
+    }
+    static size_t ifind(const std::string& s, const char* lit, size_t from) {
+        for (size_t i = from; i < s.size(); ++i)
+            if (iat(s, i, lit)) return i;
+        return std::string::npos;
+    }
+    static std::string cut(const std::string& s, size_t begin, size_t end, size_t max) {
+        return s.substr(begin, std::min(end - begin, max));
+    }
+
+    static bool auth_event_id_at(const std::string& s, size_t i) {
+        static const char* const ids[] = {"4624", "4625", "4634", "4648", "4672", "4740"};
+        if (i + 4 > s.size()) return false;
+        for (const char* id : ids)
+            if (s.compare(i, 4, id) == 0) return true;
+        return false;
+    }
+
+    // <EventID>4625</EventID> or <EventID Qualifiers="0">4625</EventID>, any
+    // case, whitespace allowed around the id. Returns where the match starts.
+    static size_t find_xml_event_id(const std::string& s, std::string& id) {
+        size_t gt = std::string::npos;      // first '>' after an attribute list
+        size_t tried = std::string::npos;   // tag end already checked, no match
+        for (size_t at = ifind(s, "<eventid", 0); at != std::string::npos;
+             at = ifind(s, "<eventid", at + 1)) {
+            size_t tag_end = at + 8;
+            if (tag_end >= s.size()) break;
+            if (is_space(s[tag_end])) {
+                if (gt == std::string::npos || gt <= tag_end) gt = s.find('>', tag_end + 1);
+                if (gt == std::string::npos) break;  // no later start tag ends either
+                tag_end = gt;
+            } else if (s[tag_end] != '>') {
+                continue;
+            }
+            if (tag_end == tried) continue;       // same text after '>' as before
+            tried = tag_end;
+            const size_t p = skip_space(s, tag_end + 1);
+            if (!auth_event_id_at(s, p) || !iat(s, skip_space(s, p + 4), "</eventid>"))
+                continue;
+            id = s.substr(p, 4);
+            return at;
+        }
+        return std::string::npos;
+    }
+
+    // "Event ID: 4625", "EventID=4625", "event id 4625" (any case). The id
+    // must stand alone: 46250 and x4625 do not count.
+    static size_t find_text_event_id(const std::string& s, std::string& id) {
+        for (size_t at = ifind(s, "event", 0); at != std::string::npos;
+             at = ifind(s, "event", at + 1)) {
+            size_t p = skip_space(s, at + 5);
+            if (!iat(s, p, "id")) continue;
+            p = skip_space(s, p + 2);
+            if (p < s.size() && (s[p] == '=' || s[p] == ':')) p = skip_space(s, p + 1);
+            if (is_word(s[p - 1]) || !auth_event_id_at(s, p)) continue;
+            if (p + 4 < s.size() && is_word(s[p + 4])) continue;
+            id = s.substr(p, 4);
+            return at;
+        }
+        return std::string::npos;
+    }
+
+    // <Data Name="...">value</Data> or <Data Name='...'>value</Data>; the
+    // value holds no '<'. EvtRender writes single quotes, other exporters
+    // use double quotes.
+    static std::string xml_data(const std::string& s, const char* name) {
+        for (const char* q : {"\"", "'"}) {
+            const std::string open = std::string("<Data Name=") + q + name + q + ">";
+            for (size_t at = s.find(open); at != std::string::npos; at = s.find(open, at + 1)) {
+                const size_t begin = at + open.size();
+                const size_t end = s.find('<', begin);
+                if (end != std::string::npos && s.compare(end, 7, "</Data>") == 0)
+                    return cut(s, begin, end, kAuthFieldMaxBytes);
+            }
+        }
+        return {};
+    }
+
+    // sshd's "<user> from <addr>" at s[i]: two non-empty tokens around
+    // " from " (any case). Leaves user and addr alone if the shape differs.
+    static bool user_from_addr(const std::string& s, size_t i,
+                               std::string& user, std::string& addr) {
+        static const char kFrom[] = " from ";
+        const size_t user_end = token_end(s, i);
+        if (user_end == i || !iat(s, user_end, kFrom)) return false;
+        const size_t addr_begin = user_end + sizeof(kFrom) - 1;
+        const size_t addr_end = token_end(s, addr_begin);
+        if (addr_end == addr_begin) return false;
+        user = cut(s, i, user_end, kAuthFieldMaxBytes);
+        addr = cut(s, addr_begin, addr_end, kAuthFieldMaxBytes);
+        return true;
+    }
+
+    // sudo's line: "sudo:<ws><user><ws>:<...>COMMAND=<command>". The user is
+    // the token after "sudo:" (up to its own ':' when no " :" follows); the
+    // command is the rest of that line after its last "COMMAND=". Only the
+    // first "sudo:" with that user-and-colon shape is read.
+    static bool sudo_user_command(const std::string& s, std::string& user,
+                                  std::string& command) {
+        static const char kCommand[] = "COMMAND=";
+        const size_t kCommandLen = sizeof(kCommand) - 1;
+        for (size_t at = s.find("sudo:"); at != std::string::npos; at = s.find("sudo:", at + 1)) {
+            const size_t name = skip_space(s, at + 5);
+            if (name == at + 5 || name >= s.size()) continue;
+            const size_t name_end = token_end(s, name);
+            size_t user_end = name_end;
+            size_t colon = skip_space(s, name_end);
+            if (colon >= s.size() || s[colon] != ':') {
+                colon = s.rfind(':', name_end - 1);
+                if (colon == std::string::npos || colon <= name) continue;
+                user_end = colon;
+            }
+            size_t line_end = s.find_first_of("\r\n", colon + 1);
+            if (line_end == std::string::npos) line_end = s.size();
+            if (line_end - colon <= kCommandLen + 1) return false;
+            const size_t cmd = s.rfind(kCommand, line_end - kCommandLen - 1);
+            if (cmd == std::string::npos || cmd <= colon) return false;
+            user = cut(s, name, user_end, kAuthFieldMaxBytes);
+            command = cut(s, cmd + kCommandLen, line_end, kAuthCommandMaxBytes);
+            return true;
+        }
+        return false;
+    }
+
     // Text parsers are OS-independent and always compiled so a Linux server
     // can parse forwarded Windows Event XML, and unit tests can cover both.
     void parse_windows_auth(const std::string& log_in, int64_t ts) {
-        // EvtRender XML is often 2-6 KiB; keep a cap against pathological input
-        // and std::regex cost, but do not trim at 4 KiB or EventData (user/IP)
-        // at the end of the document is lost.
+        // EvtRender XML is often 2-6 KiB; keep a cap against pathological
+        // input, but do not trim at 4 KiB or EventData (user/IP) at the end of
+        // the document is lost.
         std::string log = log_in;
         if (log.size() > 65536) log.resize(65536);
 
-        const auto flags = std::regex_constants::ECMAScript | std::regex_constants::icase;
         // Accept <EventID>4625</EventID> and <EventID Qualifiers="0">4625</EventID>
-        // plus "Event ID: 4625" / "event_id=4625". Do not match a bare "4625"
-        // or the word "failed" -- those were false-positive sources.
-        static const std::regex ev_rx(
-            R"(<EventID(?:\s[^>]*)?>\s*(4624|4625|4634|4648|4672|4740)\s*</EventID>|event\s*id\s*[=:]?\s*\b(4624|4625|4634|4648|4672|4740)\b)",
-            flags);
-        std::smatch m;
-        if (!std::regex_search(log, m, ev_rx)) return;
-        const std::string id = m[1].matched ? m[1].str() : m[2].str();
+        // plus "Event ID: 4625" / "EventID=4625"; the earliest one in the
+        // record wins. Do not match a bare "4625" or the word "failed" --
+        // those were false-positive sources.
+        std::string id, text_id;
+        const size_t xml_at = find_xml_event_id(log, id);
+        if (find_text_event_id(log, text_id) < xml_at) id = text_id;
+        if (id.empty()) return;
 
-        auto xml_data = [&](const char* name) -> std::string {
-            // Name is a compile-time constant (TargetUserName / IpAddress).
-            // EvtRender writes single quotes; other exporters use double quotes.
-            std::string pat = std::string(R"(<Data Name=["'])") + name + R"(["']>([^<]*)</Data>)";
-            std::regex rx(pat);
-            std::smatch dm;
-            if (std::regex_search(log, dm, rx)) return dm[1].str();
-            return {};
-        };
-        std::string user = xml_data("TargetUserName");
-        if (user.empty()) user = xml_data("SubjectUserName");   // 4672 has no target
-        std::string ip   = xml_data("IpAddress");
+        std::string user = xml_data(log, "TargetUserName");
+        if (user.empty()) user = xml_data(log, "SubjectUserName");   // 4672 has no target
+        std::string ip   = xml_data(log, "IpAddress");
         if (ip == "-" || ip == "::1" || ip == "127.0.0.1") {
             // keep loopback IPs (they are real), only drop the Windows placeholder
             if (ip == "-") ip.clear();
@@ -437,34 +586,39 @@ private:
             e.type = AuthEventType::AUTH_LOGIN_FAILED;
             e.timestamp_ms = ts;
             e.session_type = "ssh";
-            static const std::regex fail_rx(
-                R"(Failed password for (?:invalid user )?(\S+) from (\S+))",
-                std::regex_constants::icase);
-            std::smatch m;
-            if (std::regex_search(log, m, fail_rx)) {
-                e.username = m[1].str();
-                e.source_ip = m[2].str();
+            // "Failed password for [invalid user ]<user> from <addr>", any case.
+            static const char kFailed[] = "failed password for ";
+            static const char kInvalid[] = "invalid user ";
+            for (size_t at = ifind(log, kFailed, 0); at != std::string::npos;
+                 at = ifind(log, kFailed, at + 1)) {
+                const size_t p = at + sizeof(kFailed) - 1;
+                if ((iat(log, p, kInvalid) &&
+                     user_from_addr(log, p + sizeof(kInvalid) - 1, e.username, e.source_ip)) ||
+                    user_from_addr(log, p, e.username, e.source_ip))
+                    break;
             }
             e.detail = "SSH failed password";
             pending_events_.push_back(std::move(e));
         }
 
-        // Only emit success on the sshd "Accepted <method> for ... from ..." shape.
-        {
-            static const std::regex acc_rx(
-                R"(Accepted \S+ for (\S+) from (\S+))",
-                std::regex_constants::icase);
-            std::smatch m;
-            if (std::regex_search(log, m, acc_rx)) {
-                AuthEvent e;
-                e.type = AuthEventType::AUTH_LOGIN_SUCCESS;
-                e.timestamp_ms = ts;
-                e.session_type = "ssh";
-                e.username = m[1].str();
-                e.source_ip = m[2].str();
-                e.detail = "SSH login accepted";
-                pending_events_.push_back(std::move(e));
-            }
+        // Only emit success on the sshd "Accepted <method> for <user> from <addr>"
+        // shape (any case).
+        static const char kAccepted[] = "accepted ";
+        static const char kFor[] = " for ";
+        for (size_t at = ifind(log, kAccepted, 0); at != std::string::npos;
+             at = ifind(log, kAccepted, at + 1)) {
+            const size_t method = at + sizeof(kAccepted) - 1;
+            const size_t method_end = token_end(log, method);
+            AuthEvent e;
+            if (method_end == method || !iat(log, method_end, kFor) ||
+                !user_from_addr(log, method_end + sizeof(kFor) - 1, e.username, e.source_ip))
+                continue;
+            e.type = AuthEventType::AUTH_LOGIN_SUCCESS;
+            e.timestamp_ms = ts;
+            e.session_type = "ssh";
+            e.detail = "SSH login accepted";
+            pending_events_.push_back(std::move(e));
+            break;
         }
 
         if (log.find("sudo") != std::string::npos && log.find("COMMAND") != std::string::npos) {
@@ -473,11 +627,9 @@ private:
             e.timestamp_ms = ts;
             e.session_type = "sudo";
             // Capture the user after "sudo:", not the "sudo" token itself.
-            static const std::regex sudo_rx(R"(sudo:\s+(\S+)\s*:.*COMMAND=(.+))");
-            std::smatch m;
-            if (std::regex_search(log, m, sudo_rx)) {
-                e.username = m[1].str();
-                e.detail = "sudo: " + m[2].str();
+            std::string command;
+            if (sudo_user_command(log, e.username, command)) {
+                e.detail = "sudo: " + command;
             } else {
                 e.detail = "sudo COMMAND";
             }
