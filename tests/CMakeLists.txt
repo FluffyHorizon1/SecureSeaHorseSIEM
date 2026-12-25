@@ -194,6 +194,17 @@ if(UNIX AND TARGET SeaHorseServer AND TARGET SeaHorseClient
     set_tests_properties(test_pki PROPERTIES TIMEOUT 180)
 endif()
 
+# A v5.1.1 agent still reports to the server built here (mTLS, protocol v2
+# HMAC, device binding enforced). Builds the v5.1.1 agent from the tag unless
+# SEAHORSE_V511_CLIENT points at one.
+if(UNIX AND TARGET SeaHorseServer
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_compat_v511.sh")
+    add_test(NAME test_compat_v511
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/test_compat_v511.sh"
+                "$<TARGET_FILE:SeaHorseServer>")
+    set_tests_properties(test_compat_v511 PROPERTIES TIMEOUT 300)
+endif()
+
 if(TARGET test_chimera_ingest)
     find_package(OpenSSL REQUIRED)
     siem_require_openssl()

@@ -11,6 +11,53 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
+## [6.0.0] — 2026-12-25 — SCS SIEM 6.0.0
+
+First release since v5.1.1. It gathers the v5.1.2 certificate work and everything
+that landed on `main` after it. The wire protocol is unchanged: protocol v2 over
+mTLS with HMAC-SHA256. A v5.1.1 agent keeps reporting to a 6.0.0 server, and
+`test_compat_v511` checks that on every CI run.
+
+### Compatibility
+- **v5.1.1 agents keep reporting to the 6.0.0 server.** Same mTLS handshake, same
+  HMAC key derivation (the exporter label length is unchanged), same protocol v2
+  framing. New message types `0x0E` and `0x0F` are only sent when an agent asks
+  for the signed blocklist. Protocol v1 stays refused unless `allow_protocol_v1`
+  is set, as before.
+- **Device binding.** `mtls_device_bind` defaults to `enforce`. Agents whose
+  certificate carries `device-<id>` are unaffected. A deployment that relied on
+  unbound certificates must set `warn` while it reissues them.
+- **Database.** `telemetry.peer_ip` is added if missing. No column is removed or
+  renamed.
+
+### Added
+- **Phase 36: incident response guardrails.** Allowlist, protected devices, a cap on new blocks and quarantines per window, a maximum block lifetime, dry run, a kill switch that survives a restart, and analyst release. New routes: `GET /api/ir/guardrails`, `POST /api/ir/release`, `POST /api/ir/kill-switch`.
+- **Phase 37: signed blocklist and a dry-run agent enforcer, both off by default.** New v2 messages `0x0E` and `0x0F`; see `docs/BLOCKLIST_PROTOCOL.md`.
+- **Phase 38: block rules from threat feeds, off by default.** New route `GET /api/ir/feed-rules`, and `scripts/fetch_feeds.py`.
+- **Phase 39: network sensor, detect-only.** `sensor/` is a separate Rust program that watches an interface or a capture file and writes EVE JSON alerts. It cannot block, and nothing ingests its events yet.
+- **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set.
+- **Chimera deception-event ingest, off by default**, with the agreed follow-up event kinds and the `rate_limited` session end reason.
+- **The brute force, C2 and exfiltration playbooks fire** (#65). Five failed logins from one source within five minutes in the forwarded auth logs raise a brute force incident that names the attacker.
+- **Compatibility test `test_compat_v511`**: a v5.1.1 agent, built from the v5.1.1 tag, connects with device binding enforced and its telemetry is accepted.
+- Socket peer address stored beside the agent-reported address (`telemetry.peer_ip`, `peer_ip` on `/api/devices`).
+- Tag-triggered release workflow, coverage, end-to-end smoke, sanitizers, fuzzing, and dashboard browser tests in CI.
+
+### Changed
+- **Incident response starts in dry run.** `ir_dry_run` defaults to `true`.
+- **Client-certificate device binding defaults to `enforce`** (#29, #42).
+- v5.1.2 certificate issuance and CRL loading (#40): an existing CA is kept, leaves carry proper extensions and subjectAltName, and a CRL is written by `certs crl`.
+- FIM custom paths are plain path fragments, not regular expressions (#71).
+
+### Fixed
+- **Two remote crashes in the ingest path** (#71).
+- **Healthy agents are no longer flagged as C2 beacons** (#67).
+- **Windows logon events keep their username and address** (#66). Single-quoted XML attributes written by Windows are read, and event 4672 shows the account.
+- Ingest HMAC fails closed and protocol v1 is gated (#32).
+- REST JSON escaping and numeric column types (#31).
+- Rate limiting is recorded as `failed`, because nothing implements it (#65).
+- A block no longer targets the device that reported the incident.
+- The kill switch survives a restart on an installed Linux service.
+
 ### Added
 - **Phase 36: incident response guardrails.** Allowlist, protected devices, a cap on new blocks and quarantines per window, a maximum block lifetime, dry run, a kill switch that survives a restart, and analyst release. New routes: `GET /api/ir/guardrails`, `POST /api/ir/release`, `POST /api/ir/kill-switch`. Audit rows carry an `outcome`. Blocks are still only recorded; nothing enforces them.
 - **Phase 37: signed blocklist and a dry-run agent enforcer, both off by default.** With `blocklist_signing_key` set, the server answers an agent's request with its live blocks, signed with Ed25519. With `enforcer_enabled`, the agent verifies the list, applies its own allowlist, and logs what it would block and unblock. It has no firewall code. New v2 messages `0x0E` and `0x0F`; see `docs/BLOCKLIST_PROTOCOL.md`.

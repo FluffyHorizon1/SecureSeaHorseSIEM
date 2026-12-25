@@ -7,7 +7,7 @@
 | 5.1.x | Yes |
 | Older than 5.1 | No |
 
-The version in `VERSION` is the current patch on the supported line (5.1.1).
+The version in `VERSION` is the current release (6.0.0).
 Fixes land on 5.1.x only.
 
 ## Reporting a vulnerability
