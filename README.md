@@ -119,6 +119,7 @@ sudo ./installer/install_linux.sh certs
 
 ## Docs
 
-Full feature documentation lives in `docs/USER_MANUAL.md`. Version history
+Full feature documentation lives in `docs/USER_MANUAL.md`. The browser tests
+for the dashboard are described in `tests/dashboard/README.md`. Version history
 with per-release rationale is in `CHANGELOG.md`; the forward plan through
 v10 is in `ROADMAP.md`.

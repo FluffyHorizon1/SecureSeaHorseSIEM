@@ -40,5 +40,12 @@ not the server OS, so a Linux server can parse Windows Event XML. Parsed
 privilege_escalation / account_lockout) and `CorrelationEngine` (including
 the new `auth_brute_force` rule: 3 `session/login_failed` events in 60s).
 
+`BruteForceTracker` also counts failed logins per device and source address.
+At 5 within 5 minutes it reports a `bruteforce` incident, and the
+`brute_force_block` playbook blocks that address, subject to the guardrails. An
+address is only taken from a complete sshd line or from a 4625 event, because
+the username in the line is chosen by the attacker. rsyslog's "message repeated"
+lines are not counted.
+
 UTF-16 Event XML is converted with `WideCharToMultiByte(CP_UTF8)` (the old
 narrowing `string(ws.begin(), ws.end())` path is gone for this collector).

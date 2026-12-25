@@ -13,6 +13,8 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ### Added
 - **Phase 36: incident response guardrails.** Allowlist, protected devices, a cap on new blocks and quarantines per window, a maximum block lifetime, dry run, a kill switch that survives a restart, and analyst release. New routes: `GET /api/ir/guardrails`, `POST /api/ir/release`, `POST /api/ir/kill-switch`. Audit rows carry an `outcome`. Blocks are still only recorded; nothing enforces them.
+- **Phase 37: signed blocklist and a dry-run agent enforcer, both off by default.** With `blocklist_signing_key` set, the server answers an agent's request with its live blocks, signed with Ed25519. With `enforcer_enabled`, the agent verifies the list, applies its own allowlist, and logs what it would block and unblock. It has no firewall code. New v2 messages `0x0E` and `0x0F`; see `docs/BLOCKLIST_PROTOCOL.md`.
+- **Phase 38: block rules from threat feeds, off by default.** IPs and CIDRs from feeds named in `feed_block_sources` are added to the signed blocklist, which now carries ranges. Entries that touch internal, reserved or allowlisted addresses are held back, and oversized or outdated feeds are refused whole. New route `GET /api/ir/feed-rules`, and `scripts/fetch_feeds.py` for Spamhaus DROP and ThreatFox.
 - **TLS syslog listener on TCP 6514, off by default.** mTLS only, loopback unless `syslog_allow_remote` is set. RFC 6587 octet counting, with newline framing as a fallback. Device id comes from the collector certificate. `syslog_device_id` (9000) is used only when the certificate has no device id; an ambiguous or invalid device id is rejected. Collector connections use their own threads, not the agent pool. UDP 514 and the CEF/LEEF forwarder are still unwired.
 - **CI test for a chimera sensor ship payload.** `test_chimera_ship_e2e` reads `chimera_ingest_enabled` with the server's `get_bool`, and a look-alike key does not match. With the flag off, `apply_deception_batch` (the gate `process_deception_batch` calls) does not touch the correlator. With the flag on, a signed `CHIMERA-DECEPTION/1` batch is handed to the correlator.
 - **Chimera `session.end` reason `rate_limited`.** Ingest accepts this additive
@@ -20,6 +22,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   per-prefix SSH key-exchange start rate limit. `max_attempts` remains the
   per-session authentication attempt cap. Any other unknown `data.reason`
   string is still rejected (FluffyHorizon1/chimera#273).
+- **Browser tests for the dashboard.** `tests/dashboard` starts the server on a PostgreSQL database of its own and checks the page in Chromium: signing in, the four panels, the stats cards, the 15-second refresh, and that text from the database is shown as text. The CI job `dashboard-browser` runs them and `ci-pass` requires it. See `tests/dashboard/README.md`.
 
 - **Phase 39: network sensor, detect-only.** `sensor/` is a separate program in Rust, without dependencies, that listens on an interface (Linux) or reads a capture file. It follows connections, matches a part of Suricata's rule language, and writes alerts, flow records, anomalies (such as two versions of the same bytes) and its own health as EVE JSON. It cannot block or send anything, and nothing ingests its events yet. `docs/NETWORK_SENSOR.md` lists what it does not see: IP fragments, tunnels, encrypted content. CI runs it as a service on Linux.
 
@@ -27,10 +30,15 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
 
 ### Fixed
+- **The kill switch survives a restart on an installed Linux service.** `ir_kill_switch_file` now defaults to `data/ir_kill_switch`; the service cannot write to the old location. If the file cannot be written, the server logs an error at startup and stays in dry run.
+- **The kill switch cannot be released through the API when RBAC is off.** The shared API token has no role, so any holder could release it.
+- **Releasing a block or quarantine works in dry run.** It returned 404.
 - **Healthy agents are no longer flagged as C2 beacons.** The traffic classifier scored the agent's own ~2 s report timer (`cls_c2_jitter_max`) and matched broad log lines (`reverse.*shell`, bare `type65`, plain "check-in" / "callback interval"). Those checks are gone. C2 detection is log signatures only, one stored alert per device and sub-type inside `cls_c2_alert_cooldown_min` (default 30 minutes, clamped to 15–60), and the ML beaconing scorer is not fed agent report gaps. `cls_c2_jitter_max` is no longer read; raising it flagged more healthy hosts.
 - **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
 - **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
+- **The brute force, C2 and exfiltration playbooks fire.** They waited for category names the traffic classifier never emits. A brute force block now has an address: 5 failed logins from one source within 5 minutes in the forwarded auth logs.
+- **Rate limiting is recorded as `failed`.** The action was audited as done, but nothing implements it.
 - **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 
 ### Security
@@ -53,6 +61,7 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   whatever the agent sent.
 - **`SIGPIPE` is ignored, and POSIX `send` uses `MSG_NOSIGNAL`.** A client
   that disconnects mid-write no longer kills the server. No-op on Windows.
+- **The dashboard takes the colour class of a severity or change type from a fixed list.** It was made from the stored value. The four severities and three kinds of change count in any letter case. Anything else is shown in the plain text colour, also a value such as `high risk`, which used to get the colour of its first word. The stats cards show a number or 0, whatever `/api/stats` answers.
 
 ## [5.1.2] — 2026-11-29 — Certificate issuance and CRL loading
 
