@@ -35,6 +35,8 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 - **A block no longer targets the device that reported the incident.** With no indicator in the incident, the engine blocked `machine_ip`, which is the victim. Such blocks are now refused, as are targets that are not a single IP address (domains, URLs, ranges).
 - **A shorter block no longer replaces a longer one, and expired blocks leave the list.** Failed response actions are logged at ERROR; they were logged at DEBUG.
 - **Syslog connection threads are joined while the listener is running.** A collector that connects and disconnects no longer leaves its thread in `conn_threads_` until process shutdown.
+- **The brute force, C2 and exfiltration playbooks fire.** They waited for category names the traffic classifier never emits. A brute force block now has an address: 5 failed logins from one source within 5 minutes in the forwarded auth logs.
+- **Rate limiting is recorded as `failed`.** The action was audited as done, but nothing implements it.
 - **Coverage counters are updated atomically.** gcov's default counters race when the syslog accept thread and connection threads run together, and a torn count makes the coverage job abort on `branch taken -1`.
 
 ### Security

@@ -694,10 +694,12 @@ Seven built-in playbooks map detection events to automated response actions:
 | `critical_response` | Any critical severity | Log + Block IP 1hr + Quarantine |
 | `brute_force_block` | Brute force (high+) | Log + Block IP 30min |
 | `c2_containment` | C2 beacon (high+) | Log + Block IP 2hr + Quarantine |
-| `exfil_throttle` | Data exfiltration (high+) | Log + Rate limit |
+| `exfil_throttle` | Data exfiltration (high+) | Log + Rate limit (not implemented, recorded as `failed`) |
 | `ioc_critical_block` | IoC match (critical) | Log + Block IP 24hr |
 | `fim_critical_quarantine` | FIM (critical) | Log + Quarantine |
 | `general_log` | Any medium+ | Log |
+
+A block needs an attacker address. Brute force incidents carry one when it comes from forwarded auth logs: 5 failed logins from one address on one device within 5 minutes. sshd and Windows event 4625 are read. The traffic classifier sees no addresses, so its brute force and C2 incidents are logged, and C2 quarantines the device, but their block is `refused`.
 
 All actions include a cooldown period to prevent action storms. The complete audit trail is available via `/api/ir/actions`.
 

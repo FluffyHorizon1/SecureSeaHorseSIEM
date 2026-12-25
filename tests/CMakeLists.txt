@@ -22,6 +22,7 @@ set(SEAHORSE_TESTS
     test_hunt
     test_rate_limiter
     test_ml
+    test_ir_playbooks
     test_auth_parsers
     test_auth_log_ingest
     test_auth_long_records
@@ -106,6 +107,14 @@ endif()
 
 if(TARGET test_wire_auth_log AND WIN32)
     target_link_libraries(test_wire_auth_log PRIVATE ws2_32)
+endif()
+
+if(TARGET test_ir_playbooks)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_ir_playbooks PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_ir_playbooks PRIVATE ws2_32)
+    endif()
 endif()
 
 # test_conf_honest opens the shipped conf files from the source tree.

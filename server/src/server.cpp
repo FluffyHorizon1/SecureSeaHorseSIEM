@@ -85,6 +85,7 @@ using SOCKET = int;
 #include "software_inventory.h"   // Phase 14: Software report handling
 #include "correlation_engine.h"   // Phase 15: Cross-device correlation
 #include "log_batch.h"            // MSG_LOG_BATCH (0x0C)
+#include "brute_force_tracker.h"    // Failed logins per source address
 #include "auth_log_ingest.h"      // Parse forwarded auth logs into alerts / correlation
 #include "rbac.h"                 // Phase 20/31: RBAC, JWT auth, PBKDF2, tenants
 #include "hunt_query.h"           // Phase 23/33: Hunt DSL -> parameterised SQL
@@ -120,6 +121,7 @@ static std::unique_ptr<seahorse::FeedRules> feed_rules;    // Phase 38, null = o
 static std::unique_ptr<FleetManager>       fleet_mgr;       // Phase 9
 static std::unique_ptr<NetworkInspector>   net_inspector;   // Phase 10
 static std::unique_ptr<CorrelationEngine>  correlator;     // Phase 15
+static seahorse::BruteForceTracker         brute_force_tracker;
 static std::unique_ptr<SessionScanner>     auth_log_scanner; // MSG_LOG_BATCH parsers
 static std::unique_ptr<RbacManager>        rbac;           // Phase 20/31
 static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
@@ -1064,6 +1066,19 @@ void process_log_batch(const char* data, uint32_t len, AgentSession& session) {
     hooks.alerts = alert_engine.get();
     hooks.correlator = correlator.get();
     auto events = ingest_log_batch(*auth_log_scanner, batch, session.peer_ip, hooks);
+
+    if (ir_engine) {
+        const int64_t now_ms = wall_clock_ms();
+        for (const auto& ip : brute_force_tracker.ingest(batch, now_ms)) {
+            Incident inc;
+            inc.device_id = batch.device_id; inc.timestamp_ms = now_ms;
+            inc.machine_ip = session.peer_ip; inc.source = "auth_log";
+            inc.category = "bruteforce"; inc.severity = "high"; inc.mitre_id = "T1110";
+            inc.description = "Repeated failed logins from " + ip;
+            inc.ioc_value = ip;
+            ir_engine->report_incident(inc);
+        }
+    }
 
     int fails = 0;
     for (const auto& e : events)
