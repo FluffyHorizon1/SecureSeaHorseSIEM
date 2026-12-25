@@ -1,0 +1,34 @@
+# Starter rules for the network sensor. There are few on purpose: each should be
+# worth a look when it alerts. docs/NETWORK_SENSOR.md says what a rule can
+# contain. Suricata reads this file too.
+#
+# Numbers (sid) from 1000000 to 1999999 are free for your own rules.
+
+# --- Does the sensor work? `nslookup sensor-test.example` sets this one off.
+
+alert dns any any -> any any (msg:"SEAHORSE sensor test"; dns.query; content:"sensor-test.example"; nocase; startswith; endswith; classtype:not-suspicious; priority:3; sid:1000001; rev:1;)
+
+# --- Trying to get in
+
+alert tcp any any -> $HOME_NET 22 (msg:"SEAHORSE many SSH connections from one address"; flags:S,CE; threshold:type both, track by_src, count 20, seconds 60; classtype:attempted-admin; priority:2; sid:1000010; rev:1;)
+alert tcp any any -> $HOME_NET 3389 (msg:"SEAHORSE many Remote Desktop connections from one address"; flags:S,CE; threshold:type both, track by_src, count 20, seconds 60; classtype:attempted-admin; priority:2; sid:1000011; rev:1;)
+alert tcp $EXTERNAL_NET any -> $HOME_NET ![80,443] (msg:"SEAHORSE port scan from the internet"; flags:S,CE; threshold:type both, track by_src, count 100, seconds 10; classtype:attempted-recon; priority:3; sid:1000012; rev:1;)
+
+alert http any any -> $HOME_NET any (msg:"SEAHORSE web request for the password file"; http.uri; content:"/etc/passwd"; classtype:web-application-attack; priority:2; sid:1000020; rev:1;)
+alert http any any -> $HOME_NET any (msg:"SEAHORSE web request for a file with secrets"; http.uri; content:"/.env"; endswith; classtype:web-application-attack; priority:3; sid:1000021; rev:1;)
+alert http any any -> $HOME_NET any (msg:"SEAHORSE Shellshock attempt"; http.user_agent; content:"() {"; classtype:web-application-attack; priority:1; sid:1000022; rev:1;)
+alert tcp any any -> $HOME_NET any (msg:"SEAHORSE Log4Shell attempt"; flow:established,to_server; content:"${jndi|3a|"; nocase; classtype:web-application-attack; priority:1; sid:1000023; rev:1;)
+
+# --- Signs that somebody got in
+
+alert tcp $HOME_NET any -> any any (msg:"SEAHORSE Windows command prompt over the network"; flow:established; content:"Microsoft Windows [Version "; classtype:successful-admin; priority:1; sid:1000030; rev:1;)
+alert tcp $HOME_NET any -> any any (msg:"SEAHORSE answer to the id command as root"; flow:established; content:"uid=0(root) gid=0(root)"; classtype:successful-admin; priority:1; sid:1000031; rev:1;)
+alert tcp $HOME_NET any -> $EXTERNAL_NET any (msg:"SEAHORSE crypto miner talks to its pool"; flow:established,to_server; content:"mining.subscribe"; classtype:coin-mining; priority:1; sid:1000032; rev:1;)
+alert http $HOME_NET any -> $EXTERNAL_NET any (msg:"SEAHORSE PowerShell script loads from the internet"; http.user_agent; content:"WindowsPowerShell"; classtype:bad-unknown; priority:2; sid:1000033; rev:1;)
+alert dns $HOME_NET any -> any any (msg:"SEAHORSE lookup of a Tor address"; dns.query; content:".onion"; nocase; endswith; classtype:policy-violation; priority:2; sid:1000034; rev:1;)
+alert icmp $HOME_NET any -> $EXTERNAL_NET any (msg:"SEAHORSE many large pings to the internet"; itype:8; dsize:>800; threshold:type both, track by_src, count 20, seconds 60; classtype:policy-violation; priority:2; sid:1000035; rev:1;)
+
+# --- Things that should not happen on a well kept network
+
+alert tcp $HOME_NET any -> $EXTERNAL_NET 445 (msg:"SEAHORSE Windows file sharing with the internet"; flow:established,to_server; classtype:policy-violation; priority:2; sid:1000040; rev:1;)
+alert tcp any any -> any 23 (msg:"SEAHORSE Telnet, which sends passwords in the clear"; flow:established,to_server; classtype:policy-violation; priority:3; sid:1000041; rev:1;)

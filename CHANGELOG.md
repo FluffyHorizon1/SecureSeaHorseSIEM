@@ -24,6 +24,8 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
   string is still rejected (FluffyHorizon1/chimera#273).
 - **Browser tests for the dashboard.** `tests/dashboard` starts the server on a PostgreSQL database of its own and checks the page in Chromium: signing in, the four panels, the stats cards, the 15-second refresh, and that text from the database is shown as text. The CI job `dashboard-browser` runs them and `ci-pass` requires it. See `tests/dashboard/README.md`.
 
+- **Phase 39: network sensor, detect-only.** `sensor/` is a separate program in Rust, without dependencies, that listens on an interface (Linux) or reads a capture file. It follows connections, matches a part of Suricata's rule language, and writes alerts, flow records, anomalies (such as two versions of the same bytes) and its own health as EVE JSON. It cannot block or send anything, and nothing ingests its events yet. `docs/NETWORK_SENSOR.md` lists what it does not see: IP fragments, tunnels, encrypted content. CI runs it as a service on Linux.
+
 ### Changed
 - **Incident response starts in dry run.** `ir_dry_run` defaults to `true`, also when the key is missing, so after an upgrade `/api/ir/blocklist` and `/api/ir/quarantined` stay empty until an operator fills in `ir_allowlist` and turns dry run off.
 

@@ -17,7 +17,9 @@ name: CI
 # during the job. dashboard-browser starts PostgreSQL for that job only and
 # drives the embedded dashboard in Chromium (tests/dashboard) against the
 # server it has just built, with certificates and a REST token created
-# during the job. workflow-lint checks the workflow files, including the
+# during the job. sensor builds and tests the network sensor, a separate Rust
+# program, and on Linux runs it as a service that watches the loopback
+# interface. workflow-lint checks the workflow files, including the
 # tag-only release workflow, which does not run on branch pushes or pull
 # requests.
 
@@ -687,6 +689,49 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  # The runner images bring rustup. The version is in
+  # sensor/rust-toolchain.toml, and the sensor has no dependencies to fetch.
+  sensor:
+    name: Network sensor (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: sensor
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          for attempt in 1 2 3; do
+            rustup toolchain install && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked --release
+
+      - name: Run as a service
+        if: runner.os == 'Linux'
+        run: sudo bash tests/service.sh
+
   workflow-lint:
     name: Workflow lint
     runs-on: ubuntu-24.04
@@ -729,6 +774,7 @@ jobs:
       - coverage
       - e2e-smoke
       - dashboard-browser
+      - sensor
       - workflow-lint
     if: always()
     runs-on: ubuntu-24.04
@@ -751,6 +797,7 @@ jobs:
           RESULT_COVERAGE: ${{ needs.coverage.result }}
           RESULT_E2E: ${{ needs.e2e-smoke.result }}
           RESULT_DASHBOARD_BROWSER: ${{ needs.dashboard-browser.result }}
+          RESULT_SENSOR: ${{ needs.sensor.result }}
           RESULT_WORKFLOW_LINT: ${{ needs.workflow-lint.result }}
         run: |
           set -eu
@@ -776,13 +823,14 @@ jobs:
           check coverage "${RESULT_COVERAGE}"
           check e2e-smoke "${RESULT_E2E}"
           check dashboard-browser "${RESULT_DASHBOARD_BROWSER}"
+          check sensor "${RESULT_SENSOR}"
           check workflow-lint "${RESULT_WORKFLOW_LINT}"
           if [ "${HAS_FAILURE}" = "true" ] || [ "${HAS_CANCELLED}" = "true" ] || [ "${HAS_SKIPPED}" = "true" ]; then
             echo "::error title=ci-pass::needs.*.result includes failure, cancelled, or skipped."
             fail=1
           fi
-          # needs.*.result is a JSON array of the eleven job results. Anything other
-          # than eleven "success" values is a failure, cancellation, or skip.
+          # needs.*.result is a JSON array of the twelve job results. Anything other
+          # than twelve "success" values is a failure, cancellation, or skip.
           if ! python3 - "${RESULTS_JSON}" <<'PY'
           import json, sys
           raw = sys.argv[1]
@@ -791,10 +839,10 @@ jobs:
           except json.JSONDecodeError as exc:
               print(f"::error title=ci-pass::needs.*.result is not JSON ({exc}): {raw}")
               sys.exit(1)
-          if not isinstance(data, list) or len(data) != 11 or any(item != "success" for item in data):
-              print(f"::error title=ci-pass::expected 11 success results in needs.*.result, got {data!r}")
+          if not isinstance(data, list) or len(data) != 12 or any(item != "success" for item in data):
+              print(f"::error title=ci-pass::expected 12 success results in needs.*.result, got {data!r}")
               sys.exit(1)
-          print("needs.*.result: 11 success")
+          print("needs.*.result: 12 success")
           PY
           then
             fail=1

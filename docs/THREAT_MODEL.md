@@ -40,6 +40,7 @@ SecureSeaHorse SIEM comprises:
 | **TB3: Tenant A ↔ Tenant B (Logical Multi-Tenancy)** | Shared server process, thread pool, in-memory state (`FleetManager`, `CorrelationEngine`, `IncidentResponseEngine`, `MlAnomalyDetector`), and shared PostgreSQL DB | `RbacManager` JWT `tid` claim, `db_layer.h` SQL queries, `hunt_query.h` |
 | **TB4: `SeaHorseServer` ↔ PostgreSQL & Local Disk** | Analysis server reading/writing DB, CSV fallback, `users.db`, `tenants.db`, `audit.log` | `libpq` TCP/5432, POSIX/Win32 filesystem |
 | **TB5: Ingest Pipeline ↔ ML Anomaly & Detection Engines** | Telemetry & log strings entering `regex_engine`, `threat_intel`, `ml_anomaly`, and planned `sigma_engine` | In-process C++ calls |
+| **TB7: Monitored Network → Network Sensor** | Every packet on the monitored network, which attackers choose, read by `seahorse-sensor` | `AF_PACKET` receive only, EVE JSON file on the sensor |
 | **TB6: Build / Release Pipeline ↔ Server / Agent Update Channel** | Source repo / CI artifacts / planned `agent_updater.h` manifest & binaries pushed to customer endpoints | GitHub Actions, `updates/manifest.json`, `MSG_UPDATE_OFFER (0x08)` |
 
 ---
@@ -113,6 +114,18 @@ The server calls `SSL_get_verify_result` and reads the peer certificate only whe
 |---|---|---|---|
 | Cross-tenant model poisoning / threshold masking | **T / D** | `MlAnomalyDetector` bounds `window_size` and runs seeded isolation forest + beaconing scorer; ReDoS caps exist in `regex_engine.h` | **Single global `MlAnomalyDetector` instance** shared across all devices and tenants (`server.cpp`). A noisy or compromised endpoint in Tenant A shifts the training window and anomaly scores for Tenant B; raw unnormalized features narrow outlier/normal separation. |
 | Unhardened Sigma YAML parsing (when Phase 32 lands) | **D / T** | Phase 32 intentionally deferred wiring `sigma_engine.h` pending YAML parser hardening | Folded scalars, keyword-list selections, and regex limits in `sigma_engine.h` must be fuzzed and capped before enabling untrusted or tenant-uploaded rules. |
+
+### TB7: Monitored Network → Network Sensor (`sensor/`)
+
+The sensor reads packets that anybody can send, including people who know that it is there. It runs on its own machine or next to a gateway, only receives, and writes its events to a local file. Nothing ingests that file yet.
+
+| Threat | Category | Existing Mitigations | Identified Gaps |
+|---|---|---|---|
+| A crafted packet takes over the sensor | **E** | Rust, no third-party code, checked access to every packet byte, `unsafe` only for the system calls in `linux.rs`. Transient user, no capability left once it listens, `NoNewPrivileges`, system call filter, no IP sockets, read-only file system except its log (`packaging/seahorse-sensor.service`) | The rule parser and the packet decoders run in the same process. No coverage-guided fuzzing, only random damage in `tests/damaged.rs`. |
+| Traffic made to overload it (flood, costly rules, many alerts) | **D** | Fixed limits for connections, stream memory, work for each check, alerts and flow records per second, and log size. A failure costs the state of the current connections, not the process. Losses are counted in `stats` | One thread. Above its speed the kernel drops packets, and an attack in them goes unseen. A flood of half-open connections mostly pushes out its own; one of complete connections also pushes out others. |
+| Hiding from the rules (evasion) | **T** | TCP is followed by what the receiver confirms, not by what a sender claims. Segments with a wrong checksum, an old time stamp, fewer hops left than others or numbers that do not fit are set aside until then (`tcp.rs`, `stream.rs`). Two versions of the same bytes and TCP in IP fragments give an `anomaly` event. HTTP paths are decoded and unusual requests read as Suricata does. `tests/evasion.rs` tries more than 40 tricks, and the alerts are compared with Suricata 7.0.10 | No IP defragmentation, no tunnels, no decryption. Which of two equally likely versions the receiver took stays unknown, so the `anomaly` event is the only sign. With one direction of a connection alone, nothing can be confirmed. A client that does not wait for answers can get past rules with `offset` or `depth`. |
+| Private data in the events | **I** | No payload, no path of a request. The log is readable for its own user and group only | Names of servers and DNS queries are in the events, and say a lot about a person. |
+| Somebody changes or deletes the events | **T / R** | Only the service's user and root can write them | They stay on the sensor, without a signature, until the agent ships them. |
 
 ### TB6: Supply Chain & Planned Update Channel (`agent_updater.h`, CI/CD)
 

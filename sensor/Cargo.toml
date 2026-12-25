@@ -1,0 +1,36 @@
+[package]
+name = "seahorse-sensor"
+# The released version is ../VERSION, which the program prints.
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Passive network sensor for SecureSeaHorse SIEM"
+
+# None, on purpose. This program reads whatever is on the network, so it is
+# kept to the standard library and its own code.
+[dependencies]
+
+[profile.dev]
+# The tests go through a lot of random traffic. This makes them much faster, and
+# all checks stay on.
+opt-level = 1
+
+[profile.release]
+lto = true
+codegen-units = 1
+# A wrong length must stop the packet, not wrap around.
+overflow-checks = true
+# main() drops a packet that makes the decoder panic. That needs unwinding.
+panic = "unwind"
+
+[lints.rust]
+# Only src/linux.rs, which makes the system calls, is exempt.
+unsafe_code = "deny"
+
+[lints.clippy]
+# Packet bytes are hostile: no access that can go out of bounds.
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
