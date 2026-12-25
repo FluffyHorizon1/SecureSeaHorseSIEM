@@ -459,14 +459,18 @@ private:
         return std::string::npos;
     }
 
-    // <Data Name="...">value</Data>; the value holds no '<'.
+    // <Data Name="...">value</Data> or <Data Name='...'>value</Data>; the
+    // value holds no '<'. EvtRender writes single quotes, other exporters
+    // use double quotes.
     static std::string xml_data(const std::string& s, const char* name) {
-        const std::string open = std::string("<Data Name=\"") + name + "\">";
-        for (size_t at = s.find(open); at != std::string::npos; at = s.find(open, at + 1)) {
-            const size_t begin = at + open.size();
-            const size_t end = s.find('<', begin);
-            if (end != std::string::npos && s.compare(end, 7, "</Data>") == 0)
-                return cut(s, begin, end, kAuthFieldMaxBytes);
+        for (const char* q : {"\"", "'"}) {
+            const std::string open = std::string("<Data Name=") + q + name + q + ">";
+            for (size_t at = s.find(open); at != std::string::npos; at = s.find(open, at + 1)) {
+                const size_t begin = at + open.size();
+                const size_t end = s.find('<', begin);
+                if (end != std::string::npos && s.compare(end, 7, "</Data>") == 0)
+                    return cut(s, begin, end, kAuthFieldMaxBytes);
+            }
         }
         return {};
     }
@@ -536,6 +540,7 @@ private:
         if (id.empty()) return;
 
         std::string user = xml_data(log, "TargetUserName");
+        if (user.empty()) user = xml_data(log, "SubjectUserName");   // 4672 has no target
         std::string ip   = xml_data(log, "IpAddress");
         if (ip == "-" || ip == "::1" || ip == "127.0.0.1") {
             // keep loopback IPs (they are real), only drop the Windows placeholder

@@ -68,6 +68,26 @@ int main() {
     CHECK(ev[0].type == AuthEventType::AUTH_ACCOUNT_LOCKOUT);
     CHECK(ev[0].username == "eve");
 
+    // The shape EvtRender really produces: one line, single quotes.
+    auto rendered = [](const std::string& id, const std::string& data) {
+        return "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+               "<Provider Name='Microsoft-Windows-Security-Auditing' Guid='{54849625-5478-4994-a5ba-3e3b0328c30d}'/>"
+               "<EventID>" + id + "</EventID><Computer>box</Computer></System><EventData>" + data + "</EventData></Event>";
+    };
+    sc.parse_windows_auth_text(rendered("4625",
+        "<Data Name='SubjectUserName'>BOX$</Data><Data Name='TargetUserName'>frank</Data>"
+        "<Data Name='IpAddress'>203.0.113.9</Data><Data Name='IpPort'>0</Data>"), 6100);
+    ev = sc.collect_auth_events();
+    CHECK(ev.size() == 1);
+    CHECK(ev[0].type == AuthEventType::AUTH_LOGIN_FAILED);
+    CHECK(ev[0].username == "frank");
+    CHECK(ev[0].source_ip == "203.0.113.9");
+
+    sc.parse_windows_auth_text(rendered("4672", "<Data Name='SubjectUserName'>admin</Data>"), 6200);
+    ev = sc.collect_auth_events();
+    CHECK(ev.size() == 1);
+    CHECK(ev[0].username == "admin");
+
     // Must not fire on a bare "4625" or the word "failed"
     sc.parse_windows_auth_text("build 4625 failed to package", 7000);
     ev = sc.collect_auth_events();
