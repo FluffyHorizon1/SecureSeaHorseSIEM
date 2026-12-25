@@ -179,9 +179,22 @@ if(TARGET test_fim_severity)
 endif()
 
 # test_sigma loads the sample packs from the source tree (cwd may be the build dir).
+# |cidr parses addresses with inet_pton (ws2_32 on Windows).
 if(TARGET test_sigma)
     target_compile_definitions(test_sigma PRIVATE
         "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+    if(WIN32)
+        target_link_libraries(test_sigma PRIVATE ws2_32)
+    endif()
+endif()
+
+# test_sigma_ingest checks that server.cpp calls the shared pipeline helper.
+if(TARGET test_sigma_ingest)
+    target_compile_definitions(test_sigma_ingest PRIVATE
+        "SEAHORSE_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
+    if(WIN32)
+        target_link_libraries(test_sigma_ingest PRIVATE ws2_32)
+    endif()
 endif()
 
 # Certificate issuance, CRL, and mTLS startup checks. OpenSSL CLI and bash.

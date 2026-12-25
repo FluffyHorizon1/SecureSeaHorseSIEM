@@ -9,6 +9,10 @@
 #include <string>
 #include <vector>
 
+#ifndef SEAHORSE_SOURCE_DIR
+#define SEAHORSE_SOURCE_DIR "."
+#endif
+
 static std::filesystem::path temp_dir(const std::string& name) {
     auto dir = std::filesystem::temp_directory_path() / name;
     std::error_code ec;
@@ -39,6 +43,9 @@ int main() {
         "title: SSH failed password\n"
         "id: e2e-ssh-fail\n"
         "level: high\n"
+        "logsource:\n"
+        "  product: linux\n"
+        "  service: sshd\n"
         "detection:\n"
         "  selection:\n"
         "    - 'Failed password'\n"
@@ -53,14 +60,33 @@ int main() {
         "  selection_cmd:\n"
         "    CommandLine|contains: '-EncodedCommand'\n"
         "  condition: selection_img and selection_cmd\n");
-    // Malformed: unsupported modifier, must be skipped, must not crash load.
-    write_file(rules / "bad_cidr.yml",
+    // Unsupported modifier, must be skipped, must not crash load.
+    write_file(rules / "bad_modifier.yml",
         "title: Bad modifier\n"
         "id: e2e-bad\n"
         "detection:\n"
         "  s:\n"
-        "    SourceIp|cidr: 10.0.0.0/8\n"
+        "    Image|base64offset: QQ==\n"
         "  condition: s\n");
+    // Invalid CIDR is a load error, not a match and not a crash.
+    write_file(rules / "bad_cidr.yml",
+        "title: Invalid CIDR\n"
+        "id: e2e-bad-cidr\n"
+        "detection:\n"
+        "  s:\n"
+        "    SourceIp|cidr: 10.0.0.0/99\n"
+        "  condition: s\n");
+    write_file(rules / "cidr.yml",
+        "title: Bulletproof net\n"
+        "id: e2e-cidr\n"
+        "level: high\n"
+        "logsource:\n"
+        "  product: linux\n"
+        "  category: firewall\n"
+        "detection:\n"
+        "  selection:\n"
+        "    SourceIp|cidr: 203.0.113.0/24\n"
+        "  condition: selection\n");
     // Malformed YAML
     write_file(rules / "bad_yaml.yml",
         "title: tabs\n"
@@ -87,9 +113,13 @@ int main() {
         size_t loaded = pipe.load(sc, [&](const std::string& m) { logs.push_back(m); });
 
         CHECK(pipe.enabled());
-        CHECK(loaded == 2);                 // two good rules, two skipped
-        CHECK(pipe.rule_count() == 2);
-        CHECK(pipe.errors().size() >= 2);
+        CHECK(loaded == 3);                 // ssh, ps, cidr; three files skipped
+        CHECK(pipe.rule_count() == 3);
+        CHECK(pipe.errors().size() >= 3);
+        bool saw_cidr = false;
+        for (const auto& e : pipe.errors())
+            if (e.message.find("invalid |cidr") != std::string::npos) saw_cidr = true;
+        CHECK(saw_cidr);
 
         bool saw_skip = false;
         for (const auto& m : logs)
@@ -119,6 +149,7 @@ int main() {
         CHECK(body.find("category=sigma") != std::string::npos);
         CHECK(body.find("Failed password") != std::string::npos);
         CHECK(body.find("e2e-bad") == std::string::npos); // skipped rule never fires
+        CHECK(body.find("e2e-bad-cidr") == std::string::npos);
     }
 
     // Flag off: same matching line produces no alerts and loads no rules.
@@ -166,7 +197,7 @@ int main() {
         seahorse::sigma::SigmaPipeline::Config sc;
         sc.enabled = true;
         sc.rules_dir = rules;
-        CHECK(pipe.load(sc) == 2);
+        CHECK(pipe.load(sc) == 3);
 
         seahorse::sigma::SigmaEvent ev;
         ev.fields["Image"] = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -203,7 +234,88 @@ int main() {
         sc.enabled = true;
         sc.rules_dir = rules;
         CHECK_NOTHROW(pipe.load(sc));
-        CHECK(pipe.rule_count() == 2);
+        CHECK(pipe.rule_count() == 3);
+    }
+
+    // Pipeline hook used by process_report and the syslog sink: keyword rules
+    // still fire with no logsource, a supplied logsource filters, and |cidr
+    // raises an alert when the caller has a field.
+    {
+        auto alert_path = work / "alerts_pipeline.log";
+        AlertConfig cfg;
+        cfg.enabled = true;
+        cfg.alert_log_path = alert_path.string();
+        AlertEngine alerts(cfg);
+
+        seahorse::sigma::SigmaPipeline pipe;
+        seahorse::sigma::SigmaPipeline::Config sc;
+        sc.enabled = true;
+        sc.rules_dir = rules;
+        CHECK(pipe.load(sc) == 3);
+
+        // No logsource on the line: the rule's product/service do not filter.
+        auto ssh = seahorse::sigma::evaluate_ingested_line(
+            &pipe, ssh_line, 7001, "10.0.0.5", &alerts);
+        CHECK(ssh.size() == 1);
+        CHECK(ssh.size() == 1 && ssh[0].rule_id == "e2e-ssh-fail");
+
+        auto linux_ssh = seahorse::sigma::evaluate_ingested_line(
+            &pipe, ssh_line, 7001, "10.0.0.5", &alerts,
+            "Linux", "", "sshd");
+        CHECK(linux_ssh.size() == 1);
+
+        auto wrong_os = seahorse::sigma::evaluate_ingested_line(
+            &pipe, ssh_line, 7001, "10.0.0.5", &alerts,
+            "windows", "", "sshd");
+        CHECK(wrong_os.empty());
+
+        auto wrong_svc = seahorse::sigma::evaluate_ingested_line(
+            &pipe, ssh_line, 7001, "10.0.0.5", &alerts,
+            "linux", "", "auth");
+        CHECK(wrong_svc.empty());
+
+        seahorse::sigma::SigmaEvent ev;
+        ev.raw = "firewall drop";
+        ev.fields["SourceIp"] = "203.0.113.44";
+        ev.product = "linux";
+        ev.category = "firewall";
+        auto cidr = pipe.evaluate_and_alert(ev, 8, "198.51.100.2", &alerts);
+        CHECK(cidr.size() == 1);
+        CHECK(cidr.size() == 1 && cidr[0].rule_id == "e2e-cidr");
+
+        ev.fields["SourceIp"] = "198.51.100.44";
+        CHECK(pipe.evaluate_and_alert(ev, 8, "198.51.100.2", &alerts).empty());
+
+        ev.fields["SourceIp"] = "203.0.113.44";
+        ev.product = "windows";
+        CHECK(pipe.evaluate_and_alert(ev, 8, "198.51.100.2", &alerts).empty());
+
+        ev.fields["SourceIp"] = "not-an-ip";
+        ev.product = "linux";
+        CHECK_NOTHROW(pipe.evaluate_and_alert(ev, 8, "198.51.100.2", &alerts));
+        CHECK(pipe.evaluate_and_alert(ev, 8, "198.51.100.2", &alerts).empty());
+
+        CHECK(seahorse::sigma::evaluate_ingested_line(
+            nullptr, ssh_line, 1, "1.2.3.4", nullptr).empty());
+
+        std::string body = slurp(alert_path);
+        CHECK(body.find("rule=e2e-cidr") != std::string::npos);
+        CHECK(body.find("title=Bulletproof net") != std::string::npos);
+        CHECK(body.find("e2e-bad-cidr") == std::string::npos);
+    }
+
+    // Both live ingest paths call the same helper. The syslog sink used to
+    // run only the regex engine.
+    {
+        const auto src = slurp(std::filesystem::path(SEAHORSE_SOURCE_DIR) /
+                               "server" / "src" / "server.cpp");
+        CHECK(!src.empty());
+        size_t calls = 0;
+        const std::string needle = "evaluate_ingested_line(";
+        for (size_t p = 0; (p = src.find(needle, p)) != std::string::npos; p += needle.size())
+            ++calls;
+        CHECK(calls >= 2);
+        CHECK(src.find("regex_engine->analyze") != std::string::npos);
     }
 
     TEST_MAIN_RETURN();

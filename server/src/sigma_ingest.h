@@ -6,10 +6,11 @@
 // skipped at load, and evaluate errors are swallowed so a bad pattern
 // cannot crash the ingest path.
 //
-// The current agent telemetry path supplies a raw log chunk, not a field
-// map, so keyword-style rules and message/_raw modifiers match; field-map
-// rules (Image|endswith, ...) need structured fields the helper also
-// accepts, but process_report does not populate them today.
+// The agent telemetry path and the syslog sink both call
+// evaluate_ingested_line with the raw line. They do not invent a logsource,
+// so a rule that names product / category / service still matches. Field-map
+// rules (Image|endswith, SourceIp|cidr, ...) need structured fields the
+// helper accepts; process_report and syslog do not populate them today.
 // Auto-reload is still a no-op; call load() again to refresh.
 // =============================================================================
 #pragma once
@@ -116,5 +117,25 @@ private:
     bool enabled_ = false;
     SigmaEngine engine_;
 };
+
+// One ingested line, shared by process_report and the syslog sink.
+// product / category / service are optional. Empty does not filter.
+// Never throws. A null or disabled pipeline returns no hits.
+inline std::vector<SigmaHit> evaluate_ingested_line(SigmaPipeline* pipe,
+                                                    const std::string& raw,
+                                                    int32_t device_id,
+                                                    const std::string& machine_ip,
+                                                    AlertEngine* alerts,
+                                                    const std::string& product = {},
+                                                    const std::string& category = {},
+                                                    const std::string& service = {}) {
+    if (!pipe) return {};
+    SigmaEvent ev;
+    ev.raw = raw;
+    ev.product = product;
+    ev.category = category;
+    ev.service = service;
+    return pipe->evaluate_and_alert(ev, device_id, machine_ip, alerts);
+}
 
 } // namespace seahorse::sigma

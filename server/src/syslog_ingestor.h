@@ -9,7 +9,8 @@
 //
 // TCP 6514 with mTLS is implemented (off unless syslog_listener_enabled).
 // UDP 514 and plain TCP are not. Parsed events are handed to the sink the
-// server wires to the regex engine, the correlator, and security_events.
+// server wires to the regex engine, the Sigma pipeline, the correlator,
+// and security_events.
 // =============================================================================
 #pragma once
 

@@ -6,10 +6,18 @@ seconds (server.conf).
 
 ## Supported subset
 
-SeaHorse ships a minimal evaluator — no external YAML dependency — so only
-the flat-keyword subset of the Sigma spec works. That covers ~90% of
-community rules. Anything relying on `fieldref:`, `|cidr`, `|re`, or nested
-`near` / `count` aggregations is skipped with a warning at load time.
+SeaHorse ships a minimal evaluator — no external YAML dependency. Keyword
+lists and field maps with `|contains`, `|startswith`, `|endswith`, `|cidr`,
+and `|re` are applied. `|startswith` and `|endswith` are case-insensitive
+and treat `*` / `?` as wildcards; a backslash escapes only those and itself,
+so a Windows suffix such as `\powershell.exe` stays literal. `|cidr` skips
+the rule when the pattern is not an IPv4 or IPv6 network. `fieldref:`,
+modifier chains, and `near` / `count` aggregations are skipped with a
+warning at load time.
+
+`logsource` `product`, `category`, and `service` filter an event only when
+that event carries the same attribute. Agent telemetry and syslog lines do
+not, so a rule that names a logsource still matches those raw lines.
 
 ## Supported keys
 
