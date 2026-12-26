@@ -45,6 +45,7 @@ set(SEAHORSE_TESTS
     test_blocklist_enforcer
     test_feed_rules
     test_traffic_classifier
+    test_tls_metadata
 )
 
 foreach(t ${SEAHORSE_TESTS})
@@ -245,4 +246,14 @@ if(Python3_Interpreter_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_
     add_test(NAME check_conf_keys
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/check_conf_keys.py"
                 --root "${CMAKE_SOURCE_DIR}")
+endif()
+
+# HAN-189: TLS metadata tests parse handshakes (OpenSSL digests and X.509).
+if(TARGET test_tls_metadata)
+    find_package(OpenSSL REQUIRED)
+    siem_require_openssl()
+    target_link_libraries(test_tls_metadata PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+    if(WIN32)
+        target_link_libraries(test_tls_metadata PRIVATE ws2_32 crypt32)
+    endif()
 endif()
