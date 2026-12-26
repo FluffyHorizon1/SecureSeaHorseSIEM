@@ -16,7 +16,8 @@ This is a design plus a staged proxy. It is not in service.
 - Config and lists: /workspace/han189/proxy on the admin box.
 - Listener: 127.0.0.1:3129 only.
 - Opt-in list: no device.
-- Proxy process: stopped. Non-opt-in clients are terminated without a generated certificate. The earlier bump happened because http_access denied the client and Squid force-bumped to show an error page.
+- Non-opt-in clients are spliced by the first rule, `ssl_bump splice !opt_in`, so they are never decrypted. The earlier bump happened because http_access denied the client and Squid force-bumped to show an error page; CONNECT is now allowed and the splice rule decides.
+- Loopback test, client 127.0.0.1 not on the opt-in list: example.com was issued by Cloudflare TLS Issuing ECC CA 3 and www.google.com by Google Trust Services WR2, the real site CAs, not the SCS CA.
 - Loopback test copy, with 127.0.0.1 temporarily listed only in that copy: example.com was bumped; PayPal, nhs.uk, gov.uk and apple.com were spliced.
 - Decrypted requests are logged locally as method, URL, status and content type, with query strings stripped. File hashes are not produced yet. Proxy logs are not forwarded to SCS SIEM.
 - No device enrolled. No traffic redirected. Fort, VPN services and firewall unchanged.
