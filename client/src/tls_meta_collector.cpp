@@ -16,6 +16,7 @@
 #include <arpa/inet.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/filter.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -423,6 +424,36 @@ static bool read_pcap(const std::string& path, Collector& c) {
     return true;
 }
 
+
+// Kernel filter: only TCP over IPv4/IPv6 (VLAN-tagged frames are passed and
+// checked in user space). Most traffic on a busy host is UDP, and dropping it
+// in the kernel keeps the collector's CPU low. Compiled from:
+// (ether proto 0x0800 and ip proto 6) or (ether proto 0x86dd and ip6 proto 6)
+// or ether proto 0x8100 or ether proto 0x88a8
+static void attach_tcp_filter(int fd) {
+    sock_filter code[] = {
+        { 0x28, 0, 0, 0x0000000c },
+        { 0x15, 0, 2, 0x00000800 },
+        { 0x30, 0, 0, 0x00000017 },
+        { 0x15, 8, 9, 0x00000006 },
+        { 0x15, 0, 5, 0x000086dd },
+        { 0x30, 0, 0, 0x00000014 },
+        { 0x15, 5, 0, 0x00000006 },
+        { 0x15, 0, 5, 0x0000002c },
+        { 0x30, 0, 0, 0x00000036 },
+        { 0x15, 2, 3, 0x00000006 },
+        { 0x15, 1, 0, 0x00008100 },
+        { 0x15, 0, 1, 0x000088a8 },
+        { 0x06, 0, 0, 0x00040000 },
+        { 0x06, 0, 0, 0x00000000 },
+    };
+    sock_fprog prog {};
+    prog.len = static_cast<unsigned short>(sizeof code / sizeof code[0]);
+    prog.filter = code;
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) < 0)
+        std::perror("SO_ATTACH_FILTER (continuing without kernel filter)");
+}
+
 static int live(const Options& o, Collector& c) {
     int fd = socket(AF_PACKET, SOCK_RAW | SOCK_CLOEXEC, htons(ETH_P_ALL));
     if (fd < 0) { std::perror("socket(AF_PACKET)"); return 2; }
@@ -441,6 +472,7 @@ static int live(const Options& o, Collector& c) {
             setsockopt(fd, SOL_PACKET, PACKET_ADD_MEMBERSHIP, &mr, sizeof mr);
         }
     }
+    attach_tcp_filter(fd);
     int rcvbuf = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     timeval tv {1, 0};
