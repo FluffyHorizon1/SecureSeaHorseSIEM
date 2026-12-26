@@ -39,7 +39,7 @@ static std::vector<uint8_t> client_hello(const std::string& sni, bool grease) {
         put16(d, static_cast<uint16_t>(sni.size() + 3));
         d.push_back(0);
         put16(d, static_cast<uint16_t>(sni.size()));
-        d.insert(d.end(), sni.begin(), sni.end());
+        for (char ch : sni) d.push_back(static_cast<uint8_t>(ch));
         auto e = ext(0, d); exts.insert(exts.end(), e.begin(), e.end());
     }
     { std::vector<uint8_t> d = {0, 4, 0x00, 0x1d, 0x00, 0x17}; auto e = ext(10, d); exts.insert(exts.end(), e.begin(), e.end()); }
