@@ -144,8 +144,15 @@ int main() {
         CHECK(!tlsmeta_srv::is_external_ip("127.0.0.1"));
         CHECK(!tlsmeta_srv::is_external_ip("100.64.0.1"));
 
-        const char* list = "/tmp/han189_bad_fp.csv";
-        { std::FILE* f = std::fopen(list, "w"); std::fputs("# comment\nja3_md5,Firstseen,Lastseen,Listingreason\n1c9a15ffefdbe3d51d703fde3c4086eb,2017,2019,Dridex\n", f); std::fclose(f); }
+        // Written to the working directory so the test also runs on Windows, where /tmp does not exist.
+        const char* list = "han189_bad_fp.csv";
+        {
+            std::FILE* f = std::fopen(list, "w");
+            CHECK(f != nullptr);
+            if (!f) return 1;
+            std::fputs("# comment\nja3_md5,Firstseen,Lastseen,Listingreason\n1c9a15ffefdbe3d51d703fde3c4086eb,2017,2019,Dridex\n", f);
+            std::fclose(f);
+        }
         tlsmeta_srv::DetectorConfig cfg;
         cfg.bad_list_file = list;
         cfg.rare_warmup = 2;
