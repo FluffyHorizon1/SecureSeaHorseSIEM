@@ -2,7 +2,7 @@
 
 To: Daniel Jessop, Data Protection Officer (privacy@sc-solutions.co.uk)
 From: SCS SIEM engineering
-Status: draft for DPO review. Not sent. No device is enrolled for decryption and no traffic is decrypted.
+Status: draft for DPO review. Not sent. DPO sign-off pending. No device is enrolled for decryption and no traffic is decrypted.
 
 This note asks the DPO to review two related pieces of processing:
 
@@ -17,6 +17,7 @@ This note asks the DPO to review two related pieces of processing:
 - Out of scope, and never decrypted: Swiss Secure Core VPN customer traffic, and personal devices.
 - The phase 2 proxy is explicit. It is not inline, not transparent and not an IPS. It is staged on loopback (127.0.0.1:3129) only.
 - No device is enrolled until Finnian Bond confirms the list of SCS-owned devices.
+- **Ownership statement.** On 26 Dec 2026 at 09:50 UK, Finnian Bond stated that all devices connecting to the VPNs are owned by SCS, so every VPN device is in scope for phase 2. A read-only inventory of the Swiss fort at about 09:51 UK found 12 peers: wg0 5 (purple-penguin/BB8, c3p0, z-flip, orcne, pixel), wg-uk 1 (the upstream UK exit hop, not an end-user device) and wg-z 6. The wg-z peers come from anonymous provisioning and have no names, and four of them last connected from public addresses outside wg0. No comment names a customer. Finnian should confirm who uses the unnamed wg-z peers before they are enrolled.
 
 ## 2. Bypass lists (phase 2)
 
@@ -62,6 +63,24 @@ For the DPO to confirm. This is not legal advice.
 - Phase 2 decrypts content, so it relies on the system being SCS's own, the devices being SCS-owned, users being informed, and the purpose being security monitoring.
 - VPN customer traffic is third-party communications carried for customers. Decrypting it would not fall within SCS monitoring its own systems, so it is excluded outright. The phase 2 proxy is recommended for a separate small VM with no route from the VPN interfaces (wg0, wg-uk, wg-z) on the Swiss fort, so that a routing or firewall mistake cannot pull customer traffic into it.
 - Personal devices are excluded because SCS does not control them and their users have not agreed to inspection.
+
+## 6a. User notice (draft, for the people using SCS VPN devices)
+
+> **Notice: security inspection of web traffic on SCS devices**
+>
+> Secured Cyber Solutions plans to inspect encrypted web traffic from SCS-owned devices that connect to the SCS VPNs, to detect malware, data theft and other security threats. This means the connection between your device and a website may be decrypted and checked by an SCS security proxy.
+>
+> We record only connection details (such as the site name, time, and file fingerprints) in SCS SIEM. We do not store page contents, messages, passwords or form entries.
+>
+> Traffic to banking and payment sites, health sites, government sites, and apps that do not allow inspection (such as Apple, Signal and WhatsApp services) is not decrypted.
+>
+> Only SIEM administrators can see these records, and they are kept no longer than other SIEM security events. Questions can go to the Data Protection Officer at privacy@sc-solutions.co.uk.
+
+The notice must be given before any device is enrolled. The wording needs DPO approval.
+
+## 6b. DPO sign-off
+
+**DPO sign-off is still pending.** Daniel Jessop has not yet reviewed or approved this note. No device will be enrolled and no traffic will be decrypted or redirected until the DPO has signed off and Finnian has approved go-live.
 
 ## 7. Decisions requested from the DPO
 
