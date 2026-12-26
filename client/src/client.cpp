@@ -125,6 +125,12 @@ static std::string           g_pending_bookmark_xml;
 #else
 static std::unique_ptr<LogTailTracker> g_log_tailer;
 static std::vector<FileCursor>         g_pending_tail_commits;
+// TLS metadata (HAN-189): lines written by the passive scs-tls-meta collector.
+static bool        g_tls_meta_enabled = false;
+static std::string g_tls_meta_file;
+static std::unique_ptr<LogTailTracker> g_tls_tailer;
+static bool        g_tls_commit_pending = false;
+static FileCursor  g_tls_pending_cursor;
 #endif
 
 static void auth_log_reset_pending() {
@@ -133,6 +139,7 @@ static void auth_log_reset_pending() {
     g_pending_bookmark_xml.clear();
 #else
     g_pending_tail_commits.clear();
+    g_tls_commit_pending = false;
 #endif
 }
 
@@ -517,6 +524,56 @@ void scrape_logs(RawTelemetry& r) {
 #endif
 }
 
+
+#ifndef _WIN32
+// Reads complete new lines from the TLS metadata file and adds them to the
+// pending log batch with source "tls-metadata". The cursor only moves past
+// lines that were queued, so a full batch leaves the rest for the next cycle.
+void scrape_tls_meta() {
+    if (!g_tls_meta_enabled || !g_tls_tailer || g_tls_meta_file.empty()) return;
+    const int room = kLogBatchMaxRecords - static_cast<int>(g_pending_batch.records.size());
+    if (room <= 0) return;
+    auto rd = g_tls_tailer->read_new(g_tls_meta_file, 128 * 1024);
+    if (rd.baseline) {
+        g_tls_tailer->commit(rd.cursor);
+        return;
+    }
+    if (rd.data.empty()) return;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    size_t pos = 0;
+    int added = 0;
+    while (added < room) {
+        size_t nl = rd.data.find('\n', pos);
+        if (nl == std::string::npos) break;  // partial line: wait for the rest
+        std::string line = rd.data.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line.size() > 4096) continue;
+        if (line.rfind("{\"event_type\":\"tls_metadata\"", 0) != 0) continue;
+        LogRecord rec;
+        rec.source = "tls-metadata";
+        rec.timestamp_ms = now_ms;
+        rec.text = line;
+        g_pending_batch.records.push_back(std::move(rec));
+        ++added;
+    }
+    if (pos == 0) return;
+    // rd.cursor.offset is the end of what was read; step back over the unread tail.
+    FileCursor c = rd.cursor;
+    if (rd.rotated) {
+        // data = remainder of the rotated file (.1) + start of the new file.
+        const size_t left = rd.rotated_leftover.size();
+        c.offset = pos > left ? pos - left : 0;
+    } else {
+        const size_t unread = rd.data.size() - pos;
+        if (c.offset >= unread) c.offset -= unread;
+    }
+    g_tls_pending_cursor = c;
+    g_tls_commit_pending = true;
+}
+#endif
+
 bool send_log_batch(SSL* ssl, int32_t device_id, const uint8_t* hmac_key) {
     if (g_pending_batch.records.empty()) return true;
     g_pending_batch.device_id = device_id;
@@ -542,6 +599,10 @@ void commit_auth_log_state() {
     if (g_log_tailer) {
         for (const auto& c : g_pending_tail_commits)
             g_log_tailer->commit(c);
+    }
+    if (g_tls_tailer && g_tls_commit_pending) {
+        g_tls_tailer->commit(g_tls_pending_cursor);
+        g_tls_commit_pending = false;
     }
 #endif
     auth_log_reset_pending();
@@ -1038,6 +1099,14 @@ int main(int argc, char* argv[]) {
     if (g_auth_log_enabled) {
         logger->log(AsyncLogger::INFO, std::string("Auth log collection: ENABLED | state=") + state_dir);
     }
+#ifndef _WIN32
+    g_tls_meta_enabled = conf.get_bool("tls_meta_enabled", false);
+    g_tls_meta_file    = conf.get("tls_meta_file", "/var/log/scs-tls-meta/tls.jsonl");
+    if (g_tls_meta_enabled) {
+        g_tls_tailer = std::make_unique<LogTailTracker>(state_dir + "/tls_tail.state");
+        logger->log(AsyncLogger::INFO, "TLS metadata forwarding: ENABLED | file=" + g_tls_meta_file);
+    }
+#endif
 
     // -------------------------------------------------------------------------
     // Phase 14: Software Inventory
@@ -1278,6 +1347,9 @@ int main(int argc, char* argv[]) {
             get_raw_disk(r);
             get_raw_network(r);
             scrape_logs(r);
+#ifndef _WIN32
+            scrape_tls_meta();
+#endif
 
             // --- Network Order Conversion ---
             RawTelemetry r_net = r;

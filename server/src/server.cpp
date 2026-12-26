@@ -85,6 +85,7 @@ using SOCKET = int;
 #include "software_inventory.h"   // Phase 14: Software report handling
 #include "correlation_engine.h"   // Phase 15: Cross-device correlation
 #include "log_batch.h"            // MSG_LOG_BATCH (0x0C)
+#include "tls_metadata.h"         // HAN-189: passive TLS handshake metadata
 #include "brute_force_tracker.h"    // Failed logins per source address
 #include "auth_log_ingest.h"      // Parse forwarded auth logs into alerts / correlation
 #include "rbac.h"                 // Phase 20/31: RBAC, JWT auth, PBKDF2, tenants
@@ -123,6 +124,8 @@ static std::unique_ptr<NetworkInspector>   net_inspector;   // Phase 10
 static std::unique_ptr<CorrelationEngine>  correlator;     // Phase 15
 static seahorse::BruteForceTracker         brute_force_tracker;
 static std::unique_ptr<SessionScanner>     auth_log_scanner; // MSG_LOG_BATCH parsers
+static std::unique_ptr<tlsmeta_srv::Detector> tls_detector;   // HAN-189
+static bool tls_meta_enabled = true;
 static std::unique_ptr<RbacManager>        rbac;           // Phase 20/31
 static std::unique_ptr<MlAnomalyDetector>  ml;             // Phase 24/34
 static std::unique_ptr<seahorse::sigma::SigmaPipeline> sigma_pipeline;
@@ -1058,6 +1061,47 @@ void process_log_batch(const char* data, uint32_t len, AgentSession& session) {
         logger->log(AsyncLogger::WARN, "LOG_BATCH: parse failed or missing device_id from peer " + session.peer_ip);
         return;
     }
+    // HAN-189: TLS metadata records are handled here and kept away from the
+    // auth parsers.
+    size_t tls_records = 0, tls_stored = 0, tls_alerts = 0;
+    if (tls_meta_enabled) {
+        LogBatch rest;
+        rest.device_id = batch.device_id;
+        rest.timestamp_ms = batch.timestamp_ms;
+        const int64_t now_ms = wall_clock_ms();
+        for (auto& rec : batch.records) {
+            if (rec.source != "tls-metadata") { rest.records.push_back(std::move(rec)); continue; }
+            ++tls_records;
+            auto e = tlsmeta_srv::parse_tls_line(rec.text);
+            if (!e.ok) continue;
+            int64_t ts = e.ts_ms > 0 ? e.ts_ms : (rec.timestamp_ms ? rec.timestamp_ms : now_ms);
+            if (pg_store) {
+                pg_store->insert_security_event(batch.device_id, ts, session.peer_ip.c_str(),
+                    "tls_metadata", "info", "tls_metadata", tlsmeta_srv::summarize(e));
+                ++tls_stored;
+            }
+            if (!tls_detector) continue;
+            for (const auto& d : tls_detector->evaluate(batch.device_id, e, now_ms)) {
+                ++tls_alerts;
+                if (pg_store) {
+                    pg_store->insert_security_event(batch.device_id, ts, session.peer_ip.c_str(),
+                        d.rule, d.severity, d.category, d.description);
+                    pg_store->insert_threat_detection(batch.device_id, ts, session.peer_ip.c_str(),
+                        "tls_metadata", d.sub_type, d.severity, d.confidence,
+                        d.mitre_id, d.mitre_name, d.mitre_tactic, d.description,
+                        tlsmeta_srv::summarize(e));
+                }
+                logger->log(AsyncLogger::WARN, "[TLS] " + d.rule + " device=" + std::to_string(batch.device_id));
+            }
+        }
+        if (tls_records) {
+            logger->log(AsyncLogger::INFO, "[TLS] device=" + std::to_string(batch.device_id)
+                + " records=" + std::to_string(tls_records) + " stored=" + std::to_string(tls_stored)
+                + " detections=" + std::to_string(tls_alerts));
+        }
+        batch.records = std::move(rest.records);
+        if (batch.records.empty()) return;
+    }
     if (!auth_log_scanner) {
         SessionScannerConfig cfg;
         cfg.enabled = true;
@@ -1898,6 +1942,24 @@ int main(int argc, char* argv[]) {
         } else {
             logger->log(AsyncLogger::INFO, "Traffic classifier: disabled.");
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // HAN-189: passive TLS metadata (SNI, JA3/JA4, certificates). No decryption.
+    // -------------------------------------------------------------------------
+    tls_meta_enabled = conf.get_bool("tls_meta_enabled", true);
+    if (tls_meta_enabled) {
+        tlsmeta_srv::DetectorConfig tc;
+        tc.bad_list_file = conf.get("tls_bad_fingerprint_file", "feeds/sslbl_ja3.csv");
+        tc.bad_cert      = conf.get_bool("tls_detect_bad_cert", true);
+        tc.no_sni        = conf.get_bool("tls_detect_no_sni", true);
+        tc.rare_sni      = conf.get_bool("tls_detect_rare_sni", true);
+        tc.rare_warmup   = conf.get_int_clamped("tls_rare_sni_warmup", 200, 0, 1000000);
+        tc.beacon        = conf.get_bool("tls_detect_beacon", true);
+        tc.beacon_min_intervals = conf.get_int_clamped("tls_beacon_min_intervals", 6, 3, 50);
+        tls_detector = std::make_unique<tlsmeta_srv::Detector>(tc);
+        logger->log(AsyncLogger::INFO, "TLS metadata: ENABLED | known-bad fingerprints="
+            + std::to_string(tls_detector->bad_list_size()) + " | no decryption");
     }
 
     // -------------------------------------------------------------------------

@@ -11,6 +11,16 @@ break. `MINOR` jumps add features. `PATCH` is defensive-only.
 
 ## [Unreleased]
 
+### Added
+- Passive TLS metadata inspection (HAN-189), with no decryption. New Linux
+  collector `scs-tls-meta` records SNI, JA3/JA4, JA3S/JA4S and, for TLS 1.2 and
+  older, the server certificate. The Linux agent forwards those lines when
+  `tls_meta_enabled = true` (off by default) as `MSG_LOG_BATCH` records with
+  source `tls-metadata`. The server stores each handshake as security event
+  `tls_metadata` and detects known-bad JA3/JA4 (abuse.ch SSLBL list), self-signed
+  or expired certificates from external servers, TLS to external addresses with
+  no SNI, rare SNI and periodic TLS beacons. See `docs/TLS_METADATA.md`.
+
 ## [6.0.0] — 2026-12-25 — SCS SIEM 6.0.0
 
 First release since v5.1.1. It gathers the v5.1.2 certificate work and everything

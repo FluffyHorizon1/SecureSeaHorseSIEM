@@ -63,3 +63,11 @@ endif()
 file(COPY "${CONFIG_DIR}/client.conf" DESTINATION "${CMAKE_BINARY_DIR}")
 
 message(STATUS "SeaHorseClient configuration complete. Version ${PROJECT_VERSION}")
+
+# HAN-189: passive TLS metadata collector (Linux only). Receives copies of
+# packets on an AF_PACKET socket; it never sends or changes traffic.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(scs-tls-meta ${SRC}/tls_meta_collector.cpp ${SRC}/tls_handshake.h)
+    target_include_directories(scs-tls-meta PRIVATE ${SRC})
+    target_link_libraries(scs-tls-meta PRIVATE OpenSSL::Crypto)
+endif()
