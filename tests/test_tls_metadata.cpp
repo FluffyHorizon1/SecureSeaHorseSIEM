@@ -29,7 +29,7 @@ static std::vector<uint8_t> client_hello(const std::string& sni, bool grease) {
     body.push_back(0);  // session id
     std::vector<uint16_t> cs;
     if (grease) cs.push_back(0x0a0a);
-    for (uint16_t c : {0xc02f, 0xc030, 0x009c}) cs.push_back(c);
+    for (uint16_t c : {uint16_t{0xc02f}, uint16_t{0xc030}, uint16_t{0x009c}}) cs.push_back(c);
     put16(body, static_cast<uint16_t>(cs.size() * 2));
     for (auto c : cs) put16(body, c);
     body.push_back(1); body.push_back(0);  // compression

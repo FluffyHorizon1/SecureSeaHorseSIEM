@@ -16,12 +16,15 @@ This is a design plus a staged proxy. It is not in service.
 - Config and lists: /workspace/han189/proxy on the admin box.
 - Listener: 127.0.0.1:3129 only.
 - Opt-in list: no device.
-- Proxy process: stopped, because a loopback test showed a non-opt-in client was still bumped.
+- Proxy process: stopped. Non-opt-in clients are terminated without a generated certificate. The earlier bump happened because http_access denied the client and Squid force-bumped to show an error page.
+- Loopback test copy, with 127.0.0.1 temporarily listed only in that copy: example.com was bumped; PayPal, nhs.uk, gov.uk and apple.com were spliced.
+- Decrypted requests are logged locally as method, URL, status and content type, with query strings stripped. File hashes are not produced yet. Proxy logs are not forwarded to SCS SIEM.
 - No device enrolled. No traffic redirected. Fort, VPN services and firewall unchanged.
+- The CA private key is only the mode 600 file under /workspace/han189/secrets.
 
 ## Before any enrolment
 
-1. Fix and test the rule that prevents decryption for clients not on the opt-in list.
+1. Add file-hash calculation that discards bodies, and forward the metadata to SCS SIEM.
 2. DPO review of docs/DPIA_DPI_SSL_PHASE2.md.
 3. Finnian confirms the device list.
 4. Choose the separate VM.
