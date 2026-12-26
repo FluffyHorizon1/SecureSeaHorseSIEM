@@ -1,44 +1,80 @@
-# DPIA note: DPI-SSL phase 2 (decrypting forward proxy), draft for the DPO
+# DPIA note: TLS inspection (passive metadata and DPI-SSL phase 2), for the DPO
 
-Status: draft for Daniel Jessop, Data Protection Officer. Not sent. No device is enrolled and no traffic is decrypted.
+To: Daniel Jessop, Data Protection Officer (privacy@sc-solutions.co.uk)
+From: SCS SIEM engineering
+Status: draft for DPO review. Not sent. No device is enrolled for decryption and no traffic is decrypted.
 
-## What is proposed
+This note asks the DPO to review two related pieces of processing:
 
-Phase 1, already live, records TLS handshake metadata only (server name, JA3/JA4 fingerprints, and certificates where TLS 1.2 sends them in the clear). It decrypts nothing.
+1. **Phase 1, passive TLS metadata (built and deployed).** A receive-only collector copies TLS handshakes and records metadata. It decrypts nothing and holds no keys.
+2. **Phase 2, decrypting forward proxy (staged only).** An explicit Squid ssl-bump proxy that would decrypt HTTPS for opted-in SCS-owned devices. It is not in service.
 
-Phase 2 would add an explicit decrypting forward proxy (Squid ssl-bump) for SCS-owned devices only, and only where the device opts in by installing the SCS internal root CA and pointing its proxy setting at the proxy, or by a policy that applies only to listed device addresses.
+## 1. Scope
 
-The proxy would send SCS SIEM only HTTP metadata: host, path, method, status, content type and file hashes. Bodies would not be stored. Query strings can contain personal data, so they should be stripped or hashed before storage.
+- Phase 1 runs on SCS-owned servers only: the Swiss fort (132.243.175.232, collector on eth0) and the Hetzner GHES host (176.9.102.185, collector on vmbr0). It sees the handshakes of connections to and from those hosts.
+- Phase 2 scope is **only SCS-owned devices that opt in**. A device opts in by being listed by address in the proxy's opt-in list and by having the SCS internal root CA installed and its proxy set explicitly.
+- Any client not on the opt-in list is **spliced**: the encrypted session is passed through untouched and the client sees the real site's certificate. This was tested on loopback (see section 8).
+- Out of scope, and never decrypted: Swiss Secure Core VPN customer traffic, and personal devices.
+- The phase 2 proxy is explicit. It is not inline, not transparent and not an IPS. It is staged on loopback (127.0.0.1:3129) only.
+- No device is enrolled until Finnian Bond confirms the list of SCS-owned devices.
 
-## Hard limits
+## 2. Bypass lists (phase 2)
 
-- Swiss Secure Core VPN customer traffic is never decrypted.
-- Personal devices are never decrypted.
-- Only SCS-owned devices that have opted in are in scope.
-- Banking, health, government and certificate-pinned apps are on bypass lists and are spliced, not decrypted.
-- The proxy is explicit. It is not inline, not transparent and not IPS.
-- No device is enrolled and no traffic is redirected until the device list is confirmed with Finnian Bond.
+These categories are spliced and never decrypted, even for opted-in devices:
 
-## Why a separate VM
+- Banking and payments: paypal, stripe, monzo, barclays, hsbc, lloydsbank, natwest, santander, nationwide, revolut, wise, americanexpress, visa, mastercard.
+- Health: nhs.uk, nhs.net, bupa, axahealth.
+- Government: gov.uk, gov, hmrc.gov.uk.
+- Certificate-pinned apps and update services: apple, icloud, mzstatic, signal, whatsapp, windowsupdate, microsoftonline.
 
-The Swiss fort (132.243.175.232) carries the VPN services wg0, wg-uk and wg-z and the haproxy front ends. A decrypting proxy on that host would sit next to customer VPN traffic, and a routing or firewall mistake could pull customer traffic into it. UK interception law makes that a hard rule. The recommendation is a separate small VM that has no route from the VPN interfaces, reachable only from approved SCS device addresses.
+The lists are starter lists and need DPO and owner review before any enrolment. Bypassing these categories reduces, but does not remove, the chance of seeing special category data.
 
-## Personal data
+## 3. What goes to SCS SIEM
 
-Decrypted HTTP can include names, account identifiers, message content indicators and browsing history of staff using SCS devices. That is personal data, and some of it may be special category if health or similar sites were not bypassed. Bypass lists reduce but do not remove this.
+- Phase 1 sends one record per handshake: time, source and destination IP and port, SNI (server name), JA3/JA4 and JA3S/JA4S fingerprints, negotiated TLS version, and, only where TLS 1.2 or older sends the certificate in the clear, certificate subject, issuer, validity and self-signed status. TLS 1.3 encrypts the certificate, so it is not recorded.
+- Phase 2, if approved, would send only HTTP metadata: host, path with the query string stripped, method, status, content type and file hashes.
+- **Only metadata goes to the SIEM, never bodies.** No request or response bodies, message content, cookies or credentials are stored. The proxy cache is disabled.
+- SNI and destination reveal which services a device uses, and source addresses can identify a device or user, so the metadata is personal data where it relates to a person.
 
-## Lawful basis and transparency
+## 4. CA key custody (phase 2)
 
-To be decided by the DPO. Likely legitimate interests for securing SCS systems, with a legitimate interests assessment. Staff whose SCS devices are enrolled should be told before enrolment: what is inspected, what is stored, how long, and who can see it.
+- The SCS internal TLS inspection root CA key was generated on the admin box. It is kept only in a mode 600 file in a mode 700 directory (/workspace/han189/secrets). It is not in any repository, log, document or email.
+- Anyone holding this key could impersonate any website to a device that trusts the CA. Proposed custody: keep it offline when the proxy is not being built, limit access to named administrators, record each use, and rotate the CA if exposure is suspected.
+- Phase 1 holds no keys.
 
-## Retention and access
+## 5. Lawful basis (UK GDPR / DPA 2018)
 
-Proposed: HTTP metadata kept no longer than other SIEM events, access limited to SIEM administrators. To be confirmed by the DPO.
+For the DPO to decide. The proposed basis is **legitimate interests** (Article 6(1)(f)): protecting SCS systems and data by detecting malicious TLS clients, command-and-control traffic and bad certificates. A legitimate interests assessment should record purpose, necessity and the balance against staff and others whose traffic is seen.
 
-## Key handling
+- Phase 1 is lower intrusion because it reads only handshake metadata that is visible without decryption.
+- Phase 2 is more intrusive because it reads the content of communications. It needs a stronger necessity and proportionality case, and should be limited to SCS-owned, opted-in devices.
+- If any health or other special category data could be seen, an Article 9 condition would also be needed. The bypass lists are meant to avoid this.
+- Transparency: staff whose SCS devices are covered should be told beforehand what is collected, why, how long it is kept and who can see it, through the staff privacy notice.
+- Proposed retention: the same as other SIEM security events, with access limited to SIEM administrators. To be confirmed by the DPO.
 
-The internal root CA key was generated offline on the admin box and is stored only in a mode 600 file under /workspace/han189/secrets. It is not in the repository. Compromise of that key would allow impersonation of sites to enrolled devices, so it must stay offline and access-controlled.
+## 6. UK interception-law considerations
 
-## Current state
+For the DPO to confirm. This is not legal advice.
 
-A staged Squid configuration exists on the admin box, bound to 127.0.0.1 only, with an opt-in list that contains no device. An earlier loopback test showed that denying a non-opt-in client with http_access made Squid force-bump the session to deliver an error page, so that client was shown a certificate issued by the SCS internal CA. The rule was changed to allow the CONNECT tunnel and then terminate clients that are not on the opt-in list. A later loopback test confirmed that a non-opt-in client received no certificate. In a separate test copy, loopback was temporarily listed as opted in: example.com was bumped to the SCS internal CA, while PayPal, nhs.uk, gov.uk and apple.com were spliced and kept their public certificates. The proxy was then stopped. No device is enrolled. Decrypted HTTP metadata is logged locally with the query string stripped, but file hashes are not produced yet and nothing is forwarded to SCS SIEM. It must not be started for any device until the device list is confirmed.
+- Under the Investigatory Powers Act 2016, intercepting a communication in the course of its transmission in the UK is an offence unless it is done with lawful authority (for example a warrant, the consent of the sender and intended recipient, or the business-monitoring exception).
+- The Investigatory Powers (Interception by Businesses etc. for Monitoring and Record-keeping Purposes) Regulations 2018 let a business intercept communications on its own systems for limited purposes, such as monitoring to detect unauthorised use and to secure the system. They require reasonable efforts to tell users that interception may happen.
+- Phase 1 copies handshake metadata on SCS-owned servers. It does not read content.
+- Phase 2 decrypts content, so it relies on the system being SCS's own, the devices being SCS-owned, users being informed, and the purpose being security monitoring.
+- VPN customer traffic is third-party communications carried for customers. Decrypting it would not fall within SCS monitoring its own systems, so it is excluded outright. The phase 2 proxy is recommended for a separate small VM with no route from the VPN interfaces (wg0, wg-uk, wg-z) on the Swiss fort, so that a routing or firewall mistake cannot pull customer traffic into it.
+- Personal devices are excluded because SCS does not control them and their users have not agreed to inspection.
+
+## 7. Decisions requested from the DPO
+
+1. Confirm the lawful basis and retention for phase 1 metadata.
+2. Decide whether phase 2 may proceed at all, and if so on what conditions.
+3. Review the bypass lists.
+4. Approve the staff notice wording before any device is enrolled.
+5. Confirm CA key custody arrangements.
+
+## 8. Current state (26 Dec 2026)
+
+- Phase 1 collector deployed passively on the Swiss fort and the Hetzner host. TLS metadata records from both are stored by SCS SIEM. VPN services were not changed.
+- Phase 2 proxy staged on 127.0.0.1:3129 only. The opt-in list holds only the documentation placeholder 192.0.2.1, which matches no device.
+- Loopback test, client 127.0.0.1 not on the opt-in list: example.com was issued by "Cloudflare TLS Issuing ECC CA 3" and www.google.com by "Google Trust Services WR2", the real site CAs, not the SCS CA. The client was spliced.
+- Control test in a separate copy on 127.0.0.1:3130, with loopback listed as opted in only in that copy: example.com was issued by the SCS Internal TLS Inspection Root CA, while PayPal, nhs.uk, gov.uk and apple.com kept their public issuers (DigiCert, GlobalSign, Apple). The test copy was then stopped.
+- No device enrolled. No traffic redirected. No VPN service changed.
